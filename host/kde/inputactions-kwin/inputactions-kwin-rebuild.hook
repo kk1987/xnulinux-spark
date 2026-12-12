@@ -1,0 +1,10 @@
+# inputactions-kwin uses KWin's private API: a kwin update can leave it unloadable until it is rebuilt.
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = kwin
+
+[Action]
+Description = inputactions-kwin must be rebuilt for the new kwin (makepkg -si in n1x/xnulinux-gui/inputactions-kwin)
+When = PostTransaction
+Exec = /usr/bin/true

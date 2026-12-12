@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 10 Dec 2026 23:57:01 -0800
+Subject: [PATCH 11/34] Local: xnu-sdl-viewer keeps its decorations out of
+ fullscreen
+
+A --fullscreen start made the window borderless, which on Wayland
+asks for client-side decorations: once Ctrl+Alt+F left fullscreen the
+window had no title bar. It is now created as in a window (resizable,
+server-side decorations), only fullscreen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7ad4b4dcee9d6cd34bcb40fdb54ab3cfffbe3695)
+---
+ tools/hosted/xnu-sdl-viewer.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index d4a6c37..bee06e2 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -914,9 +914,10 @@ int main(int argc, char **argv)
+ 		win_h = dm.h;
+ 	}
+ 
+-	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI |
+-			     (fullscreen ? (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS)
+-					 : SDL_WINDOW_RESIZABLE);
++	/* Not borderless in fullscreen: a borderless window asks for client-side decorations, and nothing draws them once
++	 * Ctrl+Alt+F has left fullscreen. */
++	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE |
++			     (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+ 	void *win = sdl.CreateWindow("xnulinux", win_x, win_y, win_w, win_h, win_flags);
+ 	if (!win) {
+ 		fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.GetError());

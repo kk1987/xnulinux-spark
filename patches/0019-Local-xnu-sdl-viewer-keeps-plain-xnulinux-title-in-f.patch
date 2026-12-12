@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 12 Dec 2026 01:17:50 -0800
+Subject: [PATCH 19/34] Local: xnu-sdl-viewer keeps plain 'xnulinux' title in
+ fullscreen
+
+In fullscreen mode keyboard capture is always enabled and Ctrl+Alt+G
+only toggles the windowed state, so showing 'keyboard captured
+(Ctrl+Alt+G releases)' in the fullscreen window title was misleading.
+Keep the title as plain 'xnulinux' while fullscreen and show the
+capture notice only when explicitly grabbed in windowed mode.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+(cherry picked from commit fb1b1fc56ae719f3877a5bbb57ea95a73382ac74)
+---
+ tools/hosted/xnu-sdl-viewer.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index 4005807..64e4529 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -519,11 +519,12 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
+ 	if (sdl->GetWindowFlags)
+ 		vi->fullscreen = (sdl->GetWindowFlags(vi->win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+ 	int grab = vi->fullscreen || vi->kbd_grab;
++	int show_grab_title = !vi->fullscreen && vi->kbd_grab;
+ 	if (sdl->SetWindowKeyboardGrab)
+ 		sdl->SetWindowKeyboardGrab(vi->win, grab);
+-	if (sdl->SetWindowTitle && grab != vi->title_grab) {
+-		sdl->SetWindowTitle(vi->win, grab ? "xnulinux - keyboard captured (Ctrl+Alt+G releases)" : "xnulinux");
+-		vi->title_grab = grab;
++	if (sdl->SetWindowTitle && show_grab_title != vi->title_grab) {
++		sdl->SetWindowTitle(vi->win, show_grab_title ? "xnulinux - keyboard captured (Ctrl+Alt+G releases)" : "xnulinux");
++		vi->title_grab = show_grab_title;
+ 	}
+ }
+ 

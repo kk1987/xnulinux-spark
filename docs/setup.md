@@ -1,0 +1,103 @@
+# Setup notes
+
+This is how my machine is set up: an RTX Spark (N1X) laptop running Arch Linux ARM with `linux-omarchy` 7.3 and KDE Plasma 6 on Wayland. It's not an installer. Read the files before you copy them: paths, user names, CPU numbers and addresses are mine, and the places you have to change are marked `YOUR_USER`, `CHANGE_ME` or `YOUR-...`.
+
+Words: the **host** is Linux, the **guest** is the macOS running inside `xnu.ko`.
+
+## 1. Build xnulinux with the patches
+
+1. Apply [`patches/`](../patches/README.md) to upstream xnulinux. I keep the tree at `/opt/xnulinux` in these examples, and the service runs the scripts from there as your user.
+2. Build XNU and the kernel collection the way upstream's README says. The patches change `xnu-patches/` and `scripts/apple-kc/keep.txt`, so a kernel collection built from unpatched upstream won't do.
+3. Make the system disk on a Mac with upstream's `scripts/mk-macvm-disk.sh`. Patch 0034 changes that script.
+4. GPU: build virglrenderer the way upstream's `tools/dgx-spark/gpu/build-virglrenderer.sh` does. I installed it to `/usr/local`, which is why `xnulinux.conf` exports `PKG_CONFIG_PATH`; without it, `xnudrmd` builds without the virglrenderer backend.
+
+## 2. Kernel command line
+
+| Parameter | Why |
+|---|---|
+| `kvm-arm.mode=nvhe` | **Required.** Linux has to run at EL1, or `fki.ko` refuses to load. KVM still works. |
+| `movablecore=48G` | Room in `ZONE_MOVABLE` that guest DRAM is allocated from on demand (patch 0020). Linux keeps all its memory while macOS is stopped and gets it back when macOS stops. Make it at least `RAM_MB`, plus some slack. |
+| `nokaslr` | Keeps the Linux kernel image from landing in the middle of `ZONE_MOVABLE` and splitting it. |
+| `log_buf_len=128M` | The guest's kernel log is loud. |
+
+Secure Boot is off and lockdown is `none` on my machine: `fki.ko` is unsigned, and it finds `kallsyms_lookup_name` through a kprobe.
+
+A GRUB entry, as an `/etc/grub.d/09_xnulinux` that you run through `grub-mkconfig`:
+
+```sh
+#!/bin/sh
+exec tail -n +3 $0
+menuentry 'Linux (xnulinux)' --class gnu-linux --id xnulinux {
+	load_video
+	insmod part_gpt
+	insmod btrfs
+	search --no-floppy --fs-uuid --set=root YOUR-ROOT-FS-UUID
+	linux /vmlinuz-linux root=UUID=YOUR-ROOT-FS-UUID rw kvm-arm.mode=nvhe movablecore=48G nokaslr log_buf_len=128M
+	initrd /initramfs-linux.img
+}
+```
+
+`xnulinux.service` starts only when the kernel command line has `kvm-arm.mode=nvhe`, so the same install can still boot normally from other entries.
+
+## 3. `/etc/xnulinux.conf`
+
+Start from [`host/etc/xnulinux.conf.example`](../host/etc/xnulinux.conf.example). `xnulinux-boot.sh` reads it. What I set:
+
+- `FKI_ARGS="carve_base=0 carve_mb=0 cpu_list=..."`: with no carve-out, guest DRAM comes from `ZONE_MOVABLE`. `cpu_list` is the Linux CPUs the guest's CPUs run on, in order, and the last one is for `xnu.ko`'s monitor thread. Mine is 8 X925 cores, then 6 A725 cores, then the monitor. The CPU numbers depend on how your kernel enumerates the cores (`lscpu -e`). Patch 0015 explains which cores a cluster can use. Changing it needs `rmmod fki`.
+- `CPUS=14`, plus `ecpus=0x3f00` in `XNU_ARGS`, which marks guest CPUs 8-13 as efficiency cores.
+- `RAM_MB=24576`: change it and `systemctl restart xnulinux`, no reboot needed.
+- `XNU_ARGS="vm16k=1 fb_width=2560 fb_height=1600 ..."`: 16 KB VM pages, and the guest screen size.
+- `GPU=auto`, plus `SOC_NAME` and `GPU_MODEL` for the names System Information shows.
+- `DISK`, `MAC_CONF`, `KEYSTORE`, `NVRAM`: I keep them in their own btrfs subvolume, `/var/lib/xnulinux`. The keystore and NVRAM files are what make sign-ins and settings survive a restart (patches 0014 and 0024).
+- `TRUSTCACHE`: a trust cache with my own cdhashes added (patch 0003); you only need it for USB passthrough.
+
+## 4. Host services and files
+
+| File | Install to | What |
+|---|---|---|
+| `host/etc/systemd/system/xnulinux.service` | `/etc/systemd/system/` | Starts the guest at boot (`xnulinux-boot.sh --wait`) and stops it cleanly at shutdown: it runs `sync` in the guest, then stops it. Restarts after a panic. Set `User=` and the paths. |
+| `host/etc/systemd/system/xnulinux.service.d/` | same, `.d/` | Optional drop-ins: `lan-route.conf` runs `host/sbin/xnulinux-lan-route` (lets your LAN reach the guest, and keeps the LAN away from the host's guest-only services on 192.168.77.1); `snapshot.conf` runs `host/sbin/xnulinux-snapshot` (a read-only btrfs snapshot of `/var/lib/xnulinux` after each clean stop). Scripts go to `/usr/local/sbin/`. |
+| `host/etc/systemd/system/xnu-vnc.service` | `/etc/systemd/system/` | Optional: VNC on 127.0.0.1:5900, straight from the guest framebuffer (patch 0002). The password goes in `/etc/xnulinux/vnc-password`. |
+| `host/etc/systemd/system/xnu-usbip.service` | `/etc/systemd/system/` | Optional: USB/IP server for iPhones and iPads (section 7). |
+| `host/etc/udev/rules.d/70-xnu-fb.rules` | `/etc/udev/rules.d/` | Lets the user at the seat open `/dev/xnu-fb` and `/dev/xnu-input`, so the viewer doesn't need root. |
+| `host/etc/NetworkManager/conf.d/99-xnulinux.conf` | `/etc/NetworkManager/conf.d/` | Keeps NetworkManager off `xnu0`. |
+| `host/system-sleep/50-xnulinux.sh` | `/usr/lib/systemd/system-sleep/` | Suspend (s2idle): the guest stays running (patch 0028), and deep cpuidle states are allowed only while asleep. Hibernate: the guest is stopped first, so its memory goes back to Linux, and started again afterwards. |
+
+The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the guest is set to 192.168.77.77. Several files assume those addresses.
+
+## 5. The desktop
+
+- `host/bin/mac-gui`: starts the service if needed, waits for `/dev/xnu-fb`, then runs `xnu-sdl-viewer --swap-alt-cmd --fullscreen` (patches 0007 onwards). Ctrl+Alt+F leaves fullscreen and Ctrl+Alt+Q quits. `MAC_GUI_VNC=1` uses TigerVNC on `xnu-vnc` instead. Put it on your `PATH`, along with `host/applications/mac-gui.desktop`.
+- `host/kde/kwinrulesrc.example`: a KWin rule that opens the viewer on a given virtual desktop. Fill in your desktop's UUID.
+- `host/kde/inputactions/`: with the [InputActions](https://github.com/InputActions/kwin) KWin plugin (`host/kde/inputactions-kwin/PKGBUILD` builds it for aarch64), four-finger swipes in the macOS window become Mission Control, App Exposé and Space switching, sent with `host/bin/mac-key.c` (`cc -O2 -o ~/.local/bin/mac-key mac-key.c`). Three-finger swipes stay Plasma's.
+- `host/bin/xnu-clipd.py` (as `~/.local/bin/xnu-clipd`, with `host/systemd-user/xnu-clipd.service`) and `guest/src/xnu-clip-agent.m` (built in the guest, run by `guest/LaunchAgents/local.xnulinux.xnu-clipboard.plist`): a two-way clipboard for text and PNG images, over TCP on 192.168.77.1:19877.
+- `host/xnu-nfsd/` (`go build`, run by `host/systemd-user/xnu-nfsd.service`) and `guest/bin/xnu-mount-host-code` (run by `guest/LaunchDaemons/local.xnulinux.host-code-mount.plist`): shares `~/code` with the guest over NFSv3 on 192.168.77.1:12049. There's no authentication, so it relies on that address being reachable only from the guest (see `xnulinux-lan-route`).
+- Sound: `tools/hosted/xnu-audio/` in the patched tree (patches 0032 and 0033) has its own README.
+
+## 6. Inside the guest
+
+- **Apple Account**: patch 0034 sets this up when it makes the disk. On a disk made without it, install `guest/LaunchDaemons/local.xnulinux.bootout-mobileactivation.plist` and set `AKDisablePiggy`: `sudo defaults write /Library/Preferences/.GlobalPreferences AKDisablePiggy -bool true`.
+- **Password**: `passwd` and `dscl -passwd` fail, because the guest has no Secure Enclave. `host/bin/mac-passwd USER` writes the password hash over SSH instead, and updates `/etc/kcpassword` for auto-login.
+- **Scroll direction**: if the host already applies natural scrolling, `defaults write -g com.apple.swipescrolldirection -bool false` in the guest stops it being reversed twice. Patch 0022 deals with this in the viewer.
+- **Locale**: the disk skips Setup Assistant and ends up with `en_001`. Fix it with `defaults write -g AppleLanguages -array en-US` and `defaults write -g AppleLocale -string en_US`.
+
+## 7. USB passthrough (iPhone, Xcode)
+
+```
+iPhone --USB--> host: usbip-host <- sing-usbip server (xnu-usbip.service, 192.168.77.1:3240)
+                                       | TCP over xnu0
+guest: usbci-host -> libsingusbip.dylib (sing-usbip client) -> AppleUSBUserHCI -> usbmuxd / Xcode
+```
+
+1. Build sing-usbip with [`third-party/sing-usbip/`](../third-party/sing-usbip/README.md): the server for the host (`/usr/local/bin/sing-usbip`), and the client in the guest as `-buildmode=c-shared` (`/usr/local/lib/libsingusbip.dylib`).
+2. In the guest, build `guest/usb/usbci-host.c`, sign it ad hoc with `guest/usb/entitlements.plist`, and install it as `/usr/local/libexec/usbci-host`, with `guest/usb/local.xnulinux.usbci-host.plist` in `/Library/LaunchDaemons/`.
+3. Add `usbci-host`'s cdhash (`codesign -dvvv`) to a trust cache with `scripts/add-trustcache.py`, set `TRUSTCACHE=` and restart the guest. The USB host-controller entitlement is only honoured for platform code. That's why `usbci-host` is a tiny fixed binary that loads the client with `dlopen`: the client can be rebuilt without another trust cache.
+
+While `xnu-usbip.service` runs, Apple devices plugged into the host (iPhone, iPad, recovery mode, DFU) are taken away from Linux. Charging still works.
+
+## Known issues
+
+- Without `kvm-arm.mode=nvhe`, `fki.ko` won't load and the service skips itself.
+- Stop the guest (`systemctl stop xnulinux`) before rebooting the host by hand. Killing it is like pulling the power on the guest's disk.
+- Black video in Safari (upstream issue #165): patch 0014 makes XnuDisplay reject swaps that carry a separate video layer, so WindowServer composites the video into the desktop instead.
+- `xnu-nfsd`, `xnu-clipd`, the audio sink and USB/IP have no authentication. They bind 192.168.77.1 and rely on the firewall rules in `xnulinux-lan-route`.

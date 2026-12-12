@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 12 Dec 2026 10:20:36 -0800
+Subject: [PATCH 27/34] Local: Fix fb_mmap fallback, fb_seq detect, input dev,
+ NVRAM sync
+
+Bundle five review and usability fixes:
+
+- fki-ko/fki_fb.c: fall back to remap_pfn_range() for ZONE_DEVICE
+  static carve-out pages while keeping refcounted vm_insert_page() for
+  ZONE_MOVABLE/CMA guest DRAM.
+- fki-ko/fki_fb.c + xnu-sdl-viewer.c: reset fb_seq to 0 on export and
+  wake cold-boot pollers via fb_gen, so viewer promotes to event mode
+  only when guest actually calls fki_fb_notify() (old firmware safe).
+- xnu-vnc.c + xnu-input.py: default to /dev/xnu-input (event ring)
+  before falling back to /var/tmp/xnu-input.
+- 0028-linux64-nvram-persist.patch: bypass 15-min NOR flash throttle in
+  IODTNVRAM::safeToSync() when backed by the host NVRAM file.
+- xnu-sdl-viewer.c + xnulinux-boot.sh: handle SIGUSR1 to release and
+  reopen /dev/xnu-{fb,input} during fki.ko reload, and print fuser if
+  fki.ko is still busy.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+ fki-ko/fki_fb.c                              | 26 ++++---
+ scripts/xnulinux-boot.sh                     | 14 +++-
+ tools/hosted/xnu-input.py                    |  5 +-
+ tools/hosted/xnu-sdl-viewer.c                | 71 ++++++++++++++++++--
+ tools/hosted/xnu-vnc/xnu-vnc.c               | 16 +++--
+ xnu-patches/0028-linux64-nvram-persist.patch | 12 ++++
+ 6 files changed, 122 insertions(+), 22 deletions(-)
+
+diff --git a/fki-ko/fki_fb.c b/fki-ko/fki_fb.c
+index e03134e..0324174 100644
+--- a/fki-ko/fki_fb.c
++++ b/fki-ko/fki_fb.c
+@@ -29,6 +29,7 @@
+ struct fb_client {
+ 	u64 seen_seq;
+ 	u64 seen_cursor_seq;
++	u64 seen_gen;
+ 	u64 mapped_gen;
+ };
+ 
+@@ -73,10 +74,10 @@ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, uns
+ 	fb_pa = pa;
+ 	fb_info = (struct fki_fb_info){ .magic = FKI_FB_MAGIC, .width = width, .height = height, .stride = stride,
+ 					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size) };
++	atomic64_set(&fb_seq, 0);	/* stays 0 until the guest actually calls fki_fb_notify() */
+ 	atomic64_inc(&fb_gen);
+ 	atomic_set(&fb_live, 1);
+ 	mutex_unlock(&fb_lock);
+-	atomic64_inc(&fb_seq);
+ 	fb_wake();
+ }
+ EXPORT_SYMBOL(fki_fb_export);
+@@ -86,9 +87,9 @@ void fki_fb_unexport(void)
+ 	mutex_lock(&fb_lock);
+ 	fb_info.size = 0;
+ 	fb_pa = 0;
++	atomic64_inc(&fb_gen);
+ 	atomic_set(&fb_live, 0);
+ 	mutex_unlock(&fb_lock);
+-	atomic64_inc(&fb_seq);
+ 	fb_wake();
+ }
+ EXPORT_SYMBOL(fki_fb_unexport);
+@@ -146,15 +147,17 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 	struct fb_client *cli = f->private_data;
+ 	struct fki_fb_info info;
+ 	unsigned long flags;
+-	u64 seq, cseq;
++	u64 seq, cseq, gen;
+ 
+ 	mutex_lock(&fb_lock);
+ 	info = fb_info;
++	gen = (u64)atomic64_read(&fb_gen);
+ 	mutex_unlock(&fb_lock);
+ 	seq = (u64)atomic64_read(&fb_seq);
+ 	if (!info.size) {
+ 		if (cli) {
+ 			cli->seen_seq = seq;
++			cli->seen_gen = gen;
+ 			cli->mapped_gen = 0;
+ 		}
+ 		return -ENODEV;
+@@ -171,6 +174,7 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 	if (copy_to_user(buf, (char *)&info + *pos, len))
+ 		return -EFAULT;
+ 	if (cli && *pos == 0) {
++		cli->seen_gen = gen;
+ 		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
+ 			cli->seen_seq = seq;
+ 		if (len >= sizeof(info))
+@@ -184,17 +188,18 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
+ {
+ 	struct fb_client *cli = f->private_data;
+ 	unsigned long flags;
+-	u64 seq, cseq;
++	u64 seq, cseq, gen;
+ 
+ 	poll_wait(f, &fb_wait, pt);
++	gen = (u64)atomic64_read(&fb_gen);
+ 	if (cli && cli->mapped_gen &&
+-	    (!atomic_read(&fb_live) || cli->mapped_gen != (u64)atomic64_read(&fb_gen)))
++	    (!atomic_read(&fb_live) || cli->mapped_gen != gen))
+ 		return EPOLLHUP | EPOLLIN | EPOLLRDNORM;
+ 	seq = (u64)atomic64_read(&fb_seq);
+ 	spin_lock_irqsave(&fb_cur_lock, flags);
+ 	cseq = fb_cur.seq;
+ 	spin_unlock_irqrestore(&fb_cur_lock, flags);
+-	if (!cli || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
++	if (!cli || gen != cli->seen_gen || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
+ 		return EPOLLIN | EPOLLRDNORM;
+ 	return 0;
+ }
+@@ -258,10 +263,11 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 			unsigned long n = len >> PAGE_SHIFT, i;
+ 			struct page *pg0 = fki_foreign_page(fb_pa + off);
+ 
+-			if (pg0) {
++			if (pg0 && !is_zone_device_page(pg0)) {
+ 				/*
+ 				 * Refcounted normal-cacheable mapping so dynamically allocated guest DRAM
+-				 * cannot be recycled by Linux while a viewer still holds the mapping.
++				 * (ZONE_MOVABLE / CMA / alloc_contig) cannot be recycled while mapped.
++				 * Static carve-out (ZONE_DEVICE) falls through to remap_pfn_range().
+ 				 */
+ 				put_page(pg0);
+ 				vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
+@@ -279,7 +285,9 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 						break;
+ 				}
+ 			} else {
+-				/* Normal cacheable fallback when fb_pa is not in a tracked foreign region */
++				if (pg0)
++					put_page(pg0);
++				/* Normal cacheable mapping for static carve-out (ZONE_DEVICE) or untracked regions */
+ 				err = remap_pfn_range(vma, vma->vm_start, (fb_pa + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
+ 			}
+ 			if (!err && cli)
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index 14ecb6b..d405742 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -111,7 +111,19 @@ if [ -z "$FKI_BUILTIN" ]; then
+   SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
+     sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+-    sudo rmmod fki 2>/dev/null || true
++    if [ -d /sys/module/fki ] && ! sudo rmmod fki 2>/dev/null; then
++      # Ask any open xnu-sdl-viewer to temporarily release /dev/xnu-fb and /dev/xnu-input while fki reloads
++      pkill -USR1 -x xnu-sdl-viewer 2>/dev/null || true
++      for _ in $(seq 1 15); do
++        sudo rmmod fki 2>/dev/null && break
++        sleep 0.2
++      done
++    fi
++    if [ -d /sys/module/fki ]; then
++      echo "xnulinux-boot.sh: fki.ko is still in use and cannot be reloaded:" >&2
++      sudo fuser -v /dev/xnu-* 2>&1 >&2 || true
++      exit 1
++    fi
+     sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+   fi
+ fi
+diff --git a/tools/hosted/xnu-input.py b/tools/hosted/xnu-input.py
+index 8bffd51..af86b2b 100755
+--- a/tools/hosted/xnu-input.py
++++ b/tools/hosted/xnu-input.py
+@@ -14,7 +14,7 @@
+       sleep SECONDS
+ Several commands can follow one another: xnu-input.py click 640 400 type hello key return
+ """
+-import struct, sys, time
++import os, struct, sys, time
+ 
+ EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+ BTN = {'left': 0x110, 'right': 0x111, 'middle': 0x112}
+@@ -81,7 +81,8 @@ class Input:
+ 
+ 
+ def main(argv):
+-    path, screen = '/var/tmp/xnu-input', '1280x800'
++    path = '/dev/xnu-input' if os.access('/dev/xnu-input', os.W_OK) else '/var/tmp/xnu-input'
++    screen = '1280x800'
+     while argv and argv[0].startswith('--'):
+         opt, value = argv[0], argv[1]
+         argv = argv[2:]
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index 4cc55e9..44edf9f 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -268,6 +268,7 @@ struct sdl_api {
+ };
+ 
+ static volatile sig_atomic_t g_stop;
++static volatile sig_atomic_t g_reopen_fki;
+ 
+ static void on_sig(int sig)
+ {
+@@ -275,6 +276,12 @@ static void on_sig(int sig)
+ 	g_stop = 1;
+ }
+ 
++static void on_usr1(int sig)
++{
++	(void)sig;
++	g_reopen_fki = 1;
++}
++
+ static int load_sdl(struct sdl_api *s)
+ {
+ 	s->lib = dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+@@ -834,14 +841,15 @@ struct fb_watcher_ctx {
+ 	int fb_fd;
+ 	int (*push_event)(union sdl_event *);
+ 	volatile sig_atomic_t remap_needed;
++	volatile sig_atomic_t stop_watcher;
+ };
+ 
+ static void *fb_watcher_thread(void *arg)
+ {
+ 	struct fb_watcher_ctx *ctx = (struct fb_watcher_ctx *)arg;
+ 	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
+-	while (!g_stop) {
+-		int r = poll(&pfd, 1, 250);
++	while (!g_stop && !ctx->stop_watcher) {
++		int r = poll(&pfd, 1, 200);
+ 		if (r > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+ 			if (pfd.revents & POLLHUP)
+ 				ctx->remap_needed = 1;
+@@ -1061,6 +1069,7 @@ int main(int argc, char **argv)
+ 
+ 	signal(SIGINT, on_sig);
+ 	signal(SIGTERM, on_sig);
++	signal(SIGUSR1, on_usr1);
+ 
+ 	struct sdl_api sdl = {0};
+ 	if (load_sdl(&sdl) < 0)
+@@ -1184,17 +1193,17 @@ int main(int argc, char **argv)
+ 	uint64_t next_frame_ns = monotonic_ns();
+ 	uint64_t last_seq = fb_info.seq;
+ 	uint64_t last_cursor_seq = 0;
+-	int use_fb_events = (is_dev_fb && fb_fd >= 0 && fb_info.seq > 0 && sdl.PushEvent != NULL);
+ 	int fb_dirty_event = 1;
+ 	void *guest_cursor = NULL;
+ 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
+ 	pthread_t watcher_tid;
+ 	int watcher_started = 0;
+ 	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
+-	if (use_fb_events && pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
++	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
++	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
+ 		watcher_started = 1;
+-	else
+-		use_fb_events = 0;
++	/* Only enable pure event-driven idle once the guest actually increments fb_info.seq via fki_fb_notify(). */
++	int use_fb_events = (watcher_started && fb_info.seq > 0);
+ 	uint8_t *shadow = NULL;
+ 	size_t shadow_bytes = 0;
+ 	int force_full = 1;
+@@ -1265,6 +1274,52 @@ int main(int argc, char **argv)
+ 			hot_frames = HOT_FRAMES_AFTER_EVENT;
+ 		if (g_stop)
+ 			break;
++		if (g_reopen_fki) {
++			/* SIGUSR1 from xnulinux-boot.sh: temporarily release /dev/xnu-fb & /dev/xnu-input so fki.ko can reload. */
++			g_reopen_fki = 0;
++			if (watcher_started) {
++				watcher_ctx.stop_watcher = 1;
++				pthread_join(watcher_tid, NULL);
++				watcher_started = 0;
++				watcher_ctx.stop_watcher = 0;
++			}
++			if (fb_map) {
++				munmap(fb_map, fb_map_bytes);
++				fb_map = NULL;
++			}
++			fb_map_bytes = 0;
++			if (fb_fd >= 0) {
++				close(fb_fd);
++				fb_fd = -1;
++			}
++			if (vi.in_fd >= 0) {
++				close(vi.in_fd);
++				vi.in_fd = -1;
++			}
++			use_fb_events = 0;
++			last_seq = 0;
++			for (int tries = 0; tries < 50 && !g_stop; tries++) {
++				struct timespec ts = { 0, 100000000 }; /* 100 ms */
++				nanosleep(&ts, NULL);
++				if (tries >= 5 && is_dev_fb) {
++					int nfd = open(fb_path, O_RDONLY | O_CLOEXEC);
++					if (nfd >= 0) {
++						fb_fd = nfd;
++						break;
++					}
++				}
++			}
++			vi.in_fd = open_input(vi.in_path);
++			if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent) {
++				watcher_ctx.fb_fd = fb_fd;
++				watcher_ctx.remap_needed = 1;
++				if (pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
++					watcher_started = 1;
++			}
++			force_full = 1;
++			fb_dirty_event = 1;
++			continue;
++		}
+ 
+ 		uint64_t now = monotonic_ns();
+ 		end_scroll_gesture_if_idle(&vi, now);
+@@ -1286,6 +1341,8 @@ int main(int argc, char **argv)
+ 					force_full = 1;
+ 				}
+ 				if (fb_get_info(fb_fd, &fb_info) == 0 && fb_info.size > 0) {
++					if (watcher_started && fb_info.seq > 0)
++						use_fb_events = 1;
+ 					if (fb_info.seq != last_seq) {
+ 						last_seq = fb_info.seq;
+ 						seq_changed = 1;
+@@ -1328,6 +1385,8 @@ int main(int argc, char **argv)
+ 						fb_map = NULL;
+ 					}
+ 					fb_map_bytes = 0;
++					use_fb_events = 0;
++					last_seq = 0;
+ 					force_full = 1;
+ 				}
+ 			}
+diff --git a/tools/hosted/xnu-vnc/xnu-vnc.c b/tools/hosted/xnu-vnc/xnu-vnc.c
+index ca96f84..b21a39e 100644
+--- a/tools/hosted/xnu-vnc/xnu-vnc.c
++++ b/tools/hosted/xnu-vnc/xnu-vnc.c
+@@ -218,7 +218,7 @@ static void usage(void)
+ 
+ int main(int argc, char **argv)
+ {
+-	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = "/var/tmp/xnu-input";
++	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = NULL;
+ 	int port = 5900, fps = 60;
+ 	static const struct option opts[] = {
+ 		{ "listen", required_argument, 0, 'l' }, { "port", required_argument, 0, 'p' },
+@@ -261,9 +261,17 @@ int main(int argc, char **argv)
+ 	}
+ 	fb_w = (int)info.width;
+ 	fb_h = (int)info.height;
+-	input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+-	if (input_fd < 0)
+-		fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
++	if (input_path) {
++		input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
++		if (input_fd < 0)
++			fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
++	} else {
++		input_fd = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
++		if (input_fd < 0)
++			input_fd = open("/var/tmp/xnu-input", O_WRONLY | O_APPEND | O_CLOEXEC);
++		if (input_fd < 0)
++			fprintf(stderr, "xnu-vnc: /dev/xnu-input and /var/tmp/xnu-input: %s (view only)\n", strerror(errno));
++	}
+ 
+ 	char *passwords[2] = { NULL, NULL };
+ 	if (passwd_file) {
+diff --git a/xnu-patches/0028-linux64-nvram-persist.patch b/xnu-patches/0028-linux64-nvram-persist.patch
+index c9d75ba..a451844 100644
+--- a/xnu-patches/0028-linux64-nvram-persist.patch
++++ b/xnu-patches/0028-linux64-nvram-persist.patch
+@@ -61,6 +61,18 @@ diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+  }
+  
+  void
++@@ -1639,6 +1682,11 @@
++ 	UInt64       delta_ns;
++ 	SInt32       delta_secs;
++ 
+++	/* LINUX64 (xnulinux): host backing file has no NOR flash wear; flush NVRAM immediately. */
+++	if (linux64_hook != 0) {
+++		return true;
+++	}
+++
++ 	// delta interval went by
++ 	clock_get_uptime(&delta);
++ 
+ 
+ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+ --- a/iokit/Kernel/IOPlatformExpert.cpp

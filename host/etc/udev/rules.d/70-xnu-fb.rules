@@ -1,0 +1,3 @@
+# The hosted macOS screen and input devices (fki.ko), for viewers run by the user at the seat
+KERNEL=="xnu-fb", TAG+="uaccess"
+KERNEL=="xnu-input", TAG+="uaccess"

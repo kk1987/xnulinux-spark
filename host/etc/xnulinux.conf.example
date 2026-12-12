@@ -1,0 +1,30 @@
+# Example /etc/xnulinux.conf, as used on an RTX Spark N1X laptop (20 cores, 128 GB). Started by xnulinux.service.
+# Memory mode auto-selects from /proc/cmdline:
+# - Primary GRUB entry ("Arch Linux (xnulinux)", movablecore=48G): dynamic DRAM from ZONE_MOVABLE (carve_mb=0).
+#   Linux gets full ~121 GiB when macOS is stopped; starting macOS allocates RAM_MB dynamically and returns 100%
+#   on stop. Adjust RAM_MB (e.g. 16384, 24576, 32768) and run `sudo systemctl restart xnulinux` without rebooting.
+# - Fallback GRUB entry ("Arch Linux (xnulinux, static 16G carve-out)", mem=113350M): legacy 16 GiB static carve-out.
+# CPUs: 8 X925 (cpu5-9,15-17) + 6 A725 (cpu10-14,4), monitor on cpu3; ecpus=0x3f00 marks XNU CPUs 8-13 as E-cores.
+# Changing cpu_list needs `rmmod fki` (the boot script reloads fki.ko only when the module changed).
+if grep -qw 'mem=113350M' /proc/cmdline; then
+  FKI_ARGS="carve_base=0x1C44C00000 carve_mb=16380 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3"
+  RAM_MB=16124
+else
+  FKI_ARGS="carve_base=0 carve_mb=0 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3"
+  RAM_MB=24576
+fi
+CPUS=14
+GPU=auto
+GPU_MODEL="NVIDIA RTX Spark N1X"	# System Information's GPU name (default: nvidia-smi's, "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)")
+SOC_NAME="NVIDIA RTX Spark N1X"	# System Information's chip name ("Chip:", and the GPU's "Chipset Model"; default: lscpu's model of XNU's first CPU, "Cortex-X925")
+BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"
+export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig  # virglrenderer (main + gpu/venus/virglrenderer-patches, Venus) for xnudrmd
+XNU_ARGS="vm16k=1 fb_width=2560 fb_height=1600 ecpus=0x3f00 fb_dump_ms=0"	# 16 KB VM pages (XnuDrm patches 4K PTEs for virglrenderer shm)
+# The guest's state in its own btrfs subvolume (not in snapper's snapshots of /), snapshotted read-only into
+# /var/lib/xnulinux-snapshots/ at each clean stop (xnulinux.service.d/snapshot.conf, /usr/local/sbin/xnulinux-snapshot).
+DISK=/var/lib/xnulinux/mac.img
+MAC_CONF=/var/lib/xnulinux/mac.conf
+KEYSTORE=/var/lib/xnulinux/xnu-keystore.bin
+NVRAM=/var/lib/xnulinux/xnu-nvram.bin
+# Static trust cache: macOS 27.2's plus our own platform binaries (scripts/add-trustcache.py; USB/IP client)
+TRUSTCACHE=xnu/trustcache-local.bin

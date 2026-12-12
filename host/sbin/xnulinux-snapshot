@@ -1,0 +1,21 @@
+#!/bin/bash
+# ExecStopPost of xnulinux.service: a read-only btrfs snapshot of /var/lib/xnulinux (the guest's disk, mac.conf and
+# keystore) after a clean stop only (SERVICE_RESULT=success: ExecStop's in-guest sync, or a shutdown from inside the
+# guest). A run that panicked, timed out or was killed leaves the snapshots alone. Kept: the newest 3, plus the newest of
+# each day for 7 days. Run by hand with --force to take one regardless.
+set -eu
+SRC=/var/lib/xnulinux; DST=/var/lib/xnulinux-snapshots
+if [ "${1:-}" != --force ] && [ "${SERVICE_RESULT:-}" != success ]; then
+  echo "xnulinux-snapshot: skipped (service result ${SERVICE_RESULT:-unknown})"; exit 0
+fi
+lsmod | grep -q '^xnu ' && { echo "xnulinux-snapshot: xnu.ko still loaded, skipped"; exit 0; }
+name=$(date +%Y%m%d-%H%M%S)
+btrfs -q subvolume snapshot -r "$SRC" "$DST/$name"
+echo "xnulinux-snapshot: $DST/$name"
+cutoff=$(date -d '7 days ago' +%Y%m%d); n=0; declare -A day
+for s in $(ls -1 "$DST" | grep -E '^[0-9]{8}-[0-9]{6}$' | sort -r); do
+  n=$((n + 1)); d=${s%-*}
+  if [ $n -le 3 ]; then day[$d]=1; continue; fi
+  if [ -z "${day[$d]:-}" ] && [ "$d" -ge "$cutoff" ]; then day[$d]=1; continue; fi
+  btrfs -q subvolume delete "$DST/$s" && echo "xnulinux-snapshot: dropped $s"
+done

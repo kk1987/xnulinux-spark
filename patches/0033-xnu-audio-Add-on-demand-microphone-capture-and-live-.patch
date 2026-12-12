@@ -1,0 +1,1346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 12 Dec 2026 13:17:12 -0800
+Subject: [PATCH 33/34] xnu-audio: Add on-demand microphone capture and live
+ latency sync
+
+Extend the hosted macOS AudioServerPlugIn and PipeWire UDP sink with
+reverse microphone capture and real-time A/V sync latency feedback:
+
+- Add a second CoreAudio device, "xnulinux Microphone" (default input,
+  stereo 48 kHz float32, independent volume and mute controls), backed
+  by an on-demand PipeWire capture stream (PW_STREAM_FLAG_INACTIVE) so
+  the host microphone indicator and DSP stay idle when no macOS app is
+  recording.
+- Protocol extensions on 192.168.77.1:47130: XAC1 start/keepalive/stop
+  control (500 ms keepalive, 2.5 s timeout fallback) and XAM1 5 ms
+  (240-frame) s16le capture datagrams bridged via lock-free SPSC rings
+  with bounded guest jitter buffering (20 ms target, 50 ms cap).
+- Read live PipeWire + hardware delay via pw_stream_get_time_n() on
+  both streams and send XAL1 latency telemetry to XnuAudio.driver at
+  activation and 1 Hz. The plug-in snaps on the first measurement and
+  then updates kAudioDevicePropertyLatency with a 5 ms hysteresis band
+  via PropertiesChanged.
+
+Verified live on HP OmniBook X 14 (macOS 27.2, PipeWire 1.6.12): both
+devices register as defaults, live latency calibrates from 50/30 ms to
+38.4/26.0 ms, System Settings Sound Input streams 198,144 frames with
+99.94% non-zero mic PCM and 0 host overflows, and capture returns to
+[init] immediately on stop.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+---
+ tools/hosted/xnu-audio/README.md        |  31 +-
+ tools/hosted/xnu-audio/XnuAudio.c       | 519 +++++++++++++++++++-----
+ tools/hosted/xnu-audio/xnu-audio-sink.c | 317 +++++++++++++--
+ 3 files changed, 720 insertions(+), 147 deletions(-)
+
+diff --git a/tools/hosted/xnu-audio/README.md b/tools/hosted/xnu-audio/README.md
+index 79befd0..d40f692 100644
+--- a/tools/hosted/xnu-audio/README.md
++++ b/tools/hosted/xnu-audio/README.md
+@@ -1,11 +1,16 @@
+ # xnu-audio: the hosted macOS's sound on the Linux host
+ 
+-The hosted system gets one output device, "xnulinux Speakers" (stereo, 48 kHz, volume and mute), and what it plays
+-comes out of the Linux host's PipeWire:
++The hosted system gets two CoreAudio devices (both stereo, 48 kHz float32, with independent volume and mute controls),
++bridged to the Linux host's PipeWire over a single UDP socket:
++
++- **"xnulinux Speakers"** (default output): playback sent from macOS to the host's default PipeWire sink.
++- **"xnulinux Microphone"** (default input): on-demand capture from the host's default PipeWire source; the host's
++  PipeWire capture stream starts `PW_STREAM_FLAG_INACTIVE` and only activates while a macOS app is actively recording.
+ 
+ ```
+-applications → coreaudiod → XnuAudio.driver (a HAL plug-in) → UDP over the hosted Ethernet link
+-  → 192.168.77.1:47130 → xnu-audio-sink (a user service on the host) → PipeWire
++Playback:  apps → coreaudiod → XnuAudio.driver → XAU1 UDP → 192.168.77.1:47130 → xnu-audio-sink → PipeWire sink
++Capture:   PipeWire source → xnu-audio-sink → XAM1 UDP (on XAC1 start/keepalive) → XnuAudio.driver → coreaudiod → apps
++Telemetry: xnu-audio-sink (pw_stream_get_time_n) → XAL1 UDP → XnuAudio.driver (dynamic kAudioDevicePropertyLatency)
+ ```
+ 
+ | File | What it is |
+@@ -13,7 +18,7 @@ applications → coreaudiod → XnuAudio.driver (a HAL plug-in) → UDP over the
+ | `XnuAudio.c`, `Info.plist` | the AudioServerPlugIn, arm64e (coreaudiod's driver service loads no other slice) |
+ | `xnu-btaudio-stub.c`, `org.xnulinux.btaudio-stub.plist` | holds `com.apple.BTAudioHALPlugin.xpc` (below) |
+ | `build-darwin.sh` | builds both into `dist/` (on macOS) |
+-| `xnu-audio-sink.c`, `xnu-audio-sink.service` | the host side: a PipeWire playback stream, as a systemd user unit |
++| `xnu-audio-sink.c`, `xnu-audio-sink.service` | the host side: PipeWire playback + on-demand capture + latency telemetry, as a systemd user unit |
+ 
+ ## Install
+ 
+@@ -47,9 +52,19 @@ a line for each second with a stall, a lost datagram, an underrun or a drop (`jo
+   bandwidth and within 500 ppm: at `SPA_DLL_BW_MAX` the queue's few milliseconds of jitter came out as pitch swings of
+   0.2 to 0.5 %. A stall of the graph that piles up more than 15 ms over the target is dropped back to it at once, so
+   the sound stays where the device's reported latency (50 ms) says it is.
+-- **Realtime.** The sink's process callback runs in PipeWire's data thread, which needs realtime scheduling (rtkit)
+-  to keep its deadline while the hosted system keeps the CPUs busy: on a host without rtkit, both PipeWire's own data
++- **Realtime.** The sink's process callbacks run in PipeWire's data thread, which needs realtime scheduling (rtkit)
++  to keep their deadline while the hosted system keeps the CPUs busy: on a host without rtkit, both PipeWire's own data
+   thread and the sink's ran `SCHED_OTHER`, and every stall of 19 to 24 ms between cycles was a click.
++- **Real-time A/V sync latency calibration.** The sink reads live PipeWire + hardware delay via `pw_stream_get_time_n()`
++  on both playback and capture streams, adds the EMA-smoothed ring queue depth, and sends `XAL1` telemetry packets back to
++  `XnuAudio.driver` on stream activation and at 1 Hz. The plug-in snaps immediately on the first measurement and then
++  updates `kAudioDevicePropertyLatency` with a 5 ms (240-frame) hysteresis deadband, firing `PropertiesChanged` so
++  AVFoundation, Safari and QuickTime stay in sync across internal speakers, wired headphones and Bluetooth outputs.
++- **On-demand microphone capture.** The host creates a second PipeWire input stream (`macOS (xnulinux) Mic`) with
++  `PW_STREAM_FLAG_INACTIVE` so no microphone indicator or DSP wakeup occurs when idle. When a macOS client starts input
++  IO, `XnuAudio.driver` sends `XAC1` start/keepalive datagrams (every 500 ms) and receives 5 ms (240-frame) `XAM1` s16le
++  datagrams into a bounded-latency SPSC ring (20 ms target, 50 ms cap). Stopping input IO sends `XAC1` stop immediately
++  (with a 2.5 s timeout fallback if the guest crashes).
+ 
+ ## coreaudiod and Bluetooth
+ 
+@@ -72,7 +87,7 @@ and with Safari, had no click; the pitch stayed within about 520 ppm.
+ 
+ ## Limits
+ 
+-- Output only, 48 kHz only (other rates are converted by coreaudiod), 16-bit on the link.
++- 48 kHz only (other rates are converted by coreaudiod), 16-bit on the link.
+ - The link is the hosted Ethernet's; the sink trusts any datagram that reaches its address and port.
+ - If the sink is killed as soon as it gets realtime priority: libpipewire-module-rt asks the desktop portal through
+   the session bus, and a portal that answers `RTTimeUSecMax` 0 sets `RLIMIT_RTTIME` to 0. A drop-in with
+diff --git a/tools/hosted/xnu-audio/XnuAudio.c b/tools/hosted/xnu-audio/XnuAudio.c
+index dc3529e..b0b183d 100644
+--- a/tools/hosted/xnu-audio/XnuAudio.c
++++ b/tools/hosted/xnu-audio/XnuAudio.c
+@@ -1,61 +1,88 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-// XnuAudio: the hosted macOS's speakers, an AudioServerPlugIn whose sound plays on the Linux host.
++// XnuAudio: the hosted macOS's speakers and microphone, an AudioServerPlugIn bridged to the Linux host's PipeWire.
+ //
+-// One output device ("xnulinux Speakers"): stereo, 48 kHz, with a volume and a mute control. coreaudiod mixes what the
+-// applications play into it; each IO cycle's mix is converted to s16 (volume and mute applied) and queued with its
+-// sample time, and a sender thread sends every frame to the host when it is due, in UDP datagrams to xnu-audio-sink
+-// (192.168.77.1:47130, the host's end of the hosted Ethernet link).
++// Two virtual CoreAudio devices (both stereo, 48 kHz float32, independent volume and mute controls):
++// 1. "xnulinux Speakers" (output): coreaudiod mixes playback into an SPSC slot queue; a sender thread paces frames by
++//    the device clock (mach_absolute_time) in XAU1 UDP datagrams to xnu-audio-sink (192.168.77.1:47130).
++// 2. "xnulinux Microphone" (input): on-demand capture. When a macOS app starts input IO, a receiver thread sends XAC1
++//    start/keepalive datagrams to 192.168.77.1:47130 so the host activates its PipeWire capture stream only while
++//    recording, and receives XAM1 s16le capture datagrams into a bounded-latency SPSC ring read by ReadInput.
+ //
+-// Why a sender thread: an application's IO cycle can be far ahead of time and large (Safari's are 4096 frames, 85 ms),
+-// and sent as they come the frames reach the host in bursts, which a short queue there turns into gaps. The device's
+-// clock is the host time (mach_absolute_time) at the nominal rate, from the anchor taken at StartIO, so sample time s
+-// is due at anchor + s * ticks per frame; the sender wakes every few milliseconds and sends what has come due, and the
+-// host receives a steady stream it can keep a short queue of.
++// Real-time A/V sync calibration: xnu-audio-sink sends XAL1 telemetry packets carrying live PipeWire + hardware + ring
++// latency (in 48 kHz frames). Both devices update kAudioDevicePropertyLatency dynamically (with 5 ms hysteresis) and
++// notify coreaudiod via PropertiesChanged so AVFoundation/WebKit/QuickTime stay in sync across speakers, wired
++// headphones, and Bluetooth outputs.
+ //
+-// The device's latency (LATENCY_FRAMES) is what the host adds: its queue, PipeWire's quantum and the sound card. The
+-// plug-in runs in coreaudiod's sandboxed driver service: AudioServerPlugIn_Network in Info.plist lets it use a socket.
++// The plug-in runs in coreaudiod's sandboxed driver service: AudioServerPlugIn_Network in Info.plist lets it use UDP.
+ #include <CoreAudio/AudioServerPlugIn.h>
+ #include <mach/mach_time.h>
++#include <os/log.h>
+ #include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
+ #include <math.h>
+ #include <netinet/in.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/socket.h>
++#include <sys/time.h>
+ #include <unistd.h>
+ 
+-#define RATE		48000
+-#define CHANNELS	2
+-#define FRAME		(CHANNELS * sizeof(int16_t))
+-#define SINK_ADDR	"192.168.77.1"
+-#define SINK_PORT	47130
+-#define MAGIC		0x31554158u	/* "XAU1" */
+-#define PACKET_FRAMES	960		/* frames in one datagram, at most: 20 ms, 3840 bytes */
+-#define TICK_MS		5		/* how often the sender looks for frames that have come due */
+-#define PERIOD		16384		/* the zero time stamp period, in frames */
+-#define LATENCY_FRAMES	2400		/* 50 ms: the host's queue (30 ms), PipeWire's quantum and the sound card */
+-#define SLOT_FRAMES	4096		/* the queue between the IO thread and the sender: slots of up to this many frames */
+-#define SLOTS		64		/* 5 s of 4096-frame cycles */
+-#define MIN_DB		-64.0
+-
+-/* the datagram: this header, then frames s16le stereo interleaved. seq counts datagrams (a gap in it is datagrams lost);
+- * sample is the sample time of the first frame */
+-struct packet_header { uint32_t magic, frames, seq, reserved; uint64_t sample; };
++#define RATE			48000
++#define CHANNELS		2
++#define FRAME			(CHANNELS * sizeof(int16_t))
++#define SINK_ADDR		"192.168.77.1"
++#define SINK_PORT		47130
++#define MAGIC_PLAY		0x31554158u	/* "XAU1": guest -> host playback PCM */
++#define MAGIC_MIC		0x314d4158u	/* "XAM1": host -> guest capture PCM */
++#define MAGIC_CTRL		0x31434158u	/* "XAC1": guest -> host mic start/keepalive/stop */
++#define MAGIC_LAT		0x314c4158u	/* "XAL1": host -> guest latency telemetry */
++#define PACKET_FRAMES		960		/* frames in one playback datagram, at most: 20 ms, 3840 bytes */
++#define MAX_MIC_PACKET_FRAMES	2048
++#define TICK_MS			5		/* how often the sender looks for frames that have come due */
++#define PERIOD			16384		/* the zero time stamp period, in frames */
++#define LATENCY_FRAMES		2400		/* initial 50 ms output latency before first XAL1 telemetry */
++#define MIC_LATENCY_FRAMES	1440		/* initial 30 ms input latency before first XAL1 telemetry */
++#define LAT_HYSTERESIS_FRAMES	240		/* 5 ms deadband before firing PropertiesChanged */
++#define SLOT_FRAMES		4096		/* the queue between the IO thread and the sender: slots of up to this many frames */
++#define SLOTS			64		/* 5 s of 4096-frame cycles */
++#define MIC_RING_FRAMES		RATE		/* 1 s capture ring */
++#define MIC_TARGET_FRAMES	960		/* 20 ms jitter buffer on guest input */
++#define MIC_TOO_MUCH_FRAMES	2400		/* 50 ms cap: trim excess back to MIC_TARGET_FRAMES to bound drift */
++#define MIN_DB			-64.0
+ 
+-enum { OBJ_PLUGIN = kAudioObjectPlugInObject, OBJ_DEVICE, OBJ_STREAM, OBJ_VOLUME, OBJ_MUTE };
++struct packet_header { uint32_t magic, frames, seq, reserved; uint64_t sample; };
++struct ctrl_packet { uint32_t magic, cmd, seq, reserved; };
++struct latency_packet { uint32_t magic, out_latency_frames, in_latency_frames, flags; };
++
++enum {
++	OBJ_PLUGIN = kAudioObjectPlugInObject,
++	OBJ_DEVICE,
++	OBJ_STREAM,
++	OBJ_VOLUME,
++	OBJ_MUTE,
++	OBJ_MIC_DEVICE,
++	OBJ_MIC_STREAM,
++	OBJ_MIC_VOLUME,
++	OBJ_MIC_MUTE,
++};
+ 
+ static AudioServerPlugInHostRef host;
+-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;	/* the state below that is not atomic */
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;	/* state below that is not atomic */
++static Float64 ticks_per_frame;
++
++/* Output device ("xnulinux Speakers") state */
+ static UInt32 io_clients;
+-static Float64 volume = 1.0;	/* scalar 0..1 */
++static Float64 volume = 1.0;
+ static bool muted;
+-static _Atomic float gain = 1.0f;	/* what the IO thread multiplies by: volume and mute */
+-static uint64_t anchor;		/* host time of sample 0 */
+-static Float64 ticks_per_frame;
++static _Atomic float gain = 1.0f;
++static uint64_t anchor;
+ static UInt64 timestamp_seed = 1;
++static _Atomic uint32_t out_latency_frames = LATENCY_FRAMES;
++static _Atomic bool out_lat_calibrated;
+ 
+-/* single-producer (the IO thread), single-consumer (the sender) slots */
+ struct slot { uint64_t sample; uint32_t frames; int16_t pcm[SLOT_FRAMES * CHANNELS]; };
+ static struct slot slots[SLOTS];
+ static _Atomic uint32_t slot_head, slot_tail;
+@@ -63,17 +90,88 @@ static pthread_t sender;
+ static _Atomic bool sender_stop;
+ static bool sender_running;
+ 
++/* Input device ("xnulinux Microphone") state */
++static UInt32 mic_io_clients;
++static Float64 mic_volume = 1.0;
++static bool mic_muted;
++static _Atomic float mic_gain = 1.0f;
++static uint64_t mic_anchor;
++static UInt64 mic_timestamp_seed = 1;
++static _Atomic uint32_t in_latency_frames = MIC_LATENCY_FRAMES;
++static _Atomic bool in_lat_calibrated;
++
++static int16_t mic_ring[MIC_RING_FRAMES * CHANNELS];
++static _Atomic uint32_t mic_head, mic_tail;	/* frames, free-running */
++static _Atomic bool mic_buffering = true;
++static _Atomic uint64_t mic_rx_pkts, mic_rx_frames, mic_read_frames;
++static pthread_t mic_thread;
++static _Atomic bool mic_stop;
++static bool mic_running;
++
+ static Float64 db_of(Float64 scalar) { return scalar <= 0 ? MIN_DB : fmax(MIN_DB, 20.0 * log10(scalar * scalar)); }
+ static Float64 scalar_of(Float64 db) { return db <= MIN_DB ? 0 : sqrt(pow(10.0, db / 20.0)); }	/* a squared taper */
+ 
+ static void set_gain(void) { atomic_store(&gain, muted ? 0.0f : (float)(volume * volume)); }
++static void set_mic_gain(void) { atomic_store(&mic_gain, mic_muted ? 0.0f : (float)(mic_volume * mic_volume)); }
++
++static void apply_latency_packet(const struct latency_packet *lp, bool update_out, bool update_in)
++{
++	if (lp->magic != MAGIC_LAT) return;
++	if (update_out && (lp->flags & 1u) && lp->out_latency_frames > 0) {
++		uint32_t want = lp->out_latency_frames + (TICK_MS * RATE / 2000);	/* host + half guest pacing tick */
++		if (want < 480) want = 480;
++		if (want > 24000) want = 24000;
++		uint32_t cur = atomic_load_explicit(&out_latency_frames, memory_order_relaxed);
++		bool first = !atomic_exchange_explicit(&out_lat_calibrated, true, memory_order_relaxed);
++		if ((first && want != cur) || abs((int)want - (int)cur) >= LAT_HYSTERESIS_FRAMES) {
++			atomic_store_explicit(&out_latency_frames, want, memory_order_relaxed);
++			if (host) {
++				AudioObjectPropertyAddress pa = {
++					kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain,
++				};
++				host->PropertiesChanged(host, OBJ_DEVICE, 1, &pa);
++			}
++		}
++	}
++	if (update_in && (lp->flags & 2u) && lp->in_latency_frames > 0) {
++		uint32_t want = lp->in_latency_frames + MIC_TARGET_FRAMES;	/* host capture + guest jitter buffer */
++		if (want < 480) want = 480;
++		if (want > 24000) want = 24000;
++		uint32_t cur = atomic_load_explicit(&in_latency_frames, memory_order_relaxed);
++		bool first = !atomic_exchange_explicit(&in_lat_calibrated, true, memory_order_relaxed);
++		if ((first && want != cur) || abs((int)want - (int)cur) >= LAT_HYSTERESIS_FRAMES) {
++			atomic_store_explicit(&in_latency_frames, want, memory_order_relaxed);
++			if (host) {
++				AudioObjectPropertyAddress pa = {
++					kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain,
++				};
++				host->PropertiesChanged(host, OBJ_MIC_DEVICE, 1, &pa);
++			}
++		}
++	}
++}
+ 
+-/* ---- the sender ---- */
++/* ---- output sender thread ---- */
++
++static void drain_play_telemetry(int fd)
++{
++	if (fd < 0) return;
++	struct latency_packet lp;
++	for (;;) {
++		ssize_t n = recv(fd, &lp, sizeof lp, MSG_DONTWAIT);
++		if (n != (ssize_t)sizeof lp) break;
++		apply_latency_packet(&lp, true, false);
++	}
++}
+ 
+ static void *send_loop(void *arg)
+ {
+ 	(void)arg;
+ 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd >= 0) {
++		int fl = fcntl(fd, F_GETFL, 0);
++		if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++	}
+ 	struct sockaddr_in to = { .sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(SINK_PORT) };
+ 	inet_pton(AF_INET, SINK_ADDR, &to.sin_addr);
+ 	static unsigned char buf[sizeof(struct packet_header) + PACKET_FRAMES * FRAME];
+@@ -81,6 +179,7 @@ static void *send_loop(void *arg)
+ 	uint32_t seq = 0;
+ 	uint64_t tick = (uint64_t)(TICK_MS * 1e-3 * RATE * ticks_per_frame);
+ 	for (;;) {
++		drain_play_telemetry(fd);
+ 		uint32_t tail = atomic_load_explicit(&slot_tail, memory_order_relaxed);
+ 		if (tail == atomic_load_explicit(&slot_head, memory_order_acquire)) {
+ 			if (atomic_load(&sender_stop)) break;	/* stopped, and everything queued is sent */
+@@ -103,10 +202,10 @@ static void *send_loop(void *arg)
+ 		}
+ 		while (n) {
+ 			uint32_t k = n < PACKET_FRAMES ? n : PACKET_FRAMES;
+-			struct packet_header h = { MAGIC, k, seq++, 0, s->sample + done };
++			struct packet_header h = { MAGIC_PLAY, k, seq++, 0, s->sample + done };
+ 			memcpy(buf, &h, sizeof h);
+ 			memcpy(buf + sizeof h, s->pcm + done * CHANNELS, k * FRAME);
+-			if (fd >= 0) sendto(fd, buf, sizeof h + k * FRAME, 0, (struct sockaddr *)&to, sizeof to);	/* no host: lost */
++			if (fd >= 0) sendto(fd, buf, sizeof h + k * FRAME, 0, (struct sockaddr *)&to, sizeof to);
+ 			done += k, n -= k;
+ 		}
+ 		if (done == s->frames) {
+@@ -118,7 +217,7 @@ static void *send_loop(void *arg)
+ 	return NULL;
+ }
+ 
+-/* the IO thread: one cycle's mix, float32 stereo, at sample time `sample` */
++/* the output IO thread: one cycle's mix, float32 stereo, at sample time `sample` */
+ static void queue_mix(const float *mix, uint32_t frames, uint64_t sample)
+ {
+ 	float g = atomic_load_explicit(&gain, memory_order_relaxed);
+@@ -137,6 +236,123 @@ static void queue_mix(const float *mix, uint32_t frames, uint64_t sample)
+ 	}
+ }
+ 
++/* ---- input receiver thread (host PipeWire mic -> guest CoreAudio ReadInput) ---- */
++
++static void mic_ring_put(const int16_t *pcm, uint32_t frames)
++{
++	uint32_t head = atomic_load_explicit(&mic_head, memory_order_relaxed);
++	uint32_t tail = atomic_load_explicit(&mic_tail, memory_order_acquire);
++	uint32_t used = head - tail;
++	if (used >= MIC_RING_FRAMES) return;
++	uint32_t room = MIC_RING_FRAMES - used;
++	if (frames > room) frames = room;
++	for (uint32_t done = 0; done < frames;) {
++		uint32_t off = (head + done) % MIC_RING_FRAMES;
++		uint32_t k = frames - done;
++		if (k > MIC_RING_FRAMES - off) k = MIC_RING_FRAMES - off;
++		memcpy(mic_ring + off * CHANNELS, pcm + done * CHANNELS, k * FRAME);
++		done += k;
++	}
++	atomic_store_explicit(&mic_head, head + frames, memory_order_release);
++}
++
++static void read_mic_input(float *dst, uint32_t frames)
++{
++	uint32_t head = atomic_load_explicit(&mic_head, memory_order_acquire);
++	uint32_t tail = atomic_load_explicit(&mic_tail, memory_order_relaxed);
++	uint32_t have = head - tail;
++	bool buf = atomic_load_explicit(&mic_buffering, memory_order_relaxed);
++
++	if ((buf && have >= MIC_TARGET_FRAMES) || (!buf && have > MIC_TOO_MUCH_FRAMES)) {
++		uint32_t skip = have - MIC_TARGET_FRAMES;
++		tail += skip;
++		atomic_store_explicit(&mic_tail, tail, memory_order_release);
++		have = MIC_TARGET_FRAMES;
++		buf = false;
++		atomic_store_explicit(&mic_buffering, false, memory_order_relaxed);
++	}
++	uint32_t n = buf ? 0 : (frames < have ? frames : have);
++	float g = atomic_load_explicit(&mic_gain, memory_order_relaxed) * (1.0f / 32768.0f);
++	for (uint32_t done = 0; done < n;) {
++		uint32_t off = (tail + done) % MIC_RING_FRAMES;
++		uint32_t k = n - done;
++		if (k > MIC_RING_FRAMES - off) k = MIC_RING_FRAMES - off;
++		const int16_t *src = mic_ring + off * CHANNELS;
++		float *out = dst + done * CHANNELS;
++		for (uint32_t i = 0; i < k * CHANNELS; i++)
++			out[i] = (float)src[i] * g;
++		done += k;
++	}
++	if (n > 0) {
++		atomic_store_explicit(&mic_tail, tail + n, memory_order_release);
++		atomic_fetch_add_explicit(&mic_read_frames, n, memory_order_relaxed);
++	}
++	if (n < frames) {
++		memset(dst + n * CHANNELS, 0, (frames - n) * CHANNELS * sizeof(float));
++		if (!buf) atomic_store_explicit(&mic_buffering, true, memory_order_relaxed);
++	}
++}
++
++static void *mic_loop(void *arg)
++{
++	(void)arg;
++	int fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0) return NULL;
++	int rcv = 256 * 1024;
++	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
++	struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };	/* 100 ms poll timeout for stop & keepalive */
++	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++
++	struct sockaddr_in to = { .sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(SINK_PORT) };
++	inet_pton(AF_INET, SINK_ADDR, &to.sin_addr);
++
++	uint32_t ctrl_seq = 0;
++	uint64_t keepalive_ticks = (uint64_t)(0.5 * RATE * ticks_per_frame);	/* 500 ms */
++	uint64_t next_ka = 0;
++	static unsigned char buf[sizeof(struct packet_header) + MAX_MIC_PACKET_FRAMES * FRAME];
++
++	while (!atomic_load_explicit(&mic_stop, memory_order_acquire)) {
++		uint64_t now = mach_absolute_time();
++		if (now >= next_ka) {
++			struct ctrl_packet cp = { MAGIC_CTRL, 1, ctrl_seq++, 0 };
++			(void)sendto(fd, &cp, sizeof cp, 0, (struct sockaddr *)&to, sizeof to);
++			next_ka = now + keepalive_ticks;
++		}
++		ssize_t n = recv(fd, buf, sizeof buf, 0);
++		if (n < (ssize_t)sizeof(uint32_t)) continue;
++		uint32_t magic;
++		memcpy(&magic, buf, sizeof magic);
++		if (magic == MAGIC_LAT && n == (ssize_t)sizeof(struct latency_packet)) {
++			struct latency_packet lp;
++			memcpy(&lp, buf, sizeof lp);
++			apply_latency_packet(&lp, false, true);
++			continue;
++		}
++		if (magic == MAGIC_MIC && n >= (ssize_t)sizeof(struct packet_header)) {
++			struct packet_header h;
++			memcpy(&h, buf, sizeof h);
++			if (h.frames <= MAX_MIC_PACKET_FRAMES && (size_t)n == sizeof h + (size_t)h.frames * FRAME) {
++				atomic_fetch_add_explicit(&mic_rx_pkts, 1, memory_order_relaxed);
++				atomic_fetch_add_explicit(&mic_rx_frames, h.frames, memory_order_relaxed);
++				mic_ring_put((const int16_t *)(buf + sizeof h), h.frames);
++			}
++		}
++	}
++	/* Tell the host immediately so the PipeWire capture stream and mic indicator turn off without waiting for timeout. */
++	for (int i = 0; i < 2; i++) {
++		struct ctrl_packet cp = { MAGIC_CTRL, 0, ctrl_seq++, 0 };
++		(void)sendto(fd, &cp, sizeof cp, 0, (struct sockaddr *)&to, sizeof to);
++		if (i == 0) usleep(2000);
++	}
++	os_log_info(OS_LOG_DEFAULT, "XnuAudio mic session: rx_pkts=%llu rx_frames=%llu read_frames=%llu in_lat=%u",
++		    atomic_load_explicit(&mic_rx_pkts, memory_order_relaxed),
++		    atomic_load_explicit(&mic_rx_frames, memory_order_relaxed),
++		    atomic_load_explicit(&mic_read_frames, memory_order_relaxed),
++		    atomic_load_explicit(&in_latency_frames, memory_order_relaxed));
++	close(fd);
++	return NULL;
++}
++
+ /* ---- properties ---- */
+ 
+ static const AudioStreamBasicDescription format = {
+@@ -148,8 +364,11 @@ static const AudioStreamBasicDescription format = {
+ 
+ #define DEVICE_UID	"org.xnulinux.audio.speakers"
+ #define MODEL_UID	"org.xnulinux.audio.model"
++#define MIC_DEVICE_UID	"org.xnulinux.audio.microphone"
++#define MIC_MODEL_UID	"org.xnulinux.audio.mic.model"
+ 
+ static bool output_scope(AudioObjectPropertyScope s) { return s == kAudioObjectPropertyScopeGlobal || s == kAudioObjectPropertyScopeOutput; }
++static bool input_scope(AudioObjectPropertyScope s) { return s == kAudioObjectPropertyScopeGlobal || s == kAudioObjectPropertyScopeInput; }
+ 
+ static Boolean has_property(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a)
+ {
+@@ -164,6 +383,7 @@ static Boolean has_property(AudioServerPlugInDriverRef d, AudioObjectID obj, pid
+ 		}
+ 		return false;
+ 	case OBJ_DEVICE:
++	case OBJ_MIC_DEVICE:
+ 		switch (a->mSelector) {
+ 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
+ 		case kAudioObjectPropertyName: case kAudioObjectPropertyManufacturer: case kAudioObjectPropertyOwnedObjects:
+@@ -179,6 +399,7 @@ static Boolean has_property(AudioServerPlugInDriverRef d, AudioObjectID obj, pid
+ 		}
+ 		return false;
+ 	case OBJ_STREAM:
++	case OBJ_MIC_STREAM:
+ 		switch (a->mSelector) {
+ 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
+ 		case kAudioStreamPropertyIsActive: case kAudioStreamPropertyDirection: case kAudioStreamPropertyTerminalType:
+@@ -189,6 +410,7 @@ static Boolean has_property(AudioServerPlugInDriverRef d, AudioObjectID obj, pid
+ 		}
+ 		return false;
+ 	case OBJ_VOLUME:
++	case OBJ_MIC_VOLUME:
+ 		switch (a->mSelector) {
+ 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
+ 		case kAudioControlPropertyScope: case kAudioControlPropertyElement: case kAudioLevelControlPropertyScalarValue:
+@@ -198,6 +420,7 @@ static Boolean has_property(AudioServerPlugInDriverRef d, AudioObjectID obj, pid
+ 		}
+ 		return false;
+ 	case OBJ_MUTE:
++	case OBJ_MIC_MUTE:
+ 		switch (a->mSelector) {
+ 		case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
+ 		case kAudioControlPropertyScope: case kAudioControlPropertyElement: case kAudioBooleanControlPropertyValue:
+@@ -249,22 +472,32 @@ static UInt32 value_size(AudioObjectID obj, const AudioObjectPropertyAddress *a)
+ }
+ 
+ /* the objects of a list property, for the scope asked */
+-static UInt32 object_list(AudioObjectID obj, const AudioObjectPropertyAddress *a, AudioObjectID out[3])
++static UInt32 object_list(AudioObjectID obj, const AudioObjectPropertyAddress *a, AudioObjectID out[4])
+ {
+ 	switch (a->mSelector) {
+ 	case kAudioObjectPropertyOwnedObjects:
+-		if (obj == OBJ_PLUGIN) return out[0] = OBJ_DEVICE, 1;
++		if (obj == OBJ_PLUGIN) return out[0] = OBJ_DEVICE, out[1] = OBJ_MIC_DEVICE, 2;
+ 		if (obj == OBJ_DEVICE) {
+ 			if (a->mScope == kAudioObjectPropertyScopeInput) return 0;
+ 			return out[0] = OBJ_STREAM, out[1] = OBJ_VOLUME, out[2] = OBJ_MUTE, 3;
+ 		}
++		if (obj == OBJ_MIC_DEVICE) {
++			if (a->mScope == kAudioObjectPropertyScopeOutput) return 0;
++			return out[0] = OBJ_MIC_STREAM, out[1] = OBJ_MIC_VOLUME, out[2] = OBJ_MIC_MUTE, 3;
++		}
+ 		return 0;
+-	case kAudioPlugInPropertyDeviceList: case kAudioDevicePropertyRelatedDevices:
+-		return out[0] = OBJ_DEVICE, 1;
++	case kAudioPlugInPropertyDeviceList:
++		return out[0] = OBJ_DEVICE, out[1] = OBJ_MIC_DEVICE, 2;
++	case kAudioDevicePropertyRelatedDevices:
++		return out[0] = obj, 1;
+ 	case kAudioDevicePropertyStreams:
+-		return output_scope(a->mScope) ? (out[0] = OBJ_STREAM, 1) : 0;
++		if (obj == OBJ_DEVICE) return output_scope(a->mScope) ? (out[0] = OBJ_STREAM, 1) : 0;
++		if (obj == OBJ_MIC_DEVICE) return input_scope(a->mScope) ? (out[0] = OBJ_MIC_STREAM, 1) : 0;
++		return 0;
+ 	case kAudioObjectPropertyControlList:
+-		return output_scope(a->mScope) ? (out[0] = OBJ_VOLUME, out[1] = OBJ_MUTE, 2) : 0;
++		if (obj == OBJ_DEVICE) return output_scope(a->mScope) ? (out[0] = OBJ_VOLUME, out[1] = OBJ_MUTE, 2) : 0;
++		if (obj == OBJ_MIC_DEVICE) return input_scope(a->mScope) ? (out[0] = OBJ_MIC_VOLUME, out[1] = OBJ_MIC_MUTE, 2) : 0;
++		return 0;
+ 	}
+ 	return 0;
+ }
+@@ -276,7 +509,7 @@ static OSStatus get_size(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 	if (!has_property(d, obj, pid, a)) return kAudioHardwareUnknownPropertyError;
+ 	UInt32 n = value_size(obj, a);
+ 	if (!n) {
+-		AudioObjectID list[3];
++		AudioObjectID list[4];
+ 		n = object_list(obj, a, list) * sizeof(AudioObjectID);
+ 	}
+ 	*out = n;
+@@ -289,7 +522,7 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 	if (!has_property(d, obj, pid, a)) return kAudioHardwareUnknownPropertyError;
+ 	UInt32 need = value_size(obj, a);
+ 	if (!need) {	/* object lists: as many as fit */
+-		AudioObjectID list[3];
++		AudioObjectID list[4];
+ 		UInt32 n = object_list(obj, a, list);
+ 		if (n > size / sizeof(AudioObjectID)) n = size / sizeof(AudioObjectID);
+ 		memcpy(out, list, n * sizeof(AudioObjectID));
+@@ -303,23 +536,39 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ #define STR(v)	(*(CFStringRef *)out = CFSTR(v))
+ 	switch (a->mSelector) {
+ 	case kAudioObjectPropertyBaseClass:
+-		U32(obj == OBJ_VOLUME ? kAudioLevelControlClassID : obj == OBJ_MUTE ? kAudioBooleanControlClassID : kAudioObjectClassID);
++		U32((obj == OBJ_VOLUME || obj == OBJ_MIC_VOLUME) ? kAudioLevelControlClassID :
++		    (obj == OBJ_MUTE || obj == OBJ_MIC_MUTE) ? kAudioBooleanControlClassID : kAudioObjectClassID);
+ 		return 0;
+ 	case kAudioObjectPropertyClass:
+-		U32(obj == OBJ_PLUGIN ? kAudioPlugInClassID : obj == OBJ_DEVICE ? kAudioDeviceClassID : obj == OBJ_STREAM ?
+-		    kAudioStreamClassID : obj == OBJ_VOLUME ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
++		U32(obj == OBJ_PLUGIN ? kAudioPlugInClassID :
++		    (obj == OBJ_DEVICE || obj == OBJ_MIC_DEVICE) ? kAudioDeviceClassID :
++		    (obj == OBJ_STREAM || obj == OBJ_MIC_STREAM) ? kAudioStreamClassID :
++		    (obj == OBJ_VOLUME || obj == OBJ_MIC_VOLUME) ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
+ 		return 0;
+ 	case kAudioObjectPropertyOwner:
+-		U32(obj == OBJ_PLUGIN ? kAudioObjectUnknown : obj == OBJ_DEVICE ? OBJ_PLUGIN : OBJ_DEVICE);
++		U32(obj == OBJ_PLUGIN ? kAudioObjectUnknown :
++		    (obj == OBJ_DEVICE || obj == OBJ_MIC_DEVICE) ? OBJ_PLUGIN :
++		    (obj == OBJ_MIC_STREAM || obj == OBJ_MIC_VOLUME || obj == OBJ_MIC_MUTE) ? OBJ_MIC_DEVICE : OBJ_DEVICE);
++		return 0;
++	case kAudioObjectPropertyName:
++		*(CFStringRef *)out = (obj == OBJ_MIC_DEVICE) ? CFSTR("xnulinux Microphone") : CFSTR("xnulinux Speakers");
+ 		return 0;
+-	case kAudioObjectPropertyName: STR("xnulinux Speakers"); return 0;
+ 	case kAudioObjectPropertyManufacturer: STR("xnulinux"); return 0;
+ 	case kAudioPlugInPropertyResourceBundle: STR(""); return 0;
+-	case kAudioDevicePropertyDeviceUID: STR(DEVICE_UID); return 0;
+-	case kAudioDevicePropertyModelUID: STR(MODEL_UID); return 0;
++	case kAudioDevicePropertyDeviceUID:
++		*(CFStringRef *)out = (obj == OBJ_MIC_DEVICE) ? CFSTR(MIC_DEVICE_UID) : CFSTR(DEVICE_UID);
++		return 0;
++	case kAudioDevicePropertyModelUID:
++		*(CFStringRef *)out = (obj == OBJ_MIC_DEVICE) ? CFSTR(MIC_MODEL_UID) : CFSTR(MODEL_UID);
++		return 0;
+ 	case kAudioPlugInPropertyTranslateUIDToDevice: {
+ 		CFStringRef uid = qsize == sizeof(CFStringRef) && q ? *(const CFStringRef *)q : NULL;
+-		U32(uid && CFStringCompare(uid, CFSTR(DEVICE_UID), 0) == kCFCompareEqualTo ? OBJ_DEVICE : kAudioObjectUnknown);
++		if (uid && CFStringCompare(uid, CFSTR(DEVICE_UID), 0) == kCFCompareEqualTo)
++			U32(OBJ_DEVICE);
++		else if (uid && CFStringCompare(uid, CFSTR(MIC_DEVICE_UID), 0) == kCFCompareEqualTo)
++			U32(OBJ_MIC_DEVICE);
++		else
++			U32(kAudioObjectUnknown);
+ 		return 0;
+ 	}
+ 	case kAudioDevicePropertyTransportType: U32(kAudioDeviceTransportTypeVirtual); return 0;
+@@ -327,14 +576,22 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 	case kAudioDevicePropertyDeviceIsAlive: U32(1); return 0;
+ 	case kAudioDevicePropertyDeviceIsRunning:
+ 		pthread_mutex_lock(&lock);
+-		U32(io_clients > 0);
++		U32(obj == OBJ_MIC_DEVICE ? (mic_io_clients > 0) : (io_clients > 0));
+ 		pthread_mutex_unlock(&lock);
+ 		return 0;
+-	case kAudioDevicePropertyDeviceCanBeDefaultDevice: case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+-		U32(output_scope(a->mScope));
++	case kAudioDevicePropertyDeviceCanBeDefaultDevice:
++		U32(obj == OBJ_MIC_DEVICE ? input_scope(a->mScope) : output_scope(a->mScope));
++		return 0;
++	case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
++		U32(obj == OBJ_DEVICE && output_scope(a->mScope));
+ 		return 0;
+-	case kAudioDevicePropertyLatency:	/* the same selector as kAudioStreamPropertyLatency: the stream adds none */
+-		U32(obj == OBJ_DEVICE && output_scope(a->mScope) ? LATENCY_FRAMES : 0);
++	case kAudioDevicePropertyLatency:	/* same selector as kAudioStreamPropertyLatency: the stream adds none */
++		if (obj == OBJ_DEVICE && output_scope(a->mScope))
++			U32(atomic_load_explicit(&out_latency_frames, memory_order_relaxed));
++		else if (obj == OBJ_MIC_DEVICE && input_scope(a->mScope))
++			U32(atomic_load_explicit(&in_latency_frames, memory_order_relaxed));
++		else
++			U32(0);
+ 		return 0;
+ 	case kAudioDevicePropertySafetyOffset: U32(0); return 0;
+ 	case kAudioDevicePropertyIsHidden: U32(0); return 0;
+@@ -347,8 +604,12 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 		((UInt32 *)out)[0] = 1, ((UInt32 *)out)[1] = 2;
+ 		return 0;
+ 	case kAudioStreamPropertyIsActive: U32(1); return 0;
+-	case kAudioStreamPropertyDirection: U32(0); return 0;	/* output */
+-	case kAudioStreamPropertyTerminalType: U32(kAudioStreamTerminalTypeSpeaker); return 0;
++	case kAudioStreamPropertyDirection:
++		U32(obj == OBJ_MIC_STREAM ? 1 : 0);	/* 0 = output, 1 = input */
++		return 0;
++	case kAudioStreamPropertyTerminalType:
++		U32(obj == OBJ_MIC_STREAM ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
++		return 0;
+ 	case kAudioStreamPropertyStartingChannel: U32(1); return 0;
+ 	case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat:
+ 		*(AudioStreamBasicDescription *)out = format;
+@@ -356,16 +617,18 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 	case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats:
+ 		*(AudioStreamRangedDescription *)out = (AudioStreamRangedDescription){ format, { RATE, RATE } };
+ 		return 0;
+-	case kAudioControlPropertyScope: U32(kAudioObjectPropertyScopeOutput); return 0;
++	case kAudioControlPropertyScope:
++		U32((obj == OBJ_MIC_VOLUME || obj == OBJ_MIC_MUTE) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
++		return 0;
+ 	case kAudioControlPropertyElement: U32(kAudioObjectPropertyElementMain); return 0;
+ 	case kAudioLevelControlPropertyScalarValue:
+ 		pthread_mutex_lock(&lock);
+-		*(Float32 *)out = (Float32)volume;
++		*(Float32 *)out = (Float32)(obj == OBJ_MIC_VOLUME ? mic_volume : volume);
+ 		pthread_mutex_unlock(&lock);
+ 		return 0;
+ 	case kAudioLevelControlPropertyDecibelValue:
+ 		pthread_mutex_lock(&lock);
+-		*(Float32 *)out = (Float32)db_of(volume);
++		*(Float32 *)out = (Float32)db_of(obj == OBJ_MIC_VOLUME ? mic_volume : volume);
+ 		pthread_mutex_unlock(&lock);
+ 		return 0;
+ 	case kAudioLevelControlPropertyDecibelRange:
+@@ -383,7 +646,7 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 	}
+ 	case kAudioBooleanControlPropertyValue:
+ 		pthread_mutex_lock(&lock);
+-		U32(muted);
++		U32(obj == OBJ_MIC_MUTE ? mic_muted : muted);
+ 		pthread_mutex_unlock(&lock);
+ 		return 0;
+ 	}
+@@ -419,9 +682,10 @@ static OSStatus set_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 		Float64 s = a->mSelector == kAudioLevelControlPropertyScalarValue ? fmin(1, fmax(0, v)) :
+ 			scalar_of(fmin(0, fmax(MIN_DB, v)));
+ 		pthread_mutex_lock(&lock);
+-		if (s != volume) {
+-			volume = s;
+-			set_gain();
++		Float64 *target = obj == OBJ_MIC_VOLUME ? &mic_volume : &volume;
++		if (s != *target) {
++			*target = s;
++			if (obj == OBJ_MIC_VOLUME) set_mic_gain(); else set_gain();
+ 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioLevelControlPropertyScalarValue, a->mScope, a->mElement };
+ 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioLevelControlPropertyDecibelValue, a->mScope, a->mElement };
+ 		}
+@@ -432,9 +696,10 @@ static OSStatus set_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ 		if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+ 		bool m = *(const UInt32 *)data != 0;
+ 		pthread_mutex_lock(&lock);
+-		if (m != muted) {
+-			muted = m;
+-			set_gain();
++		bool *target = obj == OBJ_MIC_MUTE ? &mic_muted : &muted;
++		if (m != *target) {
++			*target = m;
++			if (obj == OBJ_MIC_MUTE) set_mic_gain(); else set_gain();
+ 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioBooleanControlPropertyValue, a->mScope, a->mElement };
+ 		}
+ 		pthread_mutex_unlock(&lock);
+@@ -450,51 +715,97 @@ static OSStatus set_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t
+ static OSStatus start_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
+ {
+ 	(void)d, (void)client;
+-	if (dev != OBJ_DEVICE) return kAudioHardwareBadObjectError;
+-	pthread_mutex_lock(&lock);
+-	if (io_clients++ == 0) {
+-		if (sender_running) {	/* the last stop's tail: let it go out first */
+-			pthread_join(sender, NULL);
+-			sender_running = false;
++	if (dev == OBJ_DEVICE) {
++		pthread_mutex_lock(&lock);
++		if (io_clients++ == 0) {
++			if (sender_running) {	/* the last stop's tail: let it go out first */
++				pthread_join(sender, NULL);
++				sender_running = false;
++			}
++			anchor = mach_absolute_time();
++			timestamp_seed++;
++			atomic_store(&slot_head, 0), atomic_store(&slot_tail, 0), atomic_store(&sender_stop, false);
++			if (pthread_create(&sender, NULL, send_loop, NULL) == 0) sender_running = true;
+ 		}
+-		anchor = mach_absolute_time();
+-		timestamp_seed++;
+-		atomic_store(&slot_head, 0), atomic_store(&slot_tail, 0), atomic_store(&sender_stop, false);
+-		if (pthread_create(&sender, NULL, send_loop, NULL) == 0) sender_running = true;
++		pthread_mutex_unlock(&lock);
++		return 0;
+ 	}
+-	pthread_mutex_unlock(&lock);
+-	return 0;
++	if (dev == OBJ_MIC_DEVICE) {
++		pthread_mutex_lock(&lock);
++		if (mic_io_clients++ == 0) {
++			if (mic_running) {
++				pthread_join(mic_thread, NULL);
++				mic_running = false;
++			}
++			mic_anchor = mach_absolute_time();
++			mic_timestamp_seed++;
++			atomic_store(&mic_head, 0);
++			atomic_store(&mic_tail, 0);
++			atomic_store(&mic_buffering, true);
++			atomic_store(&mic_rx_pkts, 0);
++			atomic_store(&mic_rx_frames, 0);
++			atomic_store(&mic_read_frames, 0);
++			atomic_store(&mic_stop, false);
++			if (pthread_create(&mic_thread, NULL, mic_loop, NULL) == 0) mic_running = true;
++		}
++		pthread_mutex_unlock(&lock);
++		return 0;
++	}
++	return kAudioHardwareBadObjectError;
+ }
+ 
+ static OSStatus stop_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
+ {
+ 	(void)d, (void)client;
+-	if (dev != OBJ_DEVICE) return kAudioHardwareBadObjectError;
+-	pthread_mutex_lock(&lock);
+-	if (io_clients && --io_clients == 0) atomic_store(&sender_stop, true);	/* it exits once the queue is sent */
+-	pthread_mutex_unlock(&lock);
+-	return 0;
++	if (dev == OBJ_DEVICE) {
++		pthread_mutex_lock(&lock);
++		if (io_clients && --io_clients == 0) atomic_store(&sender_stop, true);	/* exits once queue is sent */
++		pthread_mutex_unlock(&lock);
++		return 0;
++	}
++	if (dev == OBJ_MIC_DEVICE) {
++		pthread_mutex_lock(&lock);
++		if (mic_io_clients && --mic_io_clients == 0) atomic_store(&mic_stop, true);
++		pthread_mutex_unlock(&lock);
++		return 0;
++	}
++	return kAudioHardwareBadObjectError;
+ }
+ 
+ static OSStatus get_zero_timestamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *sample,
+ 				   UInt64 *host_time, UInt64 *seed)
+ {
+ 	(void)d, (void)client;
+-	if (dev != OBJ_DEVICE) return kAudioHardwareBadObjectError;
++	uint64_t a;
++	UInt64 s;
++	if (dev == OBJ_DEVICE) {
++		a = anchor;
++		s = timestamp_seed;
++	} else if (dev == OBJ_MIC_DEVICE) {
++		a = mic_anchor;
++		s = mic_timestamp_seed;
++	} else {
++		return kAudioHardwareBadObjectError;
++	}
+ 	uint64_t now = mach_absolute_time();
+ 	Float64 ticks_per_period = ticks_per_frame * PERIOD;
+-	UInt64 periods = (UInt64)((Float64)(now - anchor) / ticks_per_period);
++	UInt64 periods = (UInt64)((Float64)(now - a) / ticks_per_period);
+ 	*sample = (Float64)(periods * PERIOD);
+-	*host_time = anchor + (UInt64)((Float64)periods * ticks_per_period);
+-	*seed = timestamp_seed;
++	*host_time = a + (UInt64)((Float64)periods * ticks_per_period);
++	*seed = s;
+ 	return 0;
+ }
+ 
+ static OSStatus will_do_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, Boolean *will,
+ 			   Boolean *in_place)
+ {
+-	(void)d, (void)dev, (void)client;
+-	*will = op == kAudioServerPlugInIOOperationWriteMix;
++	(void)d, (void)client;
++	if (dev == OBJ_DEVICE)
++		*will = op == kAudioServerPlugInIOOperationWriteMix;
++	else if (dev == OBJ_MIC_DEVICE)
++		*will = op == kAudioServerPlugInIOOperationReadInput;
++	else
++		return kAudioHardwareBadObjectError;
+ 	*in_place = true;
+ 	return 0;
+ }
+@@ -503,10 +814,17 @@ static OSStatus do_io(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObje
+ 		      UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *main_buf, void *secondary)
+ {
+ 	(void)d, (void)client, (void)secondary;
+-	if (dev != OBJ_DEVICE || stream != OBJ_STREAM) return kAudioHardwareBadObjectError;
+-	if (op == kAudioServerPlugInIOOperationWriteMix && cycle->mOutputTime.mSampleTime >= 0)
+-		queue_mix(main_buf, frames, (uint64_t)llround(cycle->mOutputTime.mSampleTime));
+-	return 0;
++	if (dev == OBJ_DEVICE && stream == OBJ_STREAM) {
++		if (op == kAudioServerPlugInIOOperationWriteMix && cycle->mOutputTime.mSampleTime >= 0)
++			queue_mix(main_buf, frames, (uint64_t)llround(cycle->mOutputTime.mSampleTime));
++		return 0;
++	}
++	if (dev == OBJ_MIC_DEVICE && stream == OBJ_MIC_STREAM) {
++		if (op == kAudioServerPlugInIOOperationReadInput)
++			read_mic_input(main_buf, frames);
++		return 0;
++	}
++	return kAudioHardwareBadObjectError;
+ }
+ 
+ static OSStatus begin_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, UInt32 frames,
+@@ -551,6 +869,7 @@ static OSStatus initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
+ 	mach_timebase_info(&tb);
+ 	ticks_per_frame = 1e9 / RATE * tb.denom / tb.numer;
+ 	set_gain();
++	set_mic_gain();
+ 	return 0;
+ }
+ 
+diff --git a/tools/hosted/xnu-audio/xnu-audio-sink.c b/tools/hosted/xnu-audio/xnu-audio-sink.c
+index e622f59..9cd0817 100644
+--- a/tools/hosted/xnu-audio/xnu-audio-sink.c
++++ b/tools/hosted/xnu-audio/xnu-audio-sink.c
+@@ -1,30 +1,21 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-// xnu-audio-sink: plays the hosted macOS's sound (XnuAudio.driver) through PipeWire.
++// xnu-audio-sink: bridges the hosted macOS's audio (XnuAudio.driver) to Linux PipeWire.
+ //
+-// The plug-in sends s16le stereo 48 kHz frames in UDP datagrams to 192.168.77.1:47130 (the host's end of the hosted
+-// Ethernet link; the address is bound with IP_FREEBIND, so the sink can start before the link is up). Each datagram
+-// is numbered and says which sample its first frame is. Datagrams that follow each other carry sound that does, whatever
+-// their sample times say: the HAL moves an IO cycle's sample time on when coreaudiod's IO thread wakes late (by tens to
+-// hundreds of frames), with nothing missing from what the applications play, and silence put there would be a click.
+-// Where datagrams are lost, the frames they had (the gap in the sample times, up to MAX_GAP) are played as silence.
+-// The plug-in sends each frame when it is due on its device's clock, so the
+-// stream comes steadily and the queue here can be short.
++// Bidirectional UDP on 192.168.77.1:47130 (bound with IP_FREEBIND so the service can start before xnu0 is up):
++// - XAU1 (guest -> host): s16le stereo 48 kHz playback frames paced by the guest clock. Kept near TARGET (30 ms) via
++//   PipeWire's adaptive resampler (pw_stream_set_rate + low-bandwidth SPA DLL within +-500 ppm), dropping excess past
++//   TOO_MUCH and deactivating the playback stream after IDLE_MS without data so the sound card can suspend.
++// - XAC1 (guest -> host): on-demand microphone control (cmd=1 start/keepalive, cmd=0 stop). PipeWire's capture stream
++//   stays inactive (PW_STREAM_FLAG_INACTIVE: no mic icon, no DSP wakeup) until a macOS app opens input, and deactivates
++//   immediately on stop or after MIC_IDLE_MS without a keepalive.
++// - XAM1 (host -> guest): s16le stereo 48 kHz microphone capture frames (up to 240 frames / 5 ms per datagram, single
++//   MTU 1500 frame). Captured in PipeWire's RT thread into a lock-free SPSC ring and sent from the main loop.
++// - XAL1 (host -> guest): real-time output and input latency telemetry (48 kHz frames) read from pw_stream_get_time_n()
++//   plus the host ring occupancy, so XnuAudio.driver updates kAudioDevicePropertyLatency dynamically for A/V sync
++//   (adapting automatically across internal speakers, wired headphones, and Bluetooth A2DP).
+ //
+-// The hosted system's clock is the CPU counter and PipeWire's is the sound card's crystal: they drift apart by tens of
+-// ppm. The sink keeps its queue near TARGET by trimming PipeWire's adaptive resampler (pw_stream_set_rate) with a DLL,
+-// as PipeWire's RTP receiver does, at its low bandwidth and within MAX_CORR (a faster loop turns the queue's jitter into
+-// audible pitch swings). A stall of the graph piles up frames: past TOO_MUCH they are dropped back to the target at
+-// once, so the sound stays where the plug-in's reported latency puts it. An empty queue means the hosted system stopped
+-// sending: the sink plays silence, waits for TARGET frames to start again, and after IDLE_MS without any deactivates the
+-// stream, so the sound card can suspend.
+-//
+-// Threads: datagrams are read in the main loop into a single-producer, single-consumer ring; the process callback runs
+-// in PipeWire's data thread (PW_STREAM_FLAG_RT_PROCESS), which needs realtime scheduling (rtkit) to keep its deadline
+-// while the hosted system keeps the CPUs busy. With -v: a line for each second with a stall, a gap, an underrun or a drop,
+-// and a summary every 10 s.
+-//
+-// Build: cc -O2 -Wall -o xnu-audio-sink xnu-audio-sink.c $(pkg-config --cflags --libs libpipewire-0.3) -lm
+-// Run as the user whose PipeWire session is to play it (xnu-audio-sink.service, a user unit).
++// Build: cc -O2 -Wall -Wextra -o xnu-audio-sink xnu-audio-sink.c $(pkg-config --cflags --libs libpipewire-0.3) -lm
++// Run as the user whose PipeWire session is to play/record it (xnu-audio-sink.service, a user unit).
+ #include <arpa/inet.h>
+ #include <errno.h>
+ #include <netinet/in.h>
+@@ -46,34 +37,65 @@
+ #define FRAME		(CHANNELS * 2)
+ #define ADDR		"192.168.77.1"		/* the host's end of the hosted Ethernet link (scripts/vm-net-up.sh) */
+ #define PORT		47130
+-#define MAGIC		0x31554158u		/* "XAU1" */
++#define MAGIC_PLAY	0x31554158u		/* "XAU1": guest -> host playback PCM */
++#define MAGIC_MIC	0x314d4158u		/* "XAM1": host -> guest capture PCM */
++#define MAGIC_CTRL	0x31434158u		/* "XAC1": guest -> host mic start/keepalive/stop */
++#define MAGIC_LAT	0x314c4158u		/* "XAL1": host -> guest latency telemetry */
+ #define MAX_PACKET_FRAMES 4096
+-#define RING_FRAMES	RATE			/* 1 s */
++#define CAP_PACKET_FRAMES 240			/* 5 ms, 960 B PCM + 24 B hdr = 984 B (single MTU 1500 frame) */
++#define RING_FRAMES	RATE			/* 1 s playback ring */
++#define CAP_RING_FRAMES	(RATE / 2)		/* 0.5 s capture ring */
+ #define TARGET		(RATE * 3 / 100)	/* 30 ms queued here, on top of PipeWire's quantum */
+ #define TOO_MUCH	(TARGET + RATE * 15 / 1000)	/* past 15 ms over the target (a stall of the graph): back to it */
+ #define MAX_ERROR	(RATE / 100)		/* the error the DLL sees, clamped to 10 ms */
+ #define MAX_CORR	0.0005			/* the rate it sets, within 500 ppm (under a cent) */
+ #define MAX_GAP		(RATE / 2)		/* a gap in the sample times filled with silence, at most */
+ #define IDLE_MS		3000
++#define MIC_IDLE_MS	2500
+ #define LATENCY		"480/48000"
+ 
+ struct packet_header { uint32_t magic, frames, seq, reserved; uint64_t sample; };
++struct ctrl_packet { uint32_t magic, cmd, seq, reserved; };
++struct latency_packet { uint32_t magic, out_latency_frames, in_latency_frames, flags; };
+ 
+ struct sink {
+ 	struct pw_main_loop *loop;
++	struct pw_loop *pwl;
+ 	struct pw_stream *stream;
++	struct pw_stream *cap_stream;
++	struct spa_source *cap_event;
+ 	int fd;
++
++	/* playback SPSC ring: main loop writes head, RT process callback reads tail */
+ 	unsigned char ring[RING_FRAMES * FRAME];
+-	_Atomic uint32_t head, tail;	/* bytes written (main loop) and read (process), free-running */
+-	uint64_t next;			/* the sample the next datagram should start at */
++	_Atomic uint32_t head, tail;
++	uint64_t next;
+ 	uint32_t next_seq;
+ 	int have_next;
+-	int buffering;			/* waiting for TARGET frames before playing */
++	int buffering;
+ 	int active;
++	struct sockaddr_in play_peer;
++	int have_play_peer;
+ 	struct timespec last_data, last_cycle, last_packet;
+ 	struct spa_dll dll;
+ 	uint32_t dll_period;
+ 	double corr;
++	double ring_ema;
++	_Atomic uint32_t pw_out_delay;
++
++	/* capture SPSC ring: RT process callback writes cap_head, main loop reads cap_tail */
++	unsigned char cap_ring[CAP_RING_FRAMES * FRAME];
++	_Atomic uint32_t cap_head, cap_tail;
++	int mic_active;
++	struct sockaddr_in mic_peer;
++	int have_mic_peer;
++	struct timespec last_mic_ctrl;
++	uint32_t cap_seq;
++	uint64_t cap_sample;
++	_Atomic uint32_t pw_in_delay;
++	_Atomic unsigned long cap_overflows;
++	unsigned long cap_packets;
++
+ 	/* -v: totals, and this second's */
+ 	unsigned long underruns, drops, overflows, gaps, jumps, ev_underruns, ev_drops, ev_gaps;
+ 	uint32_t qmin, qmax;
+@@ -87,6 +109,11 @@ static uint32_t queued(struct sink *s)
+ 	return (atomic_load_explicit(&s->head, memory_order_acquire) - atomic_load_explicit(&s->tail, memory_order_acquire)) / FRAME;
+ }
+ 
++static uint32_t cap_queued(struct sink *s)
++{
++	return (atomic_load_explicit(&s->cap_head, memory_order_acquire) - atomic_load_explicit(&s->cap_tail, memory_order_acquire)) / FRAME;
++}
++
+ static double ms_since(const struct timespec *t)
+ {
+ 	struct timespec now;
+@@ -94,15 +121,70 @@ static double ms_since(const struct timespec *t)
+ 	return (now.tv_sec - t->tv_sec) * 1e3 + (now.tv_nsec - t->tv_nsec) / 1e6;
+ }
+ 
++static uint32_t total_out_latency(struct sink *s)
++{
++	uint32_t pw_d = atomic_load_explicit(&s->pw_out_delay, memory_order_relaxed);
++	double q = s->active && !s->buffering ? s->ring_ema : (double)TARGET;
++	double tot = q + (double)pw_d;
++	if (tot < 480.0) tot = 480.0;
++	if (tot > 24000.0) tot = 24000.0;
++	return (uint32_t)(tot + 0.5);
++}
++
++static uint32_t total_in_latency(struct sink *s)
++{
++	uint32_t pw_d = atomic_load_explicit(&s->pw_in_delay, memory_order_relaxed);
++	uint32_t tot = pw_d + cap_queued(s);
++	if (tot < 240) tot = 240;
++	if (tot > 24000) tot = 24000;
++	return tot;
++}
++
++static void send_latency_to(struct sink *s, const struct sockaddr_in *peer)
++{
++	struct latency_packet lp = {
++		.magic = MAGIC_LAT,
++		.out_latency_frames = total_out_latency(s),
++		.in_latency_frames = total_in_latency(s),
++		.flags = (s->active ? 1u : 0u) | (s->mic_active ? 2u : 0u),
++	};
++	(void)sendto(s->fd, &lp, sizeof lp, 0, (const struct sockaddr *)peer, sizeof *peer);
++}
++
+ static void set_active(struct sink *s, int on)
+ {
+ 	if (s->active == on) return;
+ 	s->active = on;
+ 	pw_stream_set_active(s->stream, on);
+-	if (s->verbose) fprintf(stderr, "xnu-audio-sink: %s\n", on ? "active" : "idle");
++	if (on) {
++		s->ring_ema = TARGET;
++		if (s->have_play_peer) send_latency_to(s, &s->play_peer);
++	}
++	if (s->verbose) fprintf(stderr, "xnu-audio-sink: playback %s\n", on ? "active" : "idle");
++}
++
++static void set_mic_active(struct sink *s, int on)
++{
++	if (!s->cap_stream || s->mic_active == on) return;
++	if (on) {
++		atomic_store_explicit(&s->cap_head, 0, memory_order_relaxed);
++		atomic_store_explicit(&s->cap_tail, 0, memory_order_release);
++		s->cap_seq = 0;
++		s->cap_sample = 0;
++	}
++	s->mic_active = on;
++	pw_stream_set_active(s->cap_stream, on);
++	if (on && s->have_mic_peer) send_latency_to(s, &s->mic_peer);
++	if (s->verbose) {
++		if (on)
++			fprintf(stderr, "xnu-audio-sink: capture active\n");
++		else
++			fprintf(stderr, "xnu-audio-sink: capture idle (total cap pkts %lu, ovf %lu)\n",
++				s->cap_packets, atomic_load_explicit(&s->cap_overflows, memory_order_relaxed));
++	}
+ }
+ 
+-/* frames into the ring (NULL: silence); what does not fit is dropped (nothing drains it: PipeWire is stuck) */
++/* frames into the playback ring (NULL: silence); what does not fit is dropped */
+ static void put(struct sink *s, const unsigned char *p, uint32_t frames)
+ {
+ 	uint32_t head = atomic_load_explicit(&s->head, memory_order_relaxed);
+@@ -127,15 +209,38 @@ static void on_packet(void *data, int fd, uint32_t mask)
+ 	static unsigned char buf[sizeof(struct packet_header) + MAX_PACKET_FRAMES * FRAME];
+ 	(void)mask;
+ 	for (;;) {
+-		ssize_t n = recv(fd, buf, sizeof buf, 0);
++		struct sockaddr_in peer;
++		socklen_t peerlen = sizeof peer;
++		ssize_t n = recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&peer, &peerlen);
+ 		if (n < 0) {
+ 			if (errno == EINTR) continue;
+ 			return;	/* EAGAIN */
+ 		}
++		if ((size_t)n < sizeof(uint32_t)) continue;
++		uint32_t magic;
++		memcpy(&magic, buf, sizeof magic);
++
++		if (magic == MAGIC_CTRL && (size_t)n == sizeof(struct ctrl_packet)) {
++			struct ctrl_packet cp;
++			memcpy(&cp, buf, sizeof cp);
++			if (cp.cmd == 1) {
++				s->mic_peer = peer;
++				s->have_mic_peer = 1;
++				clock_gettime(CLOCK_MONOTONIC, &s->last_mic_ctrl);
++				set_mic_active(s, 1);
++			} else if (cp.cmd == 0) {
++				set_mic_active(s, 0);
++				s->have_mic_peer = 0;
++			}
++			continue;
++		}
++
+ 		struct packet_header h;
+ 		if ((size_t)n < sizeof h) continue;
+ 		memcpy(&h, buf, sizeof h);
+-		if (h.magic != MAGIC || h.frames > MAX_PACKET_FRAMES || (size_t)n != sizeof h + (size_t)h.frames * FRAME) continue;
++		if (h.magic != MAGIC_PLAY || h.frames > MAX_PACKET_FRAMES || (size_t)n != sizeof h + (size_t)h.frames * FRAME) continue;
++		s->play_peer = peer;
++		s->have_play_peer = 1;
+ 		const unsigned char *pcm = buf + sizeof h;
+ 		uint64_t first = h.sample;
+ 		uint32_t frames = h.frames;
+@@ -159,6 +264,7 @@ static void on_packet(void *data, int fd, uint32_t mask)
+ 	}
+ }
+ 
++/* Playback RT callback: drains playback SPSC ring into PipeWire and samples live downstream delay */
+ static void on_process(void *data)
+ {
+ 	struct sink *s = data;
+@@ -172,6 +278,15 @@ static void on_process(void *data)
+ 	uint32_t want = buf->datas[0].maxsize / FRAME;
+ 	if (b->requested && b->requested < want) want = b->requested;
+ 
++	struct pw_time pt;
++	if (pw_stream_get_time_n(s->stream, &pt, sizeof pt) == 0 && pt.rate.denom > 0) {
++		double d = (double)pt.delay * RATE * (double)pt.rate.num / (double)pt.rate.denom;
++		if (d < 0) d = 0;
++		double total = d + (double)pt.buffered + (double)(pt.queued / FRAME);
++		if (total > 24000.0) total = 24000.0;
++		atomic_store_explicit(&s->pw_out_delay, (uint32_t)(total + 0.5), memory_order_relaxed);
++	}
++
+ 	uint32_t have = queued(s);
+ 	if (!s->buffering) {
+ 		if (have < s->qmin) s->qmin = have;
+@@ -217,11 +332,90 @@ static void on_process(void *data)
+ 	pw_stream_queue_buffer(s->stream, b);
+ }
+ 
++/* Capture RT callback: pushes microphone PCM into lock-free SPSC cap_ring and wakes main loop */
++static void on_cap_process(void *data)
++{
++	struct sink *s = data;
++	struct pw_buffer *b = pw_stream_dequeue_buffer(s->cap_stream);
++	if (!b) return;
++	struct spa_buffer *buf = b->buffer;
++	const unsigned char *src = buf->datas[0].data;
++	if (src && buf->datas[0].chunk) {
++		uint32_t off0 = buf->datas[0].chunk->offset;
++		uint32_t sz = buf->datas[0].chunk->size;
++		if (off0 < buf->datas[0].maxsize && sz > 0) {
++			if (sz > buf->datas[0].maxsize - off0) sz = buf->datas[0].maxsize - off0;
++			uint32_t frames = sz / FRAME;
++			struct pw_time pt;
++			if (pw_stream_get_time_n(s->cap_stream, &pt, sizeof pt) == 0 && pt.rate.denom > 0) {
++				double d = (double)pt.delay * RATE * (double)pt.rate.num / (double)pt.rate.denom;
++				if (d < 0) d = 0;
++				double total = d + (double)pt.buffered;
++				if (total > 24000.0) total = 24000.0;
++				atomic_store_explicit(&s->pw_in_delay, (uint32_t)(total + 0.5), memory_order_relaxed);
++			}
++			uint32_t head = atomic_load_explicit(&s->cap_head, memory_order_relaxed);
++			uint32_t room = CAP_RING_FRAMES - cap_queued(s);
++			if (frames > room) {
++				atomic_fetch_add_explicit(&s->cap_overflows, 1, memory_order_relaxed);
++				frames = room;
++			}
++			const unsigned char *p = src + off0;
++			for (uint32_t done = 0; done < frames * FRAME;) {
++				uint32_t roff = (head + done) % sizeof s->cap_ring;
++				uint32_t k = SPA_MIN(frames * FRAME - done, (uint32_t)sizeof s->cap_ring - roff);
++				memcpy(s->cap_ring + roff, p + done, k);
++				done += k;
++			}
++			atomic_store_explicit(&s->cap_head, head + frames * FRAME, memory_order_release);
++			if (frames > 0)
++				pw_loop_signal_event(s->pwl, s->cap_event);
++		}
++	}
++	pw_stream_queue_buffer(s->cap_stream, b);
++}
++
++/* Main loop: drains cap_ring and sends XAM1 UDP datagrams to the guest microphone client */
++static void on_cap_ready(void *data, uint64_t count)
++{
++	struct sink *s = data;
++	static unsigned char pkt[sizeof(struct packet_header) + CAP_PACKET_FRAMES * FRAME];
++	(void)count;
++	if (!s->mic_active || !s->have_mic_peer) {
++		uint32_t h = atomic_load_explicit(&s->cap_head, memory_order_acquire);
++		atomic_store_explicit(&s->cap_tail, h, memory_order_release);
++		return;
++	}
++	for (;;) {
++		uint32_t have = cap_queued(s);
++		if (have == 0) break;
++		uint32_t k = have < CAP_PACKET_FRAMES ? have : CAP_PACKET_FRAMES;
++		struct packet_header hdr = { MAGIC_MIC, k, s->cap_seq++, 0, s->cap_sample };
++		memcpy(pkt, &hdr, sizeof hdr);
++		uint32_t tail = atomic_load_explicit(&s->cap_tail, memory_order_relaxed);
++		for (uint32_t done = 0; done < k * FRAME;) {
++			uint32_t roff = (tail + done) % sizeof s->cap_ring;
++			uint32_t c = SPA_MIN(k * FRAME - done, (uint32_t)sizeof s->cap_ring - roff);
++			memcpy(pkt + sizeof hdr + done, s->cap_ring + roff, c);
++			done += c;
++		}
++		atomic_store_explicit(&s->cap_tail, tail + k * FRAME, memory_order_release);
++		s->cap_sample += k;
++		if (sendto(s->fd, pkt, sizeof hdr + k * FRAME, 0, (struct sockaddr *)&s->mic_peer, sizeof s->mic_peer) > 0)
++			s->cap_packets++;
++	}
++}
++
+ static const struct pw_stream_events stream_events = {
+ 	PW_VERSION_STREAM_EVENTS,
+ 	.process = on_process,
+ };
+ 
++static const struct pw_stream_events cap_stream_events = {
++	PW_VERSION_STREAM_EVENTS,
++	.process = on_cap_process,
++};
++
+ static void on_signal(void *data, int sig) { (void)sig; pw_main_loop_quit(((struct sink *)data)->loop); }
+ 
+ static void on_timer(void *data, uint64_t expirations)
+@@ -232,6 +426,20 @@ static void on_timer(void *data, uint64_t expirations)
+ 		set_active(s, 0);
+ 		s->have_next = 0;
+ 	}
++	if (s->mic_active && ms_since(&s->last_mic_ctrl) > MIC_IDLE_MS) {
++		set_mic_active(s, 0);
++		s->have_mic_peer = 0;
++	}
++	if (s->active && !s->buffering) {
++		double q = (double)queued(s);
++		s->ring_ema = s->ring_ema * 0.7 + q * 0.3;
++	}
++	/* Periodic 1 Hz real-time latency telemetry back to the guest HAL plug-in */
++	if (s->active && s->have_play_peer)
++		send_latency_to(s, &s->play_peer);
++	if (s->mic_active && s->have_mic_peer)
++		send_latency_to(s, &s->mic_peer);
++
+ 	if (s->verbose && s->active && (s->cycle_gap > 15 || s->packet_gap > 45 || s->underruns != s->ev_underruns ||
+ 					s->drops != s->ev_drops || s->gaps != s->ev_gaps))
+ 		fprintf(stderr, "xnu-audio-sink: event: queue %u-%u frames, cycle gap %.1f ms, datagram gap %.1f ms, "
+@@ -239,14 +447,17 @@ static void on_timer(void *data, uint64_t expirations)
+ 			s->packet_gap, s->underruns - s->ev_underruns, s->drops - s->ev_drops, s->gaps - s->ev_gaps);
+ 	s->qmin = UINT32_MAX, s->qmax = 0, s->cycle_gap = s->packet_gap = 0;
+ 	s->ev_underruns = s->underruns, s->ev_drops = s->drops, s->ev_gaps = s->gaps;
+-	if (s->verbose && s->active && ++s->ticks % 10 == 0)
+-		fprintf(stderr, "xnu-audio-sink: queued %u frames, corr %.6f; underruns %lu, drops %lu, gaps %lu, small jumps %lu, "
+-			"overflows %lu\n", queued(s), s->corr, s->underruns, s->drops, s->gaps, s->jumps, s->overflows);
++	if (s->verbose && (s->active || s->mic_active) && ++s->ticks % 10 == 0)
++		fprintf(stderr, "xnu-audio-sink: queued %u frames, corr %.6f, lat out/in %.1f/%.1f ms; underruns %lu, drops %lu, "
++			"gaps %lu, jumps %lu, overflows %lu, cap pkts %lu (ovf %lu)\n",
++			queued(s), s->corr, total_out_latency(s) * 1000.0 / RATE, total_in_latency(s) * 1000.0 / RATE,
++			s->underruns, s->drops, s->gaps, s->jumps, s->overflows, s->cap_packets,
++			atomic_load_explicit(&s->cap_overflows, memory_order_relaxed));
+ }
+ 
+ int main(int argc, char **argv)
+ {
+-	static struct sink s = { .fd = -1, .buffering = 1, .active = 1, .corr = 1.0, .qmin = UINT32_MAX };
++	static struct sink s = { .fd = -1, .buffering = 1, .active = 1, .corr = 1.0, .ring_ema = TARGET, .qmin = UINT32_MAX };
+ 	for (int i = 1; i < argc; i++) {
+ 		if (!strcmp(argv[i], "-v")) s.verbose = 1;
+ 		else {
+@@ -259,6 +470,7 @@ int main(int argc, char **argv)
+ 	int one = 1, size = 1 << 20;
+ 	setsockopt(s.fd, IPPROTO_IP, IP_FREEBIND, &one, sizeof one);	/* the link may not be up yet */
+ 	setsockopt(s.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
++	setsockopt(s.fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+ 	if (s.fd < 0 || inet_pton(AF_INET, ADDR, &sa.sin_addr) != 1 || bind(s.fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+ 		fprintf(stderr, "xnu-audio-sink: bind %s:%d: %s\n", ADDR, PORT, strerror(errno));
+ 		return 1;
+@@ -267,8 +479,11 @@ int main(int argc, char **argv)
+ 	pw_init(&argc, &argv);
+ 	s.loop = pw_main_loop_new(NULL);
+ 	struct pw_loop *l = pw_main_loop_get_loop(s.loop);
++	s.pwl = l;
+ 	pw_loop_add_signal(l, SIGINT, on_signal, &s);
+ 	pw_loop_add_signal(l, SIGTERM, on_signal, &s);
++
++	/* 1. Playback stream (guest -> host speakers) */
+ 	s.stream = pw_stream_new_simple(l, "xnulinux",
+ 		pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
+ 				  PW_KEY_MEDIA_ROLE, "Music", PW_KEY_APP_NAME, "macOS (xnulinux)",
+@@ -283,17 +498,41 @@ int main(int argc, char **argv)
+ 					 .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR }));
+ 	if (pw_stream_connect(s.stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+ 			      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1) < 0) {
+-		fprintf(stderr, "xnu-audio-sink: cannot connect to PipeWire\n");
++		fprintf(stderr, "xnu-audio-sink: cannot connect playback stream to PipeWire\n");
+ 		return 1;
+ 	}
++
++	/* 2. Capture stream (host microphone -> guest), starts INACTIVE until macOS opens input */
++	s.cap_event = pw_loop_add_event(l, on_cap_ready, &s);
++	s.cap_stream = pw_stream_new_simple(l, "xnulinux-mic",
++		pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
++				  PW_KEY_MEDIA_ROLE, "Communication", PW_KEY_APP_NAME, "macOS (xnulinux)",
++				  PW_KEY_NODE_NAME, "xnulinux-mic", PW_KEY_NODE_DESCRIPTION, "macOS (xnulinux) Mic",
++				  PW_KEY_NODE_LATENCY, LATENCY, NULL),
++		&cap_stream_events, &s);
++	uint8_t cpod[1024];
++	struct spa_pod_builder cbld = SPA_POD_BUILDER_INIT(cpod, sizeof cpod);
++	const struct spa_pod *cparams[1];
++	cparams[0] = spa_format_audio_raw_build(&cbld, SPA_PARAM_EnumFormat,
++		&SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_S16_LE, .channels = CHANNELS, .rate = RATE,
++					 .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR }));
++	if (!s.cap_stream ||
++	    pw_stream_connect(s.cap_stream, PW_DIRECTION_INPUT, PW_ID_ANY,
++			      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
++			      PW_STREAM_FLAG_RT_PROCESS | PW_STREAM_FLAG_INACTIVE, cparams, 1) < 0) {
++		fprintf(stderr, "xnu-audio-sink: warning: capture stream unavailable; playback only\n");
++		if (s.cap_stream) { pw_stream_destroy(s.cap_stream); s.cap_stream = NULL; }
++	}
++
+ 	clock_gettime(CLOCK_MONOTONIC, &s.last_data);
+ 	pw_loop_add_io(l, s.fd, SPA_IO_IN, false, on_packet, &s);
+ 	struct spa_source *timer = pw_loop_add_timer(l, on_timer, &s);
+ 	struct timespec every = { 1, 0 };
+ 	pw_loop_update_timer(l, timer, &every, &every, false);
+-	if (s.verbose) fprintf(stderr, "xnu-audio-sink: listening on %s:%d\n", ADDR, PORT);
++	if (s.verbose) fprintf(stderr, "xnu-audio-sink: listening on %s:%d (playback + on-demand mic + latency)\n", ADDR, PORT);
+ 
+ 	pw_main_loop_run(s.loop);
++	if (s.cap_stream) pw_stream_destroy(s.cap_stream);
+ 	pw_stream_destroy(s.stream);
+ 	pw_main_loop_destroy(s.loop);
+ 	pw_deinit();

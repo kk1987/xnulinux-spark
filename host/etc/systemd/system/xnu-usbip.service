@@ -1,0 +1,29 @@
+# USB/IP server that passes iPhones and iPads through to the hosted macOS (Xcode on-device debugging). Started and
+# stopped with xnulinux.service. While it runs, every matching device plugged into this machine is taken from Linux
+# (bound to usbip-host) and imported by the guest's usbci-host daemon, which presents it on a user-mode USB host
+# controller (AppleUSBUserHCI). Binary: sing-usbip from ~/code/sys/sing-usbip (branch xnulinux), installed to
+# /usr/local/bin. See docs/setup.md.
+#
+# USB/IP has no authentication and 192.168.77.1 is reachable from the LAN (the .1 router routes 192.168.77.0/24 here),
+# so the socket filter admits only the guest.
+[Unit]
+Description=xnulinux: USB/IP passthrough of iOS devices to the hosted macOS
+After=xnulinux.service
+BindsTo=xnulinux.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/usr/bin/modprobe usbip-host
+# 12a8 iPhone, 12ab iPad (normal mode); 1281 recovery mode, 1227 DFU (restoring from Xcode or Finder)
+ExecStart=/usr/local/bin/sing-usbip run -s 192.168.77.1:3240 \
+    -d 05ac:12a8 -d 05ac:12ab -d 05ac:1281 -d 05ac:1227
+# Safety net: give back to their Linux drivers any devices still bound to usbip-host (seen after a kill mid-session)
+ExecStopPost=/bin/sh -c 'd=/sys/bus/usb/drivers/usbip-host; for b in $(ls $d 2>/dev/null | grep -E "^[0-9]+-[0-9.]+$"); do \
+    echo "del $b" > $d/match_busid 2>/dev/null; echo $b > $d/unbind; echo $b > /sys/bus/usb/drivers_probe; done; true'
+IPAddressDeny=any
+IPAddressAllow=192.168.77.77
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=xnulinux.service

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=macOS (xnulinux)
+Comment=Open the hosted macOS desktop (fullscreen; Ctrl+Alt+F window, Ctrl+Alt+Q quit)
+Exec=mac-gui
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=xnu-sdl-viewer

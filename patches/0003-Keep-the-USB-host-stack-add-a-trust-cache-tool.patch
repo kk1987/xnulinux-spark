@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 5 Dec 2026 21:54:55 -0800
+Subject: [PATCH 03/34] Keep the USB host stack; add a trust cache tool
+
+Keep AppleUSBUserHCI and what a device on it needs (hubs, composite
+devices, iOS devices, CDC NCM/ECM and the iPhone Ethernet driver) in
+the kernel collection, so that a process can run a user-mode USB host
+controller with IOUSBHostControllerInterface, e.g. a USB/IP client
+passing a host USB device through to the hosted macOS.
+
+AppleUSBUserHCIUserClient requires the restricted entitlement
+com.apple.developer.usb.host-controller-interface. amfid refuses it on
+ad-hoc code (-424), and the kernel then answers the entitlement check
+with no even though exec goes ahead under amfi_get_out_of_my_way.
+scripts/add-trustcache.py writes a copy of the static trust cache
+with extra cdhashes, which makes that code platform code whose
+entitlements AMFI accepts; boot with TRUSTCACHE= pointing at it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c50dc93e55e3d0963b91c512a25d93f6c39518ba)
+---
+ scripts/add-trustcache.py | 34 ++++++++++++++++++++++++++++++++++
+ scripts/apple-kc/keep.txt | 10 ++++++++++
+ 2 files changed, 44 insertions(+)
+ create mode 100644 scripts/add-trustcache.py
+
+diff --git a/scripts/add-trustcache.py b/scripts/add-trustcache.py
+new file mode 100644
+index 0000000..e516d69
+--- /dev/null
++++ b/scripts/add-trustcache.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Write a copy of a static trust cache (v2) with extra code directory hashes added.
++
++    add-trustcache.py IN OUT CDHASH...
++
++CDHASH: the 40 hex digits of `codesign -dvvv BINARY | grep ^CDHash=` (SHA-256, truncated to 20 bytes). Code whose
++cdhash is in the static trust cache is platform code: AMFI accepts its entitlements, restricted ones included, where
++an ad-hoc signature with restricted entitlements is refused ("adhoc signed but contains restricted entitlements",
++-424) and the kernel then answers every entitlement check for that process with no. The entries are added with hash
++type 2 (SHA-256), no flags and launch constraint category 0 (none). Pass OUT to xnulinux-boot.sh as TRUSTCACHE.
++"""
++import struct, sys
++
++if len(sys.argv) < 4:
++    sys.exit(__doc__.strip().splitlines()[2])
++b = open(sys.argv[1], 'rb').read()
++version, count = struct.unpack_from('<I', b, 0)[0], struct.unpack_from('<I', b, 20)[0]
++if version != 2 or len(b) != 24 + count * 24:
++    sys.exit(f'{sys.argv[1]}: expected a v2 trust cache, got version {version}, {count} entries, {len(b)} bytes')
++entries = {b[24 + i * 24:24 + i * 24 + 20]: b[24 + i * 24 + 20:24 + i * 24 + 24] for i in range(count)}
++added = 0
++for h in sys.argv[3:]:
++    cd = bytes.fromhex(h)
++    if len(cd) != 20:
++        sys.exit(f'{h}: a cdhash is 20 bytes (40 hex digits)')
++    if cd not in entries:
++        entries[cd] = bytes([2, 0, 0, 0])
++        added += 1
++out = bytearray(b[:20]) + struct.pack('<I', len(entries))
++for cd in sorted(entries):
++    out += cd + entries[cd]
++open(sys.argv[2], 'wb').write(out)
++print(f'{sys.argv[2]}: {len(entries)} entries ({added} added)')
+diff --git a/scripts/apple-kc/keep.txt b/scripts/apple-kc/keep.txt
+index dca6f82..f7a367b 100644
+--- a/scripts/apple-kc/keep.txt
++++ b/scripts/apple-kc/keep.txt
+@@ -37,3 +37,13 @@ com.apple.iokit.IOAVFamily
+ com.apple.driver.AppleVirtualPlatform
+ com.apple.driver.AppleVPCredentialManager
+ com.apple.driver.AppleVPKeyStore
++# USB host stack for a user-mode controller (IOUSBHostControllerInterface: AppleUSBUserHCI), e.g. a USB/IP client;
++# hubs, composite devices, iOS devices (usbmuxd, CoreDevice) and their network interfaces
++com.apple.driver.usb.AppleUSBUserHCI
++com.apple.driver.usb.AppleUSBHub
++com.apple.driver.usb.AppleUSBHostCompositeDevice
++com.apple.driver.usb.AppleUSBHostDeviceSupport
++com.apple.driver.usb.AppleUSBHostiOSDevice
++com.apple.driver.usb.cdc.ncm
++com.apple.driver.usb.cdc.ecm
++com.apple.macos.driver.AppleUSBEthernetHost

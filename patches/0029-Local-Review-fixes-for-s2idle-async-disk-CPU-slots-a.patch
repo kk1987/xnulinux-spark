@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 12 Dec 2026 10:34:17 -0800
+Subject: [PATCH 29/34] Local: Review fixes for s2idle, async disk, CPU slots
+ and tests
+
+- Suspend no longer drops unpolled disk completions: fki_disk_drain()
+  only flushes the workqueue; the new fki_disk_reset() also forgets
+  the completion ring, and only xnu_cleanup() calls it. Before, a
+  request that finished just before s2idle was never completed in
+  the guest.
+- fki_pm_park_body() sleeps TASK_IDLE | TASK_FREEZABLE: no busy loop
+  on a pending non-fatal signal, no hung-task report.
+- Host calls wait freezably (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE),
+  so a call left unanswered by a frozen xnudrmd no longer stops
+  freeze_processes() for 20 s.
+- LINUX64_CPU_SLOT folds Aff2[0] into Aff0 bit 3 by XOR: N1X (Aff0 0)
+  keeps its slots and hosts with up to 16 cores a cluster work again
+  (c_cpus_max). Added c_cpus_aff2 for the N1X layout.
+- No input_in now reads 0 (events come through /dev/xnu-input); the
+  test expected the old -ENODEV.
+- XnuDisk's completion thread holds a reference until it exits.
+- xnu.ko warns when it reformats a non-blank NVRAM file.
+- xnudrmd (non-virgl) uses dup'd client and fence descriptors, so a
+  concurrent CLOSE cannot close them under a running call.
+- fki_init() drops a dead workqueue teardown; XnuDrm documents why
+  its 64 KiB fast slots fit the replies.
+
+xnu-ko/test/run.sh: 74 of 74 pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fki-ko/fki.h                      |  6 ++++--
+ fki-ko/fki_common.c               | 32 ++++++++++++++++---------------
+ fki-ko/fki_hostcall.c             | 20 +++++++++++++++++--
+ gpu/xnu-drm/xnudrmd.c             |  8 ++++++++
+ kexts/XnuDisk/XnuDisk.cpp         | 14 ++++++++++----
+ kexts/XnuDrm/XnuDrm.cpp           |  6 +++++-
+ xnu-ko/test/test.c                | 15 ++++++++++-----
+ xnu-ko/world.S                    |  6 +++---
+ xnu-ko/xnu_main.c                 |  9 ++++++---
+ xnu-patches/include/linux64_abi.h |  9 +++++----
+ 10 files changed, 86 insertions(+), 39 deletions(-)
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index e178819..9a3a20e 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -212,8 +212,9 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size);
+ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+ /*
+  * Async zero-copy scatter-gather disk I/O directly into Linux linear-map guest DRAM addresses
+- * (workqueue-backed, raises FKI_EVENT_DISK on completion). Call fki_disk_drain() before freeing
+- * guest DRAM or closing the backing file.
++ * (workqueue-backed, raises FKI_EVENT_DISK on completion). fki_disk_drain() waits for queued I/O and keeps
++ * its completions (host suspend); fki_disk_reset() also drops them: call it before freeing guest DRAM or
++ * closing the backing file.
+  */
+ #define FKI_DISK_MAX_SEGS 32
+ struct fki_disk_seg {
+@@ -228,6 +229,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ 		     const struct fki_disk_seg *segs, unsigned int nsegs);
+ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max);
+ void fki_disk_drain(void);
++void fki_disk_reset(void);
+ /*
+  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
+  * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index e78079b..a6b3d53 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -15,7 +15,6 @@
+ #include <linux/etherdevice.h>
+ #include <linux/falloc.h>
+ #include <linux/firmware.h>
+-#include <linux/freezer.h>
+ #include <linux/fs.h>
+ #include <linux/hrtimer.h>
+ #include <linux/irqflags.h>
+@@ -886,19 +885,27 @@ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max)
+ }
+ EXPORT_SYMBOL(fki_disk_poll);
+ 
++/* Wait for queued I/O to finish; its completions stay queued for the foreign kernel's next fki_disk_poll(). */
+ void fki_disk_drain(void)
+ {
+-	unsigned long flags;
+-
+ 	if (fki_disk_wq)
+ 		flush_workqueue(fki_disk_wq);
++}
++EXPORT_SYMBOL(fki_disk_drain);
++
++/* As fki_disk_drain(), then forget the completions: the run has ended, and the next one's tags start over. */
++void fki_disk_reset(void)
++{
++	unsigned long flags;
++
++	fki_disk_drain();
+ 	atomic_set(&fki_disk_writes_inflight, 0);
+ 	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
+ 	fki_disk_cq_head = fki_disk_cq_tail = 0;
+ 	atomic_set(&fki_disk_notified, 0);
+ 	raw_spin_unlock_irqrestore(&fki_disk_cq_lock, flags);
+ }
+-EXPORT_SYMBOL(fki_disk_drain);
++EXPORT_SYMBOL(fki_disk_reset);
+ 
+ long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+ {
+@@ -1028,13 +1035,12 @@ static void fki_pm_park_body(void *p)
+ 	local_irq_enable();
+ 	preempt_enable();
+ 	atomic_inc(&fki_pm_parked);
+-	while (atomic_read(&fki_pm_quiesce)) {
+-		if (wait_event_freezable(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce)) == -ERESTARTSYS) {
+-			if (fatal_signal_pending(current))
+-				break;
+-			try_to_freeze();
+-		}
+-	}
++	/*
++	 * TASK_IDLE: no signal ends the wait (the loading task cannot take one inside a foreign kernel's call, so an
++	 * interruptible wait would spin on a pending one) and the hung-task check leaves it alone. TASK_FREEZABLE: the
++	 * freezer counts the task frozen while it sleeps here, so freeze_processes() does not wait for it.
++	 */
++	wait_event_state(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce), (TASK_IDLE | TASK_FREEZABLE));
+ 	atomic_dec(&fki_pm_parked);
+ 	preempt_disable();
+ 	local_irq_disable();
+@@ -1126,10 +1132,6 @@ static int __init fki_init(void)
+ 
+ 	for_each_possible_cpu(cpu)
+ 		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
+-	if (fki_disk_wq) {
+-		destroy_workqueue(fki_disk_wq);
+-		fki_disk_wq = NULL;
+-	}
+ 	for (int i = 0; i < FKI_FILE_POOL; i++) {
+ 		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
+ 		if (fki_file_pool[i])
+diff --git a/fki-ko/fki_hostcall.c b/fki-ko/fki_hostcall.c
+index 66310f0..96d1b03 100644
+--- a/fki-ko/fki_hostcall.c
++++ b/fki-ko/fki_hostcall.c
+@@ -37,6 +37,22 @@
+ #define HC_FAST_CAP (64UL << 10)	/* per-slot fast buffer; grows to HC_MAX lazily when needed */
+ #define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
+ 
++/*
++ * wait_event_timeout(), but the freezer may freeze the waiting task. A host suspend can start with a call out: the
++ * service (xnudrmd) is frozen before it answers, and the hosted CPU waiting for the answer, possibly the loading task
++ * itself, would otherwise keep freeze_processes() from finishing (it gives up after 20 s).
++ */
++#define hc_wait_timeout(wq, condition, timeout)						\
++({											\
++	long __ret = timeout;								\
++	might_sleep();									\
++	if (!___wait_cond_timeout(condition))						\
++		__ret = ___wait_event(wq, ___wait_cond_timeout(condition),		\
++				      (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE), 0, timeout,\
++				      __ret = schedule_timeout(__ret));			\
++	__ret;										\
++})
++
+ struct xnu_hostcall_xlate {
+ 	__u64 va, len;			/* a range of the caller's address space, 4 KiB aligned */
+ 	__u64 out;			/* user pointer: one __u64 physical address per 4 KiB page */
+@@ -144,7 +160,7 @@ static void hc_call_body(void *p)
+ 			break;
+ 		}
+ 		spin_unlock(&hc_lock);
+-		wait_event_timeout(hc_slot_wait, hc_has_free_slot() >= 0 || !READ_ONCE(hc_open), HC_TIMEOUT);
++		hc_wait_timeout(hc_slot_wait, hc_has_free_slot() >= 0 || !READ_ONCE(hc_open), HC_TIMEOUT);
+ 	}
+ 	if (hc_slot_ensure_buf(s, c->len)) {
+ 		r = -ENOMEM;
+@@ -165,7 +181,7 @@ static void hc_call_body(void *p)
+ 	spin_unlock(&hc_lock);
+ 	wake_up_interruptible(&hc_req_wait);
+ 	/* until the reply, or the service closing its device with the call unanswered */
+-	wait_event_timeout(s->done_wait, READ_ONCE(s->state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
++	hc_wait_timeout(s->done_wait, READ_ONCE(s->state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+ 	spin_lock(&hc_lock);
+ 	while (s->copying) {	/* a read() or late write() is still touching s->buf */
+ 		spin_unlock(&hc_lock);
+diff --git a/gpu/xnu-drm/xnudrmd.c b/gpu/xnu-drm/xnudrmd.c
+index 3142fe6..4fefccf 100644
+--- a/gpu/xnu-drm/xnudrmd.c
++++ b/gpu/xnu-drm/xnudrmd.c
+@@ -246,9 +246,12 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+ 		goto out;
+ 	}
+ #endif
++	/* a descriptor of its own: another worker's XNUDRM_CLOSE of this client must not close it under this call */
+ 	pthread_mutex_lock(&drm_lock);
+ 	fd = client_fd(h->client);
++	if (fd >= 0 && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) st = -errno;
+ 	pthread_mutex_unlock(&drm_lock);
++	if (st) goto done;
+ 	switch (h->op) {
+ 	case XNUDRM_OPEN: {
+ 		int c, f;
+@@ -315,16 +318,21 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+ 			close(ffd);
+ 			break;
+ 		}
++		ffd = fcntl(ffd, F_DUPFD_CLOEXEC, 0);	/* as the client's: a concurrent FENCE_CLOSE must not close it under the poll */
+ 		pthread_mutex_unlock(&drm_lock);
++		if (ffd < 0) { st = -errno; break; }
+ 		struct pollfd p = { .fd = ffd, .events = POLLIN };
+ 		int ms = h->arg1 ? (int)((h->arg1 + 999999) / 1000000) : 0;
+ 		int r = poll(&p, 1, ms > 50 ? 50 : ms);	/* never hold the hosted CPU in a host call longer than 50 ms */
+ 		st = r < 0 ? -errno : r == 0 ? -XNUDRM_ETIME : 0;
++		close(ffd);
+ 		break;
+ 	}
+ 	default:
+ 		st = -ENOSYS;
+ 	}
++	if (fd >= 0) close(fd);
++done:
+ 	rh->status = st;
+ #ifdef XNUDRM_VIRGL
+ out:
+diff --git a/kexts/XnuDisk/XnuDisk.cpp b/kexts/XnuDisk/XnuDisk.cpp
+index 2257acc..dc81824 100644
+--- a/kexts/XnuDisk/XnuDisk.cpp
++++ b/kexts/XnuDisk/XnuDisk.cpp
+@@ -187,10 +187,15 @@ bool XnuDisk::start(IOService *provider)
+      * appears in its own time; ours hangs off IOResources and appears at once.
+      */
+     thread_t thread;
+-    if (linux64_event_register(kEventDiskMask, onDiskEvent, this) == 0 &&
+-        kernel_thread_start(&XnuDisk::completeThread, this, &thread) == KERN_SUCCESS) {
+-        thread_deallocate(thread);
+-        fAsyncReady = true;
++    if (linux64_event_register(kEventDiskMask, onDiskEvent, this) == 0) {
++        retain();   // the completion thread's, released when it ends (after stop())
++        if (kernel_thread_start(&XnuDisk::completeThread, this, &thread) == KERN_SUCCESS) {
++            thread_deallocate(thread);
++            fAsyncReady = true;
++        } else {
++            linux64_event_register(kEventDiskMask, nullptr, nullptr);
++            release();
++        }
+     }
+     retain();
+     if (kernel_thread_start(&XnuDisk::publishAfterBSD, this, &thread) == KERN_SUCCESS) {
+@@ -269,6 +274,7 @@ void XnuDisk::completeThread(void *arg, wait_result_t)
+     for (;;) {
+         disk->drainCompletions();
+         if (disk->fStopping) {
++            disk->release();
+             thread_terminate(current_thread());
+             return;
+         }
+diff --git a/kexts/XnuDrm/XnuDrm.cpp b/kexts/XnuDrm/XnuDrm.cpp
+index fe10aff..7221d5e 100644
+--- a/kexts/XnuDrm/XnuDrm.cpp
++++ b/kexts/XnuDrm/XnuDrm.cpp
+@@ -306,7 +306,11 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
+ 	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
+ 	uint8_t *inBuf, *outBuf;
+ 	size_t outCap;
+-	/* libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr; replies for inlen <= 64 KiB fit in 64 KiB fast slots. */
++	/*
++	 * libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr, so the fast slot is chosen by inlen: the ops let through here
++	 * answer with no more than they were sent (xnudrmd's XNUDRM_IOCTL reply is the request's payload, the fence ops'
++	 * a header). An op that answered with more would fail with -EMSGSIZE, after xnudrmd had run it.
++	 */
+ 	size_t maxOut = outmax < (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) ? (size_t)outmax : (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+ 	size_t wantOut = (inlen <= kFastBufBytes) ? (maxOut < kFastBufBytes ? maxOut : kFastBufBytes) : maxOut;
+ 	int slot = callAcquire((size_t)inlen, wantOut, &inBuf, &outBuf, &outCap);
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 4e4e48e..6bc6a61 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -235,6 +235,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ { (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
+ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
+ void fki_disk_drain(void) {}
++void fki_disk_reset(void) {}
+ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)on_suspend; (void)on_resume; }
+ void fki_pm_unregister(void) {}
+ void fki_pm_park_cpu(void) {}
+@@ -646,15 +647,15 @@ static int boot_data(uint64_t image_end)
+ 
+ 		CK((int)n->nchildren == want.cpus && want.cpus <= 32, "/cpus has %u CPUs, not %d (XNU's tables hold 32)", n->nchildren, want.cpus);
+ 		for (c = n->child, i = 0; c; c = c->next, i++) {
+-			uint32_t reg = (uint32_t)((host_mpidr ? host_mpidr(i) : (fki_u64)i) & 0xffff);
++			uint32_t reg = (uint32_t)((host_mpidr ? host_mpidr(i) : (fki_u64)i) & 0xffffff);
+ 
+ 			snprintf(path, sizeof(path), "/cpus/cpu%d", i);
+ 			str(c, path, "name", path + 6);
+ 			str(c, path, "compatible", "xnulinux,cpu");	/* XnuCPU's IONameMatch */
+ 			str(c, path, "state", i ? "waiting" : "running");	/* ml_is_boot_cpu: one boot CPU */
+ 			running += xr_str_eq(xr_prop(c, "state"), "running");
+-			u32(c, path, "reg", reg);			/* its MPIDR's Aff1:Aff0: ml_get_cpu_number; XnuCPU reads 4 bytes */
+-			CK(!slots[(reg & 0xf) | (reg >> 4 & 0xf0)]++, "%s: its slot in XNU's per-CPU arrays (LINUX64_CPU_SLOT) is another CPU's too", path);
++			u32(c, path, "reg", reg);			/* its MPIDR's Aff2:Aff1:Aff0: ml_get_cpu_number; XnuCPU reads 4 bytes */
++			CK(!slots[LINUX64_CPU_SLOT(reg)]++, "%s: its slot in XNU's per-CPU arrays (LINUX64_CPU_SLOT) is another CPU's too", path);
+ 			u64(c, path, "timebase-frequency", host_hz);	/* pe_identify_machine: 8 bytes, or 4 */
+ 			u32(c, path, "cluster-type", want.ecpus >> i & 1 ? 'E' : 'P');
+ 			p = xr_prop(c, "device_type");
+@@ -924,6 +925,9 @@ static int c_cpus_max(void)
+ 	small(); host_cpus = 64; host_mpidr = mpidr_16; cpus = 64; want.cpus = 32; ecpus = want.ecpus = 0xffff0000UL;
+ 	return insmod(0, handed);
+ }
++/* NVIDIA N1X: two clusters told apart by Aff2, ten cores each in Aff1, Aff0 0 */
++static fki_u64 mpidr_n1x(int cpu) { return 0x80000000ULL | (fki_u64)(cpu / 10) << 16 | (fki_u64)(cpu % 10) << 8; }
++static int c_cpus_aff2(void) { small(); host_cpus = 20; host_mpidr = mpidr_n1x; cpus = 14; want.cpus = 14; return insmod(0, handed); }
+ static fki_u64 mpidr_dup(int cpu) { return cpu == 2 ? 0x11 : (fki_u64)cpu; }	/* Aff0 17: CPU 1's slot (the low 4 bits) */
+ static int c_cpus_slot(void) { small(); host_mpidr = mpidr_dup; cpus = 4; want.cpus = 2; return insmod(0, handed); }
+ 
+@@ -1065,7 +1069,7 @@ static int no_input(void)
+ 	long n = input_read(buf, sizeof(buf));
+ 	int bad = 0;
+ 
+-	CK(n == -19, "without input_in: %ld, not -ENODEV", n);
++	CK(n == 0, "without input_in: %ld, not 0", n);
+ 	return bad;
+ }
+ static int c_input_none(void) { small(); return insmod(0, no_input); }
+@@ -1635,6 +1639,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "cpus=12 on a host of 4: the host's 4", c_cpus_host },
+ 	{ "CPUs told apart by MPIDR affinity 1: each node's reg is its CPU's", c_cpus_aff1 },
+ 	{ "cpus=64 on a host of 64: the 32 XNU's tables hold", c_cpus_max },
++	{ "cpus=14 on two clusters told apart by Aff2 (N1X): a slot each", c_cpus_aff2 },
+ 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
+ 	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
+ 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
+@@ -1655,7 +1660,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
+ 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+ 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
+-	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
++	{ "no input_in: 0, events may still come through fki's /dev/xnu-input", c_input_none },
+ 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
+ 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
+ 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
+diff --git a/xnu-ko/world.S b/xnu-ko/world.S
+index fede3ed..a758cb9 100644
+--- a/xnu-ko/world.S
++++ b/xnu-ko/world.S
+@@ -7,11 +7,11 @@
+  * EL0 entry/exit and persisting it in thread->machine.linux64_user_tpidr), so a fault taken in XNU code reaches Linux
+  * with a sane per-cpu base and becomes a normal oops. Each CPU has its own save area. */
+ /*
+- * This CPU's save area: xnu_worlds[slot], slot = Aff1[3:0]:Aff2[0]:Aff0[2:0] (LINUX64_CPU_SLOT).
++ * This CPU's save area: xnu_worlds[slot], slot = Aff1[3:0]:(Aff0[3:0] ^ Aff2[0] << 3) (LINUX64_CPU_SLOT).
+  * Clobbers x10 only.
+  */
+-#define W(reg) mrs reg, mpidr_el1; and x10, reg, #0x7; lsr reg, reg, #8; bfi x10, reg, #4, #4; \
+-	lsr reg, reg, #8; bfi x10, reg, #3, #1; \
++#define W(reg) mrs reg, mpidr_el1; and x10, reg, #0xf; lsr reg, reg, #8; bfi x10, reg, #4, #4; \
++	lsr reg, reg, #8; and reg, reg, #1; eor x10, x10, reg, lsl #3; \
+ 	adrp reg, xnu_worlds; add reg, reg, :lo12:xnu_worlds; ldr reg, [reg, x10, lsl #3]
+ 
+ /*
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index e20cc79..431107c 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -1582,8 +1582,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 	{
+ 		/* NVRAM as iBoot hands it over: load from persistent nvram= file when valid, else format a valid blank CHRP v2 bank. */
+ 		static unsigned char nvram_buf[0x10000];
+-		int valid = 0;
++		int valid = 0, used = 0;
+ 		if (nv_file && fki_file_pread(nv_file, nvram_buf, sizeof(nvram_buf), 0) == (long)sizeof(nvram_buf)) {
++			for (unsigned long i = 0; i < sizeof(nvram_buf) && !used; i++) used = nvram_buf[i] != 0;
+ 			unsigned int sum = nvram_buf[0], hdr_a, calc_a, low = 1, high = 0;
+ 			for (unsigned i = 2; i < 16; i++) sum += nvram_buf[i];
+ 			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
+@@ -1601,6 +1602,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 			}
+ 		}
+ 		if (!valid) {
++			if (used)	/* not a fresh file: what the hosted system had stored there is lost */
++				logs_alert("xnu: the nvram file is not a valid CHRP image; formatting it blank");
+ 			unsigned short cblks = (unsigned short)((0xC000 - 0x20) / 16);
+ 			unsigned short sblks = (unsigned short)((sizeof(nvram_buf) - 0xC000) / 16);
+ 			unsigned int sum, low = 1, high = 0, adler;
+@@ -2790,8 +2793,8 @@ static int run_m2b_el0(void)
+ 
+ static void xnu_cleanup(void)
+ {
+-	/* Drain any in-flight async zero-copy disk workers before releasing guest DRAM or closing dk_file. */
+-	fki_disk_drain();
++	/* Finish any in-flight async zero-copy disk I/O and drop its completions before releasing guest DRAM or closing dk_file. */
++	fki_disk_reset();
+ 	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
+ 		if (cpu_hot[i].utcb) {
+ 			fki_utcb_destroy(cpu_hot[i].utcb);
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index cbd8b68..4b7da70 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -290,12 +290,13 @@ struct linux64_input_event {
+ 
+ /*
+  * Per-CPU state shared by XNU and the host lives in arrays indexed by a CPU's slot:
+- * Aff1[3:0] (bits 7:4), Aff2[0] (bit 3), and Aff0[2:0] (bits 2:0) = 256 slots.
+- * Distinguishes multi-cluster SoCs (such as NVIDIA N1X with Aff2 0 and 1, Aff1 0..9)
+- * without growing per-CPU tables.
++ * Aff1[3:0] (bits 7:4) and Aff0[3:0] XOR Aff2[0] << 3 (bits 3:0) = 256 slots.
++ * Aff2 tells apart multi-cluster SoCs whose Aff0 is 0 (NVIDIA N1X: Aff2 0 and 1, Aff1 0..9), and a host without
++ * Aff2 keeps all 16 Aff0 values (up to 16 cores a cluster), without growing per-CPU tables. xnu.ko refuses a CPU
++ * whose slot is another's.
+  */
+ #define LINUX64_CPU_SLOTS 256
+-#define LINUX64_CPU_SLOT(mpidr) ((unsigned)(((mpidr) & 0x7) | (((mpidr) >> 13) & 0x8) | (((mpidr) >> 4) & 0xf0)))
++#define LINUX64_CPU_SLOT(mpidr) ((unsigned)((((mpidr) & 0xf) ^ (((mpidr) >> 13) & 0x8)) | (((mpidr) >> 4) & 0xf0)))
+ 
+ /*
+  * The most CPUs the hosted system can have: the size of XNU's per-CPU tables on the virtual board (MAX_CPUS in

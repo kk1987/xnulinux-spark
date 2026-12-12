@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Guest side of the USB passthrough: imports every device the host's xnu-usbip.service exports. Goes in
+     /Library/LaunchDaemons of the hosted macOS. See docs/setup.md. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.xnulinux.usbci-host</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/usbci-host</string>
+		<string>/usr/local/lib/libsingusbip.dylib</string>
+		<string>run</string>
+		<string>-c</string>
+		<string>192.168.77.1:3240</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/usbci-host.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/usbci-host.log</string>
+</dict>
+</plist>

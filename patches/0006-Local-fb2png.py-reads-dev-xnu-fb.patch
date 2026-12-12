@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 10 Dec 2026 21:22:34 -0800
+Subject: [PATCH 06/34] Local: fb2png.py reads /dev/xnu-fb
+
+The fb_dump copy is off on this machine (fb_dump_ms=0): it rewrote
+16 MB a second to /var/tmp for nobody, since xnu-vnc maps the device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 10317d6f27ba0d4475cd49f95735baf9546f04a7)
+---
+ tools/hosted/fb2png.py | 28 ++++++++++++++++++++--------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/tools/hosted/fb2png.py b/tools/hosted/fb2png.py
+index e55e24a..67b2995 100755
+--- a/tools/hosted/fb2png.py
++++ b/tools/hosted/fb2png.py
+@@ -1,18 +1,30 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: GPL-2.0-only
+-"""Convert the hosted macOS's framebuffer dump (xnu.ko fb_dump: raw 32-bit BGRA rows) to a PNG.
++"""Convert the hosted macOS's screen (raw 32-bit BGRA rows) to a PNG.
+ 
+-    fb2png.py DUMP WIDTH HEIGHT OUT.png
++    fb2png.py /dev/xnu-fb OUT.png          the live framebuffer (fki.ko; root: the device is 0600)
++    fb2png.py DUMP WIDTH HEIGHT OUT.png    a file xnu.ko's fb_dump wrote
+ """
+-import struct, sys, zlib
++import mmap, os, stat, struct, sys, zlib
+ 
+-src, w, h, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+-d = open(src, 'rb').read()
+-if len(d) < w * h * 4:
+-    sys.exit(f'{src}: {len(d)} bytes, expected {w * h * 4}')
++FKI_FB_MAGIC, INFO = 0x62664b46, struct.Struct('<6IQ')	# struct fki_fb_info (fki-ko/fki.h)
++if len(sys.argv) == 3:
++    src, out = sys.argv[1:]
++    fd = os.open(src, os.O_RDONLY)
++    if not stat.S_ISCHR(os.fstat(fd).st_mode):
++        sys.exit(f'{src}: not the framebuffer device (a dump needs WIDTH HEIGHT)')
++    magic, w, h, stride, _fmt, _, size = INFO.unpack(os.read(fd, INFO.size))
++    if magic != FKI_FB_MAGIC:
++        sys.exit(f'{src}: magic {magic:#x}, expected {FKI_FB_MAGIC:#x}')
++    d = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ)
++else:
++    src, w, h, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
++    stride, d = w * 4, open(src, 'rb').read()
++if len(d) < stride * h:
++    sys.exit(f'{src}: {len(d)} bytes, expected {stride * h}')
+ rows = bytearray()
+ for y in range(h):
+-    row = d[y * w * 4:(y + 1) * w * 4]
++    row = d[y * stride:y * stride + w * 4]
+     rgb = bytearray(w * 3)
+     rgb[0::3] = row[2::4]   # R
+     rgb[1::3] = row[1::4]   # G

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Fri, 11 Dec 2026 23:49:29 -0800
+Subject: [PATCH 17/34] Local: xnu-sdl-viewer disables host IME via
+ SDL_StopTextInput
+
+SDL2 enables text input (Wayland zwp_text_input_v3) by default, which
+activates host IMEs such as fcitx5 on the viewer window, displays the
+IME status popup, and swallows Latin keys in Chinese mode.
+
+Call SDL_StopTextInput() after SDL_Init() and SDL_CreateWindow() so
+zwp_text_input_v3.enable() is never sent: raw scancodes go straight to
+macOS in both windowed and fullscreen modes, and switching away and
+back leaves the host's per-app IME state untouched.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+(cherry picked from commit 30f9f7464466b9d3f682df61d40d833e19c28737)
+---
+ tools/hosted/xnu-sdl-viewer.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index b6e0287..4005807 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -261,6 +261,7 @@ struct sdl_api {
+ 	void (*SetCursor)(void *cursor);
+ 	void (*FreeCursor)(void *cursor);
+ 	void (*EnableScreenSaver)(void);
++	void (*StopTextInput)(void);
+ 	uint32_t (*GetTicks)(void);
+ 	void (*Delay)(uint32_t ms);
+ 	int has_precise_wheel;
+@@ -330,6 +331,7 @@ static int load_sdl(struct sdl_api *s)
+ 	*(void **)(&s->SetCursor) = dlsym(s->lib, "SDL_SetCursor");
+ 	*(void **)(&s->FreeCursor) = dlsym(s->lib, "SDL_FreeCursor");
+ 	*(void **)(&s->EnableScreenSaver) = dlsym(s->lib, "SDL_EnableScreenSaver");
++	*(void **)(&s->StopTextInput) = dlsym(s->lib, "SDL_StopTextInput");
+ 	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
+ 	*(void **)(&s->SetWindowTitle) = dlsym(s->lib, "SDL_SetWindowTitle");
+ 	*(void **)(&s->GetWindowFlags) = dlsym(s->lib, "SDL_GetWindowFlags");
+@@ -1063,6 +1065,12 @@ int main(int argc, char **argv)
+ 	}
+ 	if (sdl.EnableScreenSaver)
+ 		sdl.EnableScreenSaver();
++	/* SDL2 enables text input (Wayland zwp_text_input_v3) by default, which activates
++	 * host IMEs like fcitx5, shows the IME popup, and swallows keys in non-Latin mode.
++	 * Stopping text input keeps raw scancodes going straight to macOS and preserves
++	 * the host's per-app IME state when switching away and back. */
++	if (sdl.StopTextInput)
++		sdl.StopTextInput();
+ 
+ 	int win_x = SDL_WINDOWPOS_UNDEFINED, win_y = SDL_WINDOWPOS_UNDEFINED;
+ 	int win_w = width, win_h = height;
+@@ -1086,6 +1094,8 @@ int main(int argc, char **argv)
+ 		dlclose(sdl.lib);
+ 		return 1;
+ 	}
++	if (sdl.StopTextInput)
++		sdl.StopTextInput();
+ 	if (fullscreen) {
+ 		if (sdl.SetWindowPosition)
+ 			sdl.SetWindowPosition(win, 0, 0);

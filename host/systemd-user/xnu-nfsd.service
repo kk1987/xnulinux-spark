@@ -1,0 +1,10 @@
+[Unit]
+Description=xnulinux userspace NFSv3 server for ~/code (192.168.77.1:12049)
+
+[Service]
+ExecStart=%h/.local/bin/xnu-nfsd -listen 192.168.77.1:12049 -root %h/code
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

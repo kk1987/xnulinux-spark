@@ -1,0 +1,27 @@
+# The hosted macOS (xnulinux) as a system service: started at boot, but only under the GRUB entry
+# "Arch Linux (xnulinux)" (the only one with kvm-arm.mode=nvhe, which fki.ko needs), and stopped cleanly at
+# shutdown (ExecStop syncs the hosted disk first, then sets stop_run). Adapted from the repo's
+# scripts/install-service.sh: no xnulinux-fki.service is needed here (xnulinux-boot.sh loads fki.ko
+# itself with FKI_ARGS from /etc/xnulinux.conf). See docs/setup.md.
+[Unit]
+Description=xnulinux: the hosted macOS
+ConditionKernelCommandLine=kvm-arm.mode=nvhe
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/opt/xnulinux /var/tmp
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/opt/xnulinux
+ExecStart=/opt/xnulinux/scripts/xnulinux-boot.sh --wait
+ExecStop=/opt/xnulinux/scripts/xnulinux-boot.sh stop
+TimeoutStartSec=infinity
+TimeoutStopSec=180
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Fri, 11 Dec 2026 00:01:23 -0800
+Subject: [PATCH 12/34] Local: xnu-sdl-viewer quits on Ctrl+Alt+Q
+
+In fullscreen with the keyboard captured nothing else closed it. The
+help now lists the three keys.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e48d4735826807671701b4d8d85e70a98a773460)
+---
+ tools/hosted/xnu-sdl-viewer.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index bee06e2..cffeea4 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -75,6 +75,7 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
+ #define SDL_MOUSEWHEEL_FLIPPED        1u
+ #define SDL_SCANCODE_F                9u
+ #define SDL_SCANCODE_G                10u
++#define SDL_SCANCODE_Q                20u
+ #define SDL_SCANCODE_LCTRL            224u
+ #define SDL_SCANCODE_LSHIFT           225u
+ #define SDL_SCANCODE_LALT             226u
+@@ -551,6 +552,12 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
+ 		uint16_t mod = ev_u16(e, 24);
+ 		int32_t down = (e->type == SDL_KEYDOWN) ? 1 : 0;
+ 
++		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. */
++		if (down && sc == SDL_SCANCODE_Q && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
++			release_held_mods(vi);
++			g_stop = 1;
++			return;
++		}
+ 		/* Ctrl+Alt+G captures the keyboard: the desktop's shortcuts (Alt+Tab, Super, ...) go to macOS. Not the
+ 		 * pointer: XnuInput is a tablet (absolute X/Y only, no REL_X/REL_Y), and macOS's pointer is a display
+ 		 * layer that is not in the framebuffer, so a captured pointer would move nothing and show no arrow. */
+@@ -771,7 +778,9 @@ static void usage(const char *argv0)
+ 	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
+ 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
+ 	       "  --scale-quality Q  SDL render scale quality: 0=nearest, 1=linear, 2=best (default: 1 or $XNU_SCALE_QUALITY)\n"
+-	       "  -h, --help         Show this help\n",
++	       "  -h, --help         Show this help\n"
++	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
++	       "      Ctrl+Alt+Q quit\n",
+ 	       argv0);
+ }
+ 

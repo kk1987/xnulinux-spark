@@ -1,0 +1,11 @@
+[Unit]
+Description=xnulinux Wayland <-> macOS bidirectional clipboard bridge
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/xnu-clipd
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
