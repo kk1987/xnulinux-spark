@@ -26,7 +26,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 32 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 33 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and file sharing, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard agent, the USB/IP helper. |
 | [`third-party/sing-usbip/`](third-party/sing-usbip/) | 4 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the iPhone passthrough. |

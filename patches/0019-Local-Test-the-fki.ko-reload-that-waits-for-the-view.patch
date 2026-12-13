@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 10:50:18 -0800
-Subject: [PATCH 19/32] Local: Test the fki.ko reload that waits for the viewer
+Subject: [PATCH 19/33] Local: Test the fki.ko reload that waits for the viewer
 
 xnulinux-boot.sh now signals xnu-sdl-viewer (SIGUSR1) when a stale
 fki.ko is busy, retries the rmmod, and stops with fuser's list if it

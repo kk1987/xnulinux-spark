@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Wed, 25 Nov 2026 23:10:56 -0800
-Subject: [PATCH 01/32] Local: fb_dump opened in insmod's context
+Subject: [PATCH 01/33] Local: fb_dump opened in insmod's context
 
 The frame-buffer dump's file is opened by the loading task, not the
 dump thread: a kernel thread started after switch_root resolves paths

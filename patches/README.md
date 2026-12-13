@@ -38,10 +38,10 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0021, 0028 | The laptop's touchpad passed through to macOS as a Magic Trackpad 2 (multi-finger gestures, inertia), opt-in; KDE's view of the touchpad resynced after the viewer lets it go. |
 | 0022, 0030 | `fki.ko`: host calls stay on the CPU they entered on, debug and SError exceptions are unmasked only on a Linux stack, a nested call runs in place; KVM tests for these and for the framebuffer slots (`fki-ko/test/vm/`). |
 | 0023 | Zero-copy display on upstream's display control words (#212): while a viewer counts `present_beat` (a `/dev/xnu-fb` ioctl, no root needed), XnuDisplay names WindowServer's surfaces and `/dev/xnu-fb` maps them, so no frame is copied. It falls back to copying while another program maps the framebuffer. |
-| 0031 | More HiDPI modes: XnuDisplay also publishes the larger timings of the screen's aspect that fit the room `xnu.ko` reserves (`fb_max_width`/`fb_max_height`), and System Settings switches between them in place. |
+| 0031, 0032 | More HiDPI modes: XnuDisplay also publishes the larger timings of the screen's aspect that fit the room `xnu.ko` reserves (`fb_max_width`/`fb_max_height`), and System Settings switches between them in place. Scaled modes (1504x940, 1600x1000, 1680x1050 points) are shown whole, from their own surfaces. |
 | 0024, 0029 | Keys in the fullscreen viewer: Ctrl+Alt+arrows run KWin's Overview, Grid View and desktop switching; the HP function-key row (brightness, mute, mic mute, media keys through a Consumer Control HID device). |
 | 0025, 0026, 0027 | `tools/hosted/xnu-audio/`: an `XnuAudio.driver` HAL plug-in (speakers and microphone) talking UDP to `xnu-audio-sink` on the host, which plays and records through PipeWire, with volume and mute kept in sync both ways. |
-| 0032 | `mk-macvm-disk.sh`: no 60 s mobileactivationd wait and no 600 s two-factor wait when signing in to an Apple Account. |
+| 0033 | `mk-macvm-disk.sh`: no 60 s mobileactivationd wait and no 600 s two-factor wait when signing in to an Apple Account. |
 
 ## Credits
 
