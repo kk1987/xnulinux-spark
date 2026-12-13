@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 01:07:14 -0800
-Subject: [PATCH 18/34] Local: keep FairPlayIOKit and add
+Subject: [PATCH 12/32] Local: keep FairPlayIOKit and add
  /chosen/mac-address-wifi0 for Absinthe
 
 Keep com.apple.driver.FairPlayIOKit in the kernel collection so
@@ -64,10 +64,10 @@ index 70cc6d8..ed72c2c 100755
          unbound.setdefault(owner, set()).add(f'{f.target:#x}, in no kept kext')
      if rebinds:
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 54801d8..29d7eb5 100644
+index 6eac14a..4e998d6 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -1400,7 +1400,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -1483,7 +1483,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
  	}
  	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
@@ -76,7 +76,7 @@ index 54801d8..29d7eb5 100644
  	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
  	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
  	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
-@@ -1434,7 +1434,16 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -1566,7 +1566,16 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
  	adt_prop_u32(&a, "chip-id", 0xfe00);
  	adt_prop_u32(&a, "board-id", 0x20);

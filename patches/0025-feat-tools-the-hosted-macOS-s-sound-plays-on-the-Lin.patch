@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Thu, 10 Dec 2026 17:17:28 -0800
-Subject: [PATCH 32/34] feat(tools): the hosted macOS's sound plays on the
+Subject: [PATCH 25/32] feat(tools): the hosted macOS's sound plays on the
  Linux host
 
 mk-macvm-disk.sh disables coreaudiod and audiomxd, so the hosted
@@ -44,10 +44,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tools/hosted/xnu-audio/xnu-btaudio-stub.c
 
 diff --git a/README.md b/README.md
-index 3ef9c78..5ea1fbb 100644
+index c4f6949..71a8f1d 100644
 --- a/README.md
 +++ b/README.md
-@@ -137,6 +137,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower
+@@ -141,6 +141,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower
     running.
  6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
     Metal plugin (see its README).

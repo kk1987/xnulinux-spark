@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Fri, 4 Dec 2026 20:47:28 -0800
-Subject: [PATCH 02/34] Local: /dev/xnu-fb and xnu-vnc, a host-side VNC server
+Subject: [PATCH 02/32] Local: /dev/xnu-fb and xnu-vnc, a host-side VNC server
 
 fki gets /dev/xnu-fb: the foreign kernel's framebuffer, mapped
 read-only and cacheable where XnuDisplay copies each frame, with its
@@ -597,18 +597,18 @@ index 0000000..ca96f84
 +	return 0;
 +}
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 42f2052..d26a583 100644
+index 1ae569a..fbbbad3 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -152,6 +152,7 @@ module_param(fb_dump, charp, 0444);
+@@ -174,6 +174,7 @@ module_param(fb_dump, charp, 0444);
  static int fb_dump_ms = 1000;
  module_param(fb_dump_ms, int, 0444);
  static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 +static int fb_phys;	/* img.region.pa is real memory (run_m2b): the framebuffer goes to /dev/xnu-fb (fki_fb_export) */
- #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
- #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
- /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
-@@ -2316,6 +2317,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+ #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)FB_MAX_WIDTH * FB_MAX_HEIGHT * 4 : 0)
+ #define FB_ROOM (FB_SIZE ? FB_CTL_SIZE + ((FB_SIZE + 0x3fff) & ~0x3fffULL) : 0)
+ #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + FB_ROOM)
+@@ -2395,6 +2396,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			monitor_cpu = host_cpu;
  		if (xnu_dbg && monitor_cpu >= 0)
  			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
@@ -617,7 +617,7 @@ index 42f2052..d26a583 100644
  		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
  			fb_file = fki_file_open(fb_dump, 1, 0);
  			if (!fb_file)
-@@ -2350,6 +2353,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2429,6 +2432,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
  			fki_thread_stop(monitor); monitor = 0;
  			fki_thread_stop(fb_thread); fb_thread = 0;
@@ -625,7 +625,7 @@ index 42f2052..d26a583 100644
  			return ferr;
  		}
  		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
-@@ -2411,6 +2415,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2490,6 +2494,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  	monitor = 0;
  	fki_thread_stop(fb_thread);
  	fb_thread = 0;
@@ -633,7 +633,7 @@ index 42f2052..d26a583 100644
  	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
  	return 0;
  }
-@@ -2479,6 +2484,7 @@ static int run_m2b(void)
+@@ -2558,6 +2563,7 @@ static int run_m2b(void)
  	err = macho_copy(&img, base + image_off);
  	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
  	img.slide = 0;

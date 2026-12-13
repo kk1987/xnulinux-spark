@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Wed, 25 Nov 2026 23:10:56 -0800
-Subject: [PATCH 01/34] Local: fb_dump opened in insmod's context
+Subject: [PATCH 01/32] Local: fb_dump opened in insmod's context
 
 The frame-buffer dump's file is opened by the loading task, not the
 dump thread: a kernel thread started after switch_root resolves paths
@@ -14,12 +14,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 11 insertions(+), 4 deletions(-)
 
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 8eec235..42f2052 100644
+index 38ad9cc..1ae569a 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -1723,12 +1723,14 @@ static int monitor_fn(void *arg)
-  * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
-  * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
+@@ -1773,14 +1773,16 @@ static int fb_mode_asked(unsigned int v[3])
+  * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
+ struct fb_tail { u64_t seq; unsigned int width, height; };
  static void *fb_thread;
 +/* opened by the caller in insmod's context: a kernel thread resolves paths from the initial rootfs, which is empty
 + * after an initramfs switch_root (Arch's mkinitcpio), so an open from the thread itself fails with ENOENT */
@@ -28,13 +28,15 @@ index 8eec235..42f2052 100644
  {
 -	void *f = fki_file_open(fb_dump, 1, 0);
 +	void *f = fb_file;
- 	u64_t seq = 0;
+ 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
+ 	struct fb_tail tail = { 0, 0, 0 };
+ 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
  	(void)arg;
 -	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
  	while (!fki_thread_should_stop()) {
- 		fki_msleep(fb_dump_ms);
- 		seq++;
-@@ -2314,8 +2316,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+ 		unsigned int asked[3], width, height;
+ 
+@@ -2393,8 +2395,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			monitor_cpu = host_cpu;
  		if (xnu_dbg && monitor_cpu >= 0)
  			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");

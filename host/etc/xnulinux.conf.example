@@ -19,7 +19,7 @@ GPU_MODEL="NVIDIA RTX Spark N1X"	# System Information's GPU name (default: nvidi
 SOC_NAME="NVIDIA RTX Spark N1X"	# System Information's chip name ("Chip:", and the GPU's "Chipset Model"; default: lscpu's model of XNU's first CPU, "Cortex-X925")
 BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"
 export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig  # virglrenderer (main + gpu/venus/virglrenderer-patches, Venus) for xnudrmd
-XNU_ARGS="vm16k=1 fb_width=2560 fb_height=1600 ecpus=0x3f00 fb_dump_ms=0"	# 16 KB VM pages (XnuDrm patches 4K PTEs for virglrenderer shm)
+XNU_ARGS="vm16k=1 fb_width=2880 fb_height=1800 ecpus=0x3f00 fb_dump_ms=0"	# 16 KB VM pages (XnuDrm patches 4K PTEs for virglrenderer shm)
 # The guest's state in its own btrfs subvolume (not in snapper's snapshots of /), snapshotted read-only into
 # /var/lib/xnulinux-snapshots/ at each clean stop (xnulinux.service.d/snapshot.conf, /usr/local/sbin/xnulinux-snapshot).
 DISK=/var/lib/xnulinux/mac.img
@@ -28,3 +28,4 @@ KEYSTORE=/var/lib/xnulinux/xnu-keystore.bin
 NVRAM=/var/lib/xnulinux/xnu-nvram.bin
 # Static trust cache: macOS 27.2's plus our own platform binaries (scripts/add-trustcache.py; USB/IP client)
 TRUSTCACHE=xnu/trustcache-local.bin
+XNU_ARGS="$XNU_ARGS fb_max_width=3840 fb_max_height=2400"	# room for the largest HiDPI timing (3840x2400, 37 MB): System Settings switches to it in place

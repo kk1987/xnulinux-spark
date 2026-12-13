@@ -1,0 +1,23 @@
+--- a/lib/core/src/libinputactions/handlers/TouchpadTriggerHandler.cpp
++++ b/lib/core/src/libinputactions/handlers/TouchpadTriggerHandler.cpp
+@@ -165,7 +165,9 @@
+             break;
+         case State::None:
+             setState(State::TouchIdle);
+-            m_firstTouchPoint = *event.sender()->physicalState().findTouchPoint(event.id());
++            if (const auto *point = event.sender()->physicalState().findTouchPoint(event.id())) {
++                m_firstTouchPoint = *point;
++            }
+             break;
+     }
+ 
+@@ -181,6 +183,9 @@
+         case State::Touch:
+         case State::TouchIdle:
+             const auto *point = event.sender()->physicalState().findTouchPoint(event.id());
++            if (!point) {
++                break;
++            }
+             const auto diff = point->position - point->initialPosition;
+             if (Math::hypot(diff) >= 4) {
+                 setState(State::Motion);

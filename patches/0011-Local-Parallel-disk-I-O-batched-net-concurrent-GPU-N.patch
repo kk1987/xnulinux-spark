@@ -1,8 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
-Date: Sat, 12 Dec 2026 02:49:06 -0800
-Subject: [PATCH 24/34] Local: Batch net TX, async zero-copy disk, concurrent
- GPU, NVRAM
+Date: Sat, 12 Dec 2026 02:06:13 -0800
+Subject: [PATCH 11/32] Local: Parallel disk I/O, batched net, concurrent GPU,
+ NVRAM
+
+Replace per-I/O kvmalloc/kvfree in fki_file_rw_body() with a 16-slot
+512 KB bounce pool and replace XnuDisk's single global lock/bounce
+buffer with an 8-slot pool so concurrent I/O runs in parallel. Add
+fki_file_discard() (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE),
+LINUX64_CALL_DISK_DISCARD, and XnuDisk::doUnmap()/doDiscard() with
+kIOStorageFeatureUnmap so APFS reclaims freed blocks in the host image.
+
+Raise FKI_NET_QLEN to 4096, signal FKI_EVENT_NET on queue arrival, add
+fki_net_recv_batch() / LINUX64_CALL_NET_RECV_BATCH (up to 64 frames per
+host call), and switch XnuEthernet to event-driven wakeup with batched
+RX queue flushing and an 8-slot TX pool.
+
+Rebased from a2dcde5 without its xnudrmd fence_wait slicing and the
+XnuDrm gCallLock release: the only caller (xnudrm.c) waits with
+arg1=0, so neither path ever ran.
 
 Finish the four v1 optimization items on top of hp-spark:
 
@@ -24,31 +40,47 @@ Finish the four v1 optimization items on top of hp-spark:
   formatter in xnu_main.c + LINUX64_CALL_NVRAM_RW + Linux64NVRAMController
   in 0028-linux64-nvram-persist.patch + NVRAM backing in xnulinux-boot.sh.
 
+Fix five issues found during live macOS testing of 13fe9a9:
+
+- xnu-ko/xnu_main.c: include FKI_EVENT_DISK in host_events_post() mask
+  so async disk completions wake XnuDisk::completeThread immediately.
+- fki-ko/fki_common.c + XnuDisk: try inline zero-copy RWF_NOWAIT read
+  when no writes are in flight (returns 1 on page-cache hit, eliminating
+  kworker/IPI overhead at QD1 while keeping QD32 async for misses/writes).
+- XnuEthernet: override setMaxPacketSize() so ifconfig en0 mtu 9000 works.
+- XnuDrm + xnudrmd + fki_hostcall: select 8-slot 64 KiB fast pool by
+  inlen <= 64 KiB (libxnudrm always passes 8 MiB outmax), raise xnudrmd
+  to 8 workers, and use exclusive wait on hc_req_wait.
+- 0028-linux64-nvram-persist.patch: keep IODTNVRAM at IODeviceTree:/options
+  by skipping IODTNVRAM in IODTPlatformExpert::createNub().
+
 Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- fki-ko/fki.h                                  |  27 +-
- fki-ko/fki_common.c                           | 255 +++++++++++++++++-
- fki-ko/fki_hostcall.c                         | 212 ++++++++++-----
+ fki-ko/fki.h                                  |  29 +-
+ fki-ko/fki_common.c                           | 430 +++++++++++++++++-
+ fki-ko/fki_hostcall.c                         | 212 ++++++---
  gpu/xnu-drm/Makefile                          |   1 +
- gpu/xnu-drm/xnudrmd.c                         | 124 ++++++---
- gpu/xnu-drm/xnudrmd_virgl.c                   | 156 +++++++++--
- kexts/XnuDisk/XnuDisk.cpp                     | 210 ++++++++++++++-
- kexts/XnuDrm/XnuDrm.cpp                       | 116 ++++++--
- kexts/XnuEthernet/XnuEthernet.cpp             | 225 +++++++++++++---
+ gpu/xnu-drm/xnudrmd.c                         | 124 +++--
+ gpu/xnu-drm/xnudrmd_virgl.c                   | 156 +++++--
+ kexts/XnuDisk/XnuDisk.cpp                     | 288 +++++++++++-
+ kexts/XnuDrm/XnuDrm.cpp                       | 118 +++--
+ kexts/XnuEthernet/XnuEthernet.cpp             | 316 ++++++++++---
  scripts/xnulinux-boot.sh                      |   5 +-
- xnu-ko/test/test.c                            |  17 ++
- xnu-ko/xnu_main.c                             | 127 ++++++++-
- xnu-patches/0027-linux64-disk-net-batch.patch |  98 ++++++-
- xnu-patches/0028-linux64-nvram-persist.patch  |  63 +++++
- xnu-patches/include/linux64_abi.h             |  34 +++
- 15 files changed, 1451 insertions(+), 219 deletions(-)
+ xnu-ko/test/test.c                            |  17 +
+ xnu-ko/xnu_main.c                             | 141 +++++-
+ xnu-patches/0027-linux64-disk-net-batch.patch | 125 +++++
+ xnu-patches/0028-linux64-nvram-persist.patch  |  79 ++++
+ xnu-patches/include/linux64_abi.h             |  36 ++
+ 15 files changed, 1839 insertions(+), 238 deletions(-)
+ create mode 100644 xnu-patches/0027-linux64-disk-net-batch.patch
  create mode 100644 xnu-patches/0028-linux64-nvram-persist.patch
 
 diff --git a/fki-ko/fki.h b/fki-ko/fki.h
-index 6943154..45b6e34 100644
+index 541e179..45b6e34 100644
 --- a/fki-ko/fki.h
 +++ b/fki-ko/fki.h
-@@ -154,10 +154,11 @@ void fki_yield(void);
+@@ -154,11 +154,13 @@ void fki_yield(void);
  /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
  void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
  /*
@@ -60,9 +92,11 @@ index 6943154..45b6e34 100644
  long fki_net_send(const void *frame, unsigned long len);
 +long fki_net_send_batch(const void *buf, unsigned long len);
  long fki_net_recv(void *buf, unsigned long len);
- long fki_net_recv_batch(void *buf, unsigned long len);
++long fki_net_recv_batch(void *buf, unsigned long len);
  long fki_net_pending(void);
-@@ -209,6 +210,24 @@ fki_u64 fki_phys_peek(fki_u64 pa);
+ /* Keep the calling task on one CPU (the hosted kernel sees that CPU's MPIDR). */
+ int fki_bind_cpu(int cpu);
+@@ -208,13 +210,33 @@ fki_u64 fki_phys_peek(fki_u64 pa);
   */
  void *fki_file_open(const char *path, int writable, fki_u64 *size);
  long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
@@ -87,9 +121,9 @@ index 6943154..45b6e34 100644
  /*
   * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
   * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
-@@ -216,7 +235,8 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
+  */
  long fki_file_sync(void *file);
- long fki_file_discard(void *file, fki_u64 off, unsigned long len);
++long fki_file_discard(void *file, fki_u64 off, unsigned long len);
  void fki_file_close(void *file);
 -/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
 +/* Read/write a host file from ordinary Linux context (not inside fki_enter()); bytes moved or -errno. */
@@ -97,7 +131,7 @@ index 6943154..45b6e34 100644
  long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
  /*
   * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
-@@ -299,6 +319,7 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long
+@@ -297,6 +319,7 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long
  #define FKI_EVENT_CHAN(n) (1U << (n))
  #define FKI_EVENT_NET     (1U << 8)
  #define FKI_EVENT_INPUT   (1U << 9)
@@ -106,10 +140,18 @@ index 6943154..45b6e34 100644
  #ifdef __cplusplus
  }
 diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
-index e7bb90c..f36212e 100644
+index add3d47..4288cf7 100644
 --- a/fki-ko/fki_common.c
 +++ b/fki-ko/fki_common.c
-@@ -33,6 +33,8 @@
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/etherdevice.h>
++#include <linux/falloc.h>
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include <linux/hrtimer.h>
+@@ -32,6 +33,8 @@
  #include <linux/slab.h>
  #include <linux/smp.h>
  #include <linux/timekeeping.h>
@@ -118,16 +160,39 @@ index e7bb90c..f36212e 100644
  
  int fki_version(void)
  {
-@@ -328,6 +330,8 @@ EXPORT_SYMBOL(fki_realtime);
+@@ -326,15 +329,15 @@ EXPORT_SYMBOL(fki_realtime);
+  * A virtual Ethernet link to the foreign kernel: the Linux netdev "xnu0". What Linux transmits on xnu0 is queued for
   * the foreign kernel (fki_net_recv); what the foreign kernel sends (fki_net_send) arrives on xnu0 as received frames.
   */
- #define FKI_NET_QLEN 4096
+-#define FKI_NET_QLEN 1024
++#define FKI_NET_QLEN 4096
 +#define FKI_NET_MAX_MTU 9000
 +#define FKI_NET_MAX_FRAME (FKI_NET_MAX_MTU + ETH_HLEN + 4)
  static struct net_device *fki_netdev;
  static struct sk_buff_head fki_net_rxq;	/* Linux -> foreign */
- static atomic_t fki_net_notified;
-@@ -366,7 +370,7 @@ static void fki_net_send_body(void *p)
++static atomic_t fki_net_notified;
+ 
+ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+-	int first = fki_cpu_map(0);	/* the foreign kernel's first CPU: Linux's CPU 0, or the first of cpu_list */
+-	struct task_struct *t;
+-
+ 	if (skb_queue_len(&fki_net_rxq) >= FKI_NET_QLEN) {
+ 		dev->stats.tx_dropped++;
+ 		dev_kfree_skb_any(skb);
+@@ -343,9 +346,8 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	dev->stats.tx_packets++;
+ 	dev->stats.tx_bytes += skb->len;
+ 	skb_queue_tail(&fki_net_rxq, skb);
+-	t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
+-	if (t)
+-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
++	if (atomic_xchg(&fki_net_notified, 1) == 0)
++		fki_event_raise(FKI_EVENT_NET);
+ 	return NETDEV_TX_OK;
+ }
+ 
+@@ -368,7 +370,7 @@ static void fki_net_send_body(void *p)
  	struct sk_buff *skb;
  
  	io->result = -ENODEV;
@@ -136,7 +201,7 @@ index e7bb90c..f36212e 100644
  		return;
  	skb = netdev_alloc_skb(fki_netdev, io->len + NET_IP_ALIGN);
  	if (!skb) {
-@@ -377,6 +381,7 @@ static void fki_net_send_body(void *p)
+@@ -379,6 +381,7 @@ static void fki_net_send_body(void *p)
  	skb_reserve(skb, NET_IP_ALIGN);
  	skb_put_data(skb, io->in, io->len);
  	skb->protocol = eth_type_trans(skb, fki_netdev);
@@ -144,7 +209,7 @@ index e7bb90c..f36212e 100644
  	fki_netdev->stats.rx_packets++;
  	fki_netdev->stats.rx_bytes += io->len;
  	local_irq_enable();	/* netif_rx re-enables bottom halves, which must not happen with interrupts off */
-@@ -394,6 +399,61 @@ long fki_net_send(const void *frame, unsigned long len)
+@@ -396,6 +399,61 @@ long fki_net_send(const void *frame, unsigned long len)
  }
  EXPORT_SYMBOL(fki_net_send);
  
@@ -206,29 +271,136 @@ index e7bb90c..f36212e 100644
  static void fki_net_recv_body(void *p)
  {
  	struct fki_net_io *io = p;
-@@ -431,7 +491,7 @@ static void fki_net_recv_batch_body(void *p)
- 	struct fki_net_io *io = p;
- 	unsigned long done = 0;
- 	unsigned int count = 0;
--	const unsigned long max_frame = ETH_FRAME_LEN + 64;
-+	const unsigned long max_frame = FKI_NET_MAX_FRAME + 64;
+@@ -423,6 +481,59 @@ long fki_net_recv(void *buf, unsigned long len)
+ }
+ EXPORT_SYMBOL(fki_net_recv);
  
- 	while (count < 64 && done + 4 + max_frame <= io->len) {
- 		struct sk_buff *skb = skb_dequeue(&fki_net_rxq);
-@@ -456,6 +516,12 @@ static void fki_net_recv_batch_body(void *p)
- 		}
- 		dev_consume_skb_any(skb);
- 	}
++/*
++ * Pack up to 64 queued frames into buf in one host transition.
++ * Record format: u32 length followed by `length` bytes, padded to a 4-byte boundary.
++ * Returns total bytes written into buf, or 0 if no frame waits.
++ */
++static void fki_net_recv_batch_body(void *p)
++{
++	struct fki_net_io *io = p;
++	unsigned long done = 0;
++	unsigned int count = 0;
++	const unsigned long max_frame = FKI_NET_MAX_FRAME + 64;
++
++	while (count < 64 && done + 4 + max_frame <= io->len) {
++		struct sk_buff *skb = skb_dequeue(&fki_net_rxq);
++
++		if (!skb) {
++			atomic_set(&fki_net_notified, 0);
++			smp_mb();
++			skb = skb_dequeue(&fki_net_rxq);
++			if (!skb)
++				break;
++			atomic_set(&fki_net_notified, 1);
++		}
++		if (skb->len <= max_frame && done + 4 + skb->len <= io->len) {
++			u32 flen = skb->len;
++			u8 *dst = (u8 *)io->out + done;
++
++			memcpy(dst, &flen, 4);
++			if (skb_copy_bits(skb, 0, dst + 4, flen) == 0) {
++				done += (4 + (unsigned long)flen + 3UL) & ~3UL;
++				count++;
++			}
++		}
++		dev_consume_skb_any(skb);
++	}
 +	if (skb_queue_empty(&fki_net_rxq)) {
 +		atomic_set(&fki_net_notified, 0);
 +		smp_mb();
 +		if (!skb_queue_empty(&fki_net_rxq) && atomic_xchg(&fki_net_notified, 1) == 0)
 +			fki_event_raise(FKI_EVENT_NET);
 +	}
- 	io->result = (long)done;
++	io->result = (long)done;
++}
++
++long fki_net_recv_batch(void *buf, unsigned long len)
++{
++	struct fki_net_io io = { .out = buf, .len = len };
++
++	fki_linux_runs(fki_net_recv_batch_body, &io);
++	return io.result;
++}
++EXPORT_SYMBOL(fki_net_recv_batch);
++
+ long fki_net_pending(void)
+ {
+ 	return skb_queue_len(&fki_net_rxq);
+@@ -443,7 +554,46 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
  }
+ EXPORT_SYMBOL(fki_file_open);
  
-@@ -593,6 +659,8 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
+-#define FKI_FILE_CHUNK (256UL << 10)
++#define FKI_FILE_CHUNK (512UL << 10)
++#define FKI_FILE_POOL  16
++
++static void *fki_file_pool[FKI_FILE_POOL];
++static unsigned long fki_file_pool_free;
++static DEFINE_RAW_SPINLOCK(fki_file_pool_lock);
++
++static void *fki_bounce_get(unsigned long len, int *slot_out)
++{
++	unsigned long flags;
++	int slot = -1;
++
++	*slot_out = -1;
++	if (len <= FKI_FILE_CHUNK) {
++		raw_spin_lock_irqsave(&fki_file_pool_lock, flags);
++		if (fki_file_pool_free) {
++			slot = __ffs(fki_file_pool_free);
++			fki_file_pool_free &= ~(1UL << slot);
++		}
++		raw_spin_unlock_irqrestore(&fki_file_pool_lock, flags);
++		if (slot >= 0) {
++			*slot_out = slot;
++			return fki_file_pool[slot];
++		}
++	}
++	return kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
++}
++
++static void fki_bounce_put(void *bounce, int slot)
++{
++	unsigned long flags;
++
++	if (slot >= 0) {
++		raw_spin_lock_irqsave(&fki_file_pool_lock, flags);
++		fki_file_pool_free |= (1UL << slot);
++		raw_spin_unlock_irqrestore(&fki_file_pool_lock, flags);
++	} else if (bounce) {
++		kvfree(bounce);
++	}
++}
+ 
+ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+ struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
+@@ -469,11 +619,12 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
+ 	struct file *f = file;
+ 	unsigned long done = 0;
+ 	long ret = 0;
++	int slot = -1;
+ 	void *bounce;
+ 
+ 	local_irq_enable();
+ 	preempt_enable();
+-	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
++	bounce = fki_bounce_get(min(len, FKI_FILE_CHUNK), &slot);
+ 	if (!bounce)
+ 		ret = -ENOMEM;
+ 	while (bounce && done < len) {
+@@ -502,12 +653,14 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
+ 		if ((unsigned long)r < n)
+ 			break;
+ 	}
+-	kvfree(bounce);
++	fki_bounce_put(bounce, slot);
+ 	preempt_disable();
+ 	local_irq_disable();
  	return ret < 0 && !done ? ret : (long)done;
  }
  
@@ -237,7 +409,7 @@ index e7bb90c..f36212e 100644
  /* The arguments are on the foreign stack: read before Linux runs and written after, with IRQs and preemption off. */
  static void fki_file_sync_thunk(void *p)
  {
-@@ -602,6 +670,8 @@ static void fki_file_sync_thunk(void *p)
+@@ -517,6 +670,8 @@ static void fki_file_sync_thunk(void *p)
  
  	local_irq_enable();
  	preempt_enable();
@@ -246,31 +418,43 @@ index e7bb90c..f36212e 100644
  	ret = vfs_fsync(f, 0);
  	preempt_disable();
  	local_irq_disable();
-@@ -629,7 +699,11 @@ static void fki_file_discard_thunk(void *p)
+@@ -534,6 +689,225 @@ long fki_file_sync(void *file)
+ }
+ EXPORT_SYMBOL(fki_file_sync);
  
- 	local_irq_enable();
- 	preempt_enable();
++static void fki_file_discard_thunk(void *p)
++{
++	struct fki_file_args *a = p;
++	struct file *f = a->file;
++	loff_t off = (loff_t)a->off;
++	loff_t len = (loff_t)a->len;
++	long ret;
++
++	local_irq_enable();
++	preempt_enable();
 +	if (fki_disk_wq)
 +		flush_workqueue(fki_disk_wq);
- 	ret = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
++	ret = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
 +	if (ret == -ENOSYS || ret == -EROFS)
 +		ret = -EOPNOTSUPP;
- 	preempt_disable();
- 	local_irq_disable();
- 	a->ret = ret;
-@@ -640,7 +714,7 @@ long fki_file_discard(void *file, fki_u64 off, unsigned long len)
- 	struct fki_file_args a = { .file = file, .off = off, .len = len, .ret = -EIO };
- 
- 	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
--		return -EBADF;
++	preempt_disable();
++	local_irq_disable();
++	a->ret = ret;
++}
++
++long fki_file_discard(void *file, fki_u64 off, unsigned long len)
++{
++	struct fki_file_args a = { .file = file, .off = off, .len = len, .ret = -EIO };
++
++	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
 +		return -EOPNOTSUPP;
- 	if (!len)
- 		return 0;
- 	fki_linux_runs(fki_file_discard_thunk, &a);
-@@ -648,6 +722,157 @@ long fki_file_discard(void *file, fki_u64 off, unsigned long len)
- }
- EXPORT_SYMBOL(fki_file_discard);
- 
++	if (!len)
++		return 0;
++	fki_linux_runs(fki_file_discard_thunk, &a);
++	return a.ret;
++}
++EXPORT_SYMBOL(fki_file_discard);
++
 +/* ---- async zero-copy scatter-gather disk I/O (workqueue + completion ring) ---- */
 +
 +#define FKI_DISK_QUEUE_DEPTH 64
@@ -285,17 +469,33 @@ index e7bb90c..f36212e 100644
 +	fki_u64 tag;
 +	unsigned int nsegs;
 +	size_t total;
++	ssize_t nowait_res;
 +	struct kvec kvec[FKI_DISK_MAX_SEGS];
 +};
 +
 +static struct fki_disk_req fki_disk_pool[FKI_DISK_QUEUE_DEPTH];
 +static u64 fki_disk_free_mask = ~0ULL;
 +static DEFINE_RAW_SPINLOCK(fki_disk_pool_lock);
++static atomic_t fki_disk_writes_inflight;
 +
 +static struct fki_disk_cqe fki_disk_cq[FKI_DISK_CQ_SIZE];
 +static u32 fki_disk_cq_head, fki_disk_cq_tail;
 +static DEFINE_RAW_SPINLOCK(fki_disk_cq_lock);
 +static atomic_t fki_disk_notified;
++
++static void fki_disk_nowait_thunk(void *p)
++{
++	struct fki_disk_req *req = p;
++	struct iov_iter iter;
++	loff_t pos = (loff_t)req->off;
++
++	local_irq_enable();
++	preempt_enable();
++	iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
++	req->nowait_res = vfs_iter_read(req->file, &iter, &pos, RWF_NOWAIT);
++	preempt_disable();
++	local_irq_disable();
++}
 +
 +static void fki_disk_work_fn(struct work_struct *w)
 +{
@@ -312,6 +512,7 @@ index e7bb90c..f36212e 100644
 +		file_start_write(req->file);
 +		res = vfs_iter_write(req->file, &iter, &pos, 0);
 +		file_end_write(req->file);
++		atomic_dec(&fki_disk_writes_inflight);
 +	} else {
 +		iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
 +		res = vfs_iter_read(req->file, &iter, &pos, 0);
@@ -374,6 +575,23 @@ index e7bb90c..f36212e 100644
 +		total += segs[i].len;
 +	}
 +	req->total = total;
++	/*
++	 * Fast path: try an inline zero-copy RWF_NOWAIT read directly from the Linux page cache
++	 * when no async writes are in flight. Page-cache hits complete in ~1 us without kworker/IPI
++	 * hops (returns 1); cold NVMe misses (-EAGAIN) and all writes fall through to fki_disk_wq.
++	 */
++	if (!write && atomic_read(&fki_disk_writes_inflight) == 0) {
++		req->nowait_res = -EAGAIN;
++		fki_linux_runs(fki_disk_nowait_thunk, req);
++		if (req->nowait_res == (ssize_t)total) {
++			raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
++			fki_disk_free_mask |= (1ULL << slot);
++			raw_spin_unlock_irqrestore(&fki_disk_pool_lock, flags);
++			return 1;
++		}
++	}
++	if (write)
++		atomic_inc(&fki_disk_writes_inflight);
 +	INIT_WORK(&req->work, fki_disk_work_fn);
 +	queue_work(fki_disk_wq, &req->work);
 +	return 0;
@@ -405,6 +623,7 @@ index e7bb90c..f36212e 100644
 +
 +	if (fki_disk_wq)
 +		flush_workqueue(fki_disk_wq);
++	atomic_set(&fki_disk_writes_inflight, 0);
 +	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
 +	fki_disk_cq_head = fki_disk_cq_tail = 0;
 +	atomic_set(&fki_disk_notified, 0);
@@ -425,7 +644,7 @@ index e7bb90c..f36212e 100644
  long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
  {
  	loff_t pos = off;
-@@ -758,17 +983,33 @@ static int __init fki_init(void)
+@@ -644,12 +1018,33 @@ static int __init fki_init(void)
  
  	for_each_possible_cpu(cpu)
  		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
@@ -433,11 +652,11 @@ index e7bb90c..f36212e 100644
 +		destroy_workqueue(fki_disk_wq);
 +		fki_disk_wq = NULL;
 +	}
- 	for (int i = 0; i < FKI_FILE_POOL; i++) {
- 		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
- 		if (fki_file_pool[i])
- 			fki_file_pool_free |= (1UL << i);
- 	}
++	for (int i = 0; i < FKI_FILE_POOL; i++) {
++		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
++		if (fki_file_pool[i])
++			fki_file_pool_free |= (1UL << i);
++	}
 +	fki_disk_wq = alloc_workqueue("fki-disk", WQ_UNBOUND | WQ_HIGHPRI, 32);
 +	if (!fki_disk_wq)
 +		pr_warn("fki: no async disk workqueue; falling back to sync disk I/O\n");
@@ -460,7 +679,7 @@ index e7bb90c..f36212e 100644
  		fki_arch_exit();
  		return err;
  	}
-@@ -791,7 +1032,7 @@ static int __init fki_init(void)
+@@ -672,7 +1067,7 @@ static int __init fki_init(void)
  	dev->netdev_ops = &fki_net_ops;
  	eth_hw_addr_random(dev);
  	dev->min_mtu = 68;
@@ -469,7 +688,7 @@ index e7bb90c..f36212e 100644
  	err = register_netdev(dev);
  	if (err) {
  		free_netdev(dev);
-@@ -817,6 +1058,10 @@ static void __exit fki_exit(void)
+@@ -698,6 +1093,15 @@ static void __exit fki_exit(void)
  		fki_netdev = NULL;
  	}
  	skb_queue_purge(&fki_net_rxq);
@@ -477,11 +696,16 @@ index e7bb90c..f36212e 100644
 +		destroy_workqueue(fki_disk_wq);
 +		fki_disk_wq = NULL;
 +	}
- 	for (int i = 0; i < FKI_FILE_POOL; i++) {
- 		kvfree(fki_file_pool[i]);
- 		fki_file_pool[i] = NULL;
++	for (int i = 0; i < FKI_FILE_POOL; i++) {
++		kvfree(fki_file_pool[i]);
++		fki_file_pool[i] = NULL;
++	}
++	fki_file_pool_free = 0;
+ 	fki_arch_exit();
+ }
+ module_init(fki_init);
 diff --git a/fki-ko/fki_hostcall.c b/fki-ko/fki_hostcall.c
-index f472e4b..0174399 100644
+index f472e4b..66310f0 100644
 --- a/fki-ko/fki_hostcall.c
 +++ b/fki-ko/fki_hostcall.c
 @@ -33,6 +33,8 @@
@@ -681,7 +905,7 @@ index f472e4b..0174399 100644
 +	int err, idx;
  
 -	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == 1);
-+	err = wait_event_interruptible(hc_req_wait, hc_has_pending_slot() >= 0);
++	err = wait_event_interruptible_exclusive(hc_req_wait, hc_has_pending_slot() >= 0);
  	if (err)
  		return err;
  	spin_lock(&hc_lock);
@@ -827,7 +1051,7 @@ index 159c035..6ea7bc4 100644
  SRC = xnudrmd.c
  ifeq ($(VIRGL),1)
 diff --git a/gpu/xnu-drm/xnudrmd.c b/gpu/xnu-drm/xnudrmd.c
-index 6c98521..7a17c13 100644
+index 6c98521..3142fe6 100644
 --- a/gpu/xnu-drm/xnudrmd.c
 +++ b/gpu/xnu-drm/xnudrmd.c
 @@ -12,6 +12,7 @@
@@ -842,7 +1066,7 @@ index 6c98521..7a17c13 100644
  #define MAX_CLIENTS 256
  #define MAX_MAPS 65536
  #define MAX_FENCES 65536
-+#define WORKER_THREADS 4
++#define WORKER_THREADS 8
  
  static const char *node = "/dev/dri/renderD128";
  static int hc = -1;
@@ -1302,10 +1526,10 @@ index 24dac3c..d1bd3d5 100644
  	rh->status = st;
  }
 diff --git a/kexts/XnuDisk/XnuDisk.cpp b/kexts/XnuDisk/XnuDisk.cpp
-index 7d81055..2d52109 100644
+index 5e29941..2257acc 100644
 --- a/kexts/XnuDisk/XnuDisk.cpp
 +++ b/kexts/XnuDisk/XnuDisk.cpp
-@@ -22,29 +22,67 @@
+@@ -22,26 +22,67 @@
  #include <IOKit/storage/IOBlockStorageDevice.h>
  #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
  #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
@@ -1324,15 +1548,14 @@ index 7d81055..2d52109 100644
  extern "C" uint64_t linux64_disk_size(void);
  extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
  extern "C" long linux64_disk_sync(void);
- extern "C" long linux64_disk_discard(unsigned long offset, unsigned long length);
++extern "C" long linux64_disk_discard(unsigned long offset, unsigned long length);
 +extern "C" long linux64_disk_submit(uint64_t tag, int write, uint64_t offset, const struct linux64_disk_seg *segs, uint32_t nsegs);
 +extern "C" long linux64_disk_poll(struct linux64_disk_cqe *cqes, uint32_t max);
 +extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
  
  namespace {
  constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
--constexpr unsigned kSlots = 8;              // concurrent bounce slots so multi-threaded I/O runs in parallel
--constexpr IOByteCount kBounce = 512 * 1024; // the largest piece one upcall moves
+-constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
 +constexpr unsigned kSlots = 8;              // concurrent sync fallback bounce slots
 +constexpr IOByteCount kBounce = 512 * 1024; // the largest piece one sync upcall moves
 +constexpr unsigned kAsyncSlots = 32;        // concurrent zero-copy async I/O slots (QD32)
@@ -1353,8 +1576,9 @@ index 7d81055..2d52109 100644
 +    };
      UInt64 fBlocks = 0, fBlockSize = kBlockSize;
      IOLock *fLock = nullptr;
-     uint8_t *fBounce[kSlots] = {};
-     uint32_t fFreeMask = 0;
+-    uint8_t *fBounce = nullptr;
++    uint8_t *fBounce[kSlots] = {};
++    uint32_t fFreeMask = 0;
 +    IOLock *fAsyncLock = nullptr;
 +    IOLock *fCqLock = nullptr;
 +    AsyncSlot fAsync[kAsyncSlots] = {};
@@ -1375,20 +1599,49 @@ index 7d81055..2d52109 100644
      static void publishAfterBSD(void *self, wait_result_t);
      void free() override;
      IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
-@@ -88,8 +126,11 @@ bool XnuDisk::start(IOService *provider)
+@@ -71,6 +112,8 @@ public:
+     IOReturn getWriteCacheState(bool *enabled) override { *enabled = false; return kIOReturnSuccess; }
+     IOReturn setWriteCacheState(bool) override { return kIOReturnSuccess; }
+     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override;
++    IOReturn doDiscard(UInt64 block, UInt64 nblks) override;
++    IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions options) override;
+     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *attributes,
+                               IOStorageCompletion *completion) override;
+ };
+@@ -83,14 +126,28 @@ bool XnuDisk::start(IOService *provider)
      if (bytes < 2 * 4096 || !IOBlockStorageDevice::start(provider))
          return false;
      fLock = IOLockAlloc();
--    if (!fLock)
+-    fBounce = (uint8_t *)IOMallocData(kBounce);
+-    if (!fLock || !fBounce)
 +    fAsyncLock = IOLockAlloc();
 +    fCqLock = IOLockAlloc();
 +    if (!fLock || !fAsyncLock || !fCqLock)
          return false;
 +    fAsyncFreeMask = 0xffffffffU;
-     for (unsigned i = 0; i < kSlots; i++) {
-         fBounce[i] = (uint8_t *)IOMallocData(kBounce);
-         if (!fBounce[i])
-@@ -146,6 +187,11 @@ bool XnuDisk::start(IOService *provider)
++    for (unsigned i = 0; i < kSlots; i++) {
++        fBounce[i] = (uint8_t *)IOMallocData(kBounce);
++        if (!fBounce[i])
++            return false;
++        fFreeMask |= (1u << i);
++    }
+     // ... or 4096, when the GPT header (LBA 1) is at byte 4096 and not at 512
+-    if (linux64_disk_rw(0, fBounce, 8, 4096) == 8 && !memcmp(fBounce, "EFI PART", 8) &&
+-        !(linux64_disk_rw(0, fBounce, 8, 512) == 8 && !memcmp(fBounce, "EFI PART", 8)))
++    if (linux64_disk_rw(0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
++        !(linux64_disk_rw(0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
+         fBlockSize = 4096;
+     fBlocks = bytes / fBlockSize;
++    // Advertise UNMAP / TRIM support so APFS issues doUnmap() to punch holes in the host image file.
++    if (OSDictionary *features = OSDictionary::withCapacity(1)) {
++        features->setObject(kIOStorageFeatureUnmap, kOSBooleanTrue);
++        setProperty(kIOStorageFeaturesKey, features);
++        features->release();
++    }
+     // an internal disk, as the Mac's own: APFS and the system treat the container on it as the boot disk's
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);
+@@ -130,6 +187,11 @@ bool XnuDisk::start(IOService *provider)
       * appears in its own time; ours hangs off IOResources and appears at once.
       */
      thread_t thread;
@@ -1400,7 +1653,7 @@ index 7d81055..2d52109 100644
      retain();
      if (kernel_thread_start(&XnuDisk::publishAfterBSD, this, &thread) == KERN_SUCCESS) {
          thread_deallocate(thread);
-@@ -153,10 +199,90 @@ bool XnuDisk::start(IOService *provider)
+@@ -137,10 +199,90 @@ bool XnuDisk::start(IOService *provider)
          release();
          registerService();
      }
@@ -1492,10 +1745,18 @@ index 7d81055..2d52109 100644
  void XnuDisk::publishAfterBSD(void *arg, wait_result_t)
  {
      XnuDisk *self = (XnuDisk *)arg;
-@@ -178,6 +304,10 @@ void XnuDisk::free()
-             fBounce[i] = nullptr;
-         }
-     }
+@@ -156,8 +298,16 @@ void XnuDisk::publishAfterBSD(void *arg, wait_result_t)
+ 
+ void XnuDisk::free()
+ {
+-    if (fBounce)
+-        IOFreeData(fBounce, kBounce);
++    for (unsigned i = 0; i < kSlots; i++) {
++        if (fBounce[i]) {
++            IOFreeData(fBounce[i], kBounce);
++            fBounce[i] = nullptr;
++        }
++    }
 +    if (fCqLock)
 +        IOLockFree(fCqLock);
 +    if (fAsyncLock)
@@ -1503,7 +1764,7 @@ index 7d81055..2d52109 100644
      if (fLock)
          IOLockFree(fLock);
      IOBlockStorageDevice::free();
-@@ -190,7 +320,67 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
+@@ -170,28 +320,102 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
          return kIOReturnBadArgument;
      bool write = buffer->getDirection() == kIODirectionOut;
      IOByteCount total = nblks * fBlockSize, done = 0;
@@ -1563,6 +1824,11 @@ index 7d81055..2d52109 100644
 +                fAsyncFreeMask |= (1u << aslot);
 +                IOLockUnlock(fAsyncLock);
 +                buffer->release();
++                if (r == 1) {
++                    buffer->complete();
++                    IOStorage::complete(completion, kIOReturnSuccess, total);
++                    return kIOReturnSuccess;
++                }
 +                if (r == -95)   // -EOPNOTSUPP (e.g., EL0 host or older host kernel): disable async permanently
 +                    fAsyncReady = false;
 +            }
@@ -1570,48 +1836,92 @@ index 7d81055..2d52109 100644
 +    }
      if (status == kIOReturnSuccess) {
          IOLockLock(fLock);
-         while (fFreeMask == 0)
-@@ -230,16 +420,24 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
++        while (fFreeMask == 0)
++            IOLockSleep(fLock, &fFreeMask, THREAD_UNINT);
++        unsigned slot = (unsigned)__builtin_ctz(fFreeMask);
++        fFreeMask &= ~(1u << slot);
++        IOLockUnlock(fLock);
++        uint8_t *bounce = fBounce[slot];
+         while (done < total) {
+             IOByteCount piece = total - done < kBounce ? total - done : kBounce;
+-            if (write && buffer->readBytes(done, fBounce, piece) != piece) {
++            if (write && buffer->readBytes(done, bounce, piece) != piece) {
+                 status = kIOReturnIOError;
+                 break;
+             }
+-            long moved = linux64_disk_rw(write, fBounce, piece, block * fBlockSize + done);
++            long moved = linux64_disk_rw(write, bounce, piece, block * fBlockSize + done);
+             if (moved != (long)piece) {
+                 IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
+                       block + done / fBlockSize, moved);
+                 status = kIOReturnIOError;
+                 break;
+             }
+-            if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
++            if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
+                 status = kIOReturnIOError;
+                 break;
+             }
+             done += piece;
+         }
++        IOLockLock(fLock);
++        fFreeMask |= (1u << slot);
++        IOLockWakeup(fLock, &fFreeMask, true);
+         IOLockUnlock(fLock);
+         buffer->complete();
+     }
+@@ -199,6 +423,46 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
+     return kIOReturnSuccess;
+ }
  
- IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
- {
++IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
++{
 +    if (!fUnmapSupported)
 +        return kIOReturnUnsupported;
-     if (block + nblks > fBlocks)
-         return kIOReturnBadArgument;
-     if (nblks == 0)
-         return kIOReturnSuccess;
-     long r = linux64_disk_discard(block * fBlockSize, nblks * fBlockSize);
++    if (block + nblks > fBlocks)
++        return kIOReturnBadArgument;
++    if (nblks == 0)
++        return kIOReturnSuccess;
++    long r = linux64_disk_discard(block * fBlockSize, nblks * fBlockSize);
 +    if (r == -95) { // -EOPNOTSUPP
 +        fUnmapSupported = false;
 +        return kIOReturnUnsupported;
 +    }
-     return r == 0 ? kIOReturnSuccess : kIOReturnIOError;
- }
- 
- IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
- {
++    return r == 0 ? kIOReturnSuccess : kIOReturnIOError;
++}
++
++IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
++{
 +    if (!fUnmapSupported)
 +        return kIOReturnUnsupported;
-     if (!extents && extentsCount)
-         return kIOReturnBadArgument;
-     for (UInt32 i = 0; i < extentsCount; i++) {
-@@ -250,6 +448,10 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
-         if (count == 0)
-             continue;
-         long r = linux64_disk_discard(start * fBlockSize, count * fBlockSize);
++    if (!extents && extentsCount)
++        return kIOReturnBadArgument;
++    for (UInt32 i = 0; i < extentsCount; i++) {
++        UInt64 start = extents[i].blockStart;
++        UInt64 count = extents[i].blockCount;
++        if (start + count > fBlocks)
++            return kIOReturnBadArgument;
++        if (count == 0)
++            continue;
++        long r = linux64_disk_discard(start * fBlockSize, count * fBlockSize);
 +        if (r == -95) { // -EOPNOTSUPP
 +            fUnmapSupported = false;
 +            return kIOReturnUnsupported;
 +        }
-         if (r != 0)
-             return kIOReturnIOError;
-     }
++        if (r != 0)
++            return kIOReturnIOError;
++    }
++    return kIOReturnSuccess;
++}
++
+ // The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). No lock: the bounce buffer is
+ // not used, and reads and writes may go on meanwhile.
+ IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 diff --git a/kexts/XnuDrm/XnuDrm.cpp b/kexts/XnuDrm/XnuDrm.cpp
-index 6fa8739..0614b46 100644
+index f5c6aaf..314ec76 100644
 --- a/kexts/XnuDrm/XnuDrm.cpp
 +++ b/kexts/XnuDrm/XnuDrm.cpp
-@@ -36,17 +36,60 @@ extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply
+@@ -39,17 +39,60 @@ extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply
  extern "C" uint64_t linux64_alias_map(const uint64_t *frames, uint64_t groups);
  extern "C" void linux64_alias_unmap(uint64_t alias, uint64_t groups);
  
@@ -1678,7 +1988,7 @@ index 6fa8739..0614b46 100644
  // The physical ranges of md's `size` bytes into rg (at most `max`), their count in *nr.
  static IOReturn blobRanges(IOMemoryDescriptor *md, uint64_t size, xnudrm_range *rg, uint64_t max, uint64_t *nr)
  {
-@@ -105,14 +148,18 @@ static void wiringDrop(Wiring *w)
+@@ -108,14 +151,18 @@ static void wiringDrop(Wiring *w)
  
  static bool hostHolds(const Wiring *w)
  {
@@ -1704,7 +2014,7 @@ index 6fa8739..0614b46 100644
  	return held;
  }
  
-@@ -193,9 +240,18 @@ static bool bridgeInit()
+@@ -200,9 +247,18 @@ static bool bridgeInit()
  	if (gCallLock) return true;
  	gIn = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
  	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
@@ -1724,7 +2034,7 @@ index 6fa8739..0614b46 100644
  	thread_deallocate(thread);
  	gCallLock = IOLockAlloc();
  	return gCallLock != nullptr;
-@@ -232,12 +288,14 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
+@@ -239,12 +295,14 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
  // A message without payload; the reply's header into *reply.
  long AGXDeviceUserClient::simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
  {
@@ -1744,16 +2054,18 @@ index 6fa8739..0614b46 100644
  	return n;
  }
  
-@@ -246,25 +304,29 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
+@@ -253,25 +311,31 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
  	user_addr_t in = a->scalarInput[0], out = a->scalarInput[2];
  	uint64_t inlen = a->scalarInput[1], outmax = a->scalarInput[3];
  	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
 -	IOLockLock(gCallLock);
 +	uint8_t *inBuf, *outBuf;
 +	size_t outCap;
-+	/* Most ioctls/fence waits fit in 64 KiB and run concurrently across the 8 fast slots. */
-+	size_t wantOut = outmax < (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) ? (size_t)outmax : (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
++	/* libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr; replies for inlen <= 64 KiB fit in 64 KiB fast slots. */
++	size_t maxOut = outmax < (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) ? (size_t)outmax : (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
++	size_t wantOut = (inlen <= kFastBufBytes) ? (maxOut < kFastBufBytes ? maxOut : kFastBufBytes) : maxOut;
 +	int slot = callAcquire((size_t)inlen, wantOut, &inBuf, &outBuf, &outCap);
++	if (outCap > maxOut) outCap = maxOut;
  	IOReturn ret = kIOReturnSuccess;
 -	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
 +	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
@@ -1783,59 +2095,63 @@ index 6fa8739..0614b46 100644
  		Wiring *w = takeBlob(closed);
  		if (w) wiringDrop(w);
 diff --git a/kexts/XnuEthernet/XnuEthernet.cpp b/kexts/XnuEthernet/XnuEthernet.cpp
-index a2c6178..3416b45 100644
+index cbedc55..989cec1 100644
 --- a/kexts/XnuEthernet/XnuEthernet.cpp
 +++ b/kexts/XnuEthernet/XnuEthernet.cpp
-@@ -20,19 +20,22 @@
+@@ -16,17 +16,26 @@
+ #include <IOKit/network/IONetworkMedium.h>
+ #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputSuccess, kIOReturnOutputDropped
+ #pragma clang diagnostic pop
++#include <kern/clock.h>
  #include <kern/thread.h>
  #include <net/ethernet.h>
  
--// bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, batched frames from it, and host event wakeup.
+-// bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, the next frame from it (bytes, 0 when none waits).
 +// bsd/kern/linux64_host.c (the xnulinux kernel patch): frames to/from the host (single and batched) and host event wakeup.
  extern "C" long linux64_net_send(const void *frame, unsigned long length);
 +extern "C" long linux64_net_send_batch(const void *buffer, unsigned long size);
  extern "C" long linux64_net_recv(void *buffer, unsigned long size);
- extern "C" long linux64_net_recv_batch(void *buffer, unsigned long size);
- extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
++extern "C" long linux64_net_recv_batch(void *buffer, unsigned long size);
++extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
  
  namespace {
 -constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
--constexpr unsigned kTxSlots = 8;            // concurrent TX bounce buffers
--constexpr unsigned kRxBatchBytes = 128 * 1024;
+-constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
+-constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 +constexpr unsigned maxFrameBytes = 9018;        // up to MTU 9000 + Ethernet/VLAN header (without FCS)
 +constexpr unsigned kTxRingBytes = 256 * 1024;   // pipelined TX ring: decouples stack from hostcall latency
 +constexpr unsigned kTxBatchBytes = 128 * 1024;  // max bytes packed into one LINUX64_CALL_NET_SEND_BATCH
 +constexpr unsigned kTxBatchMaxFrames = 64;
 +constexpr unsigned kRxBatchBytes = 256 * 1024;
- constexpr unsigned kEventNetMask = (1U << 8);   // LINUX64_EVENT_NET
- constexpr unsigned eventFallbackMs = 50;
--constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
++constexpr unsigned kEventNetMask = (1U << 8);   // LINUX64_EVENT_NET
++constexpr unsigned eventFallbackMs = 50;
 +constexpr UInt64 linkSpeed = 10000 * 1000000ULL;
  }
  
  class XnuEthernet : public IOEthernetController {
-@@ -43,23 +46,30 @@ class XnuEthernet : public IOEthernetController {
+@@ -36,18 +45,32 @@ class XnuEthernet : public IOEthernetController {
+     IONetworkStats *fStats = nullptr;   // the interface's counts of packets and errors sent: the driver keeps them (netstat's Opkts, Oerrs)
      IOEthernetAddress fAddress = {{0x02, 0x58, 0x4e, 0x55, 0x00, 0x01}};   // locally administered, "XNU" (the kernel's en0 had it)
      IOLock *fTxLock = nullptr;
-     IOLock *fRxLock = nullptr;
--    uint8_t fTx[kTxSlots][frameBytes + 64];
--    uint32_t fTxFreeMask = (1u << kTxSlots) - 1u;
+-    uint8_t fTx[frameBytes + 64], fRx[frameBytes + 64];
+-    volatile bool fEnabled = false, fActive = false;
++    IOLock *fRxLock = nullptr;
 +    uint8_t *fTxRing = nullptr;
 +    uint8_t *fTxBatch = nullptr;
 +    uint32_t fTxHead = 0, fTxTail = 0, fTxUsed = 0;
 +    bool fTxWakePending = false;
 +    bool fTxBusy = false;
 +    bool fTxSpaceWait = false;
-     uint8_t *fRxBatch = nullptr;
-     bool fWakePending = false;
-     bool fEventDriven = false;
-     volatile bool fEnabled = false;
++    uint8_t *fRxBatch = nullptr;
++    bool fWakePending = false;
++    bool fEventDriven = false;
++    volatile bool fEnabled = false;
 +    volatile bool fStopping = false;
      UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
  
 -    void pollReceive();
 +    bool pollReceive();
-     static void onNetEvent(void *self);
++    static void onNetEvent(void *self);
      static void pollThread(void *self, wait_result_t);
 +    static void txThread(void *self, wait_result_t);
  
@@ -1845,41 +2161,47 @@ index a2c6178..3416b45 100644
      void free() override;
      IOReturn getHardwareAddress(IOEthernetAddress *address) override;
 +    IOReturn getMaxPacketSize(UInt32 *maxSize) const override;
++    IOReturn setMaxPacketSize(UInt32 maxSize) override;
      IOReturn enable(IONetworkInterface *interface) override;
      IOReturn disable(IONetworkInterface *interface) override;
      // IOBSD is up (our IOResourceMatch); the family's wait for it from start() needs IOResources matched, which it is not while
-@@ -79,8 +89,10 @@ bool XnuEthernet::start(IOService *provider)
+@@ -66,7 +89,11 @@ bool XnuEthernet::start(IOService *provider)
+     if (!IOEthernetController::start(provider))
          return false;
      fTxLock = IOLockAlloc();
-     fRxLock = IOLockAlloc();
+-    if (!fTxLock)
++    fRxLock = IOLockAlloc();
 +    fTxRing = static_cast<uint8_t *>(IOMallocData(kTxRingBytes));
 +    fTxBatch = static_cast<uint8_t *>(IOMallocData(kTxBatchBytes));
-     fRxBatch = static_cast<uint8_t *>(IOMallocData(kRxBatchBytes));
--    if (!fTxLock || !fRxLock || !fRxBatch)
++    fRxBatch = static_cast<uint8_t *>(IOMallocData(kRxBatchBytes));
 +    if (!fTxLock || !fRxLock || !fTxRing || !fTxBatch || !fRxBatch)
          return false;
      OSDictionary *media = OSDictionary::withCapacity(1);
      IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), linkSpeed);
-@@ -108,18 +120,34 @@ bool XnuEthernet::start(IOService *provider)
+@@ -90,16 +117,38 @@ bool XnuEthernet::start(IOService *provider)
+     fInterface->setProperty(kIOBuiltin, true);
+     fInterface->registerService(kIOServiceSynchronous);
+     publishResource("XnuEthernet");
++    fEventDriven = (linux64_event_register(kEventNetMask, onNetEvent, this) == 0);
      thread_t thread;
      if (kernel_thread_start(pollThread, this, &thread) == KERN_SUCCESS)
          thread_deallocate(thread);
 +    if (kernel_thread_start(txThread, this, &thread) == KERN_SUCCESS)
 +        thread_deallocate(thread);
      const uint8_t *m = fAddress.bytes;
--    IOLog("XnuEthernet: en0 through the host's xnu0 (%s, batch RX), MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+-    IOLog("XnuEthernet: en0 through the host's xnu0, MAC %02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
 +    IOLog("XnuEthernet: en0 through the host's xnu0 (%s, batch RX+TX, max MTU 9000), MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-           fEventDriven ? "event-driven" : "polled", m[0], m[1], m[2], m[3], m[4], m[5]);
++          fEventDriven ? "event-driven" : "polled", m[0], m[1], m[2], m[3], m[4], m[5]);
      return true;
  }
  
  void XnuEthernet::stop(IOService *provider)
  {
 +    fStopping = true;
-     if (fEventDriven) {
-         linux64_event_register(kEventNetMask, nullptr, nullptr);
-         fEventDriven = false;
-     }
++    if (fEventDriven) {
++        linux64_event_register(kEventNetMask, nullptr, nullptr);
++        fEventDriven = false;
++    }
 +    if (fTxLock) {
 +        IOLockLock(fTxLock);
 +        fTxWakePending = true;
@@ -1896,7 +2218,7 @@ index a2c6178..3416b45 100644
      if (fInterface) {
          detachInterface(fInterface);
          OSSafeReleaseNULL(fInterface);
-@@ -129,6 +157,14 @@ void XnuEthernet::stop(IOService *provider)
+@@ -109,6 +158,22 @@ void XnuEthernet::stop(IOService *provider)
  
  void XnuEthernet::free()
  {
@@ -1908,10 +2230,18 @@ index a2c6178..3416b45 100644
 +        IOFreeData(fTxBatch, kTxBatchBytes);
 +        fTxBatch = nullptr;
 +    }
-     if (fRxBatch) {
-         IOFreeData(fRxBatch, kRxBatchBytes);
-         fRxBatch = nullptr;
-@@ -149,6 +185,12 @@ IOReturn XnuEthernet::getHardwareAddress(IOEthernetAddress *address)
++    if (fRxBatch) {
++        IOFreeData(fRxBatch, kRxBatchBytes);
++        fRxBatch = nullptr;
++    }
++    if (fRxLock) {
++        IOLockFree(fRxLock);
++        fRxLock = nullptr;
++    }
+     if (fTxLock)
+         IOLockFree(fTxLock);
+     fTxLock = nullptr;
+@@ -121,6 +186,17 @@ IOReturn XnuEthernet::getHardwareAddress(IOEthernetAddress *address)
      return kIOReturnSuccess;
  }
  
@@ -1921,10 +2251,15 @@ index a2c6178..3416b45 100644
 +    return kIOReturnSuccess;
 +}
 +
++IOReturn XnuEthernet::setMaxPacketSize(UInt32 maxSize)
++{
++    return (maxSize <= maxFrameBytes + 4) ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
  IOReturn XnuEthernet::enable(IONetworkInterface *interface)
  {
      fEnabled = true;
-@@ -161,41 +203,136 @@ IOReturn XnuEthernet::disable(IONetworkInterface *interface)
+@@ -133,69 +209,207 @@ IOReturn XnuEthernet::disable(IONetworkInterface *interface)
      return kIOReturnSuccess;
  }
  
@@ -1942,23 +2277,17 @@ index a2c6178..3416b45 100644
          freePacket(packet);
          return kIOReturnOutputSuccess;
      }
--    IOLockLock(fTxLock);
--    while (fTxFreeMask == 0)
--        IOLockSleep(fTxLock, &fTxFreeMask, THREAD_UNINT);
--    unsigned slot = static_cast<unsigned>(__builtin_ctz(fTxFreeMask));
--    fTxFreeMask &= ~(1u << slot);
--    IOLockUnlock(fTxLock);
--
--    uint8_t *buf = fTx[slot];
--    long sent = mbuf_copydata(packet, 0, length, buf) == 0 ? linux64_net_send(buf, length) : 0;
 +    uint32_t recBytes = static_cast<uint32_t>((4 + length + 3) & ~3UL);
- 
++
      IOLockLock(fTxLock);
--    fTxFreeMask |= (1u << slot);
+-    long sent = mbuf_copydata(packet, 0, length, fTx) == 0 ? linux64_net_send(fTx, length) : 0;
 -    if (fStats)   // with no output queue the interface takes the output counts from here (IONetworkInterface::if_output)
 -        ++(sent > 0 ? fStats->outputPackets : fStats->outputErrors);
--    IOLockWakeup(fTxLock, &fTxFreeMask, true);
 -    IOLockUnlock(fTxLock);
+-    freePacket(packet);
+-    if (sent <= 0) {
+-        ++fTxDrops;
+-        return kIOReturnOutputSuccess;
 +    for (;;) {
 +        if (fStopping || !fEnabled) {
 +            ++fTxDrops;
@@ -2006,15 +2335,20 @@ index a2c6178..3416b45 100644
 +        }
 +        fTxSpaceWait = true;
 +        IOLockSleep(fTxLock, &fTxSpaceWait, THREAD_UNINT);
-+    }
-+}
+     }
+-    ++fTxPackets;
+-    fActive = true;
+-    return kIOReturnOutputSuccess;
+ }
  
--    freePacket(packet);
--    if (sent <= 0) {
--        ++fTxDrops;
--        return kIOReturnOutputSuccess;
+-// Takes every frame the host has queued and hands it to the interface. One thread only, so the interface's inputPacket calls are
+-// serialized as the family requires. The host's xnu0 delivers only what Linux routes to this guest: no filter here.
+-void XnuEthernet::pollReceive()
 +void XnuEthernet::txThread(void *self, wait_result_t)
-+{
+ {
+-    for (unsigned n = 0; n < 256; n++) {
+-        long length = linux64_net_recv(fRx, sizeof(fRx));
+-        if (length < ETHER_HDR_LEN)
 +    XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
 +    for (;;) {
 +        IOLockLock(ethernet->fTxLock);
@@ -2026,8 +2360,20 @@ index a2c6178..3416b45 100644
 +        if (ethernet->fStopping) {
 +            IOLockUnlock(ethernet->fTxLock);
 +            thread_terminate(current_thread());
-+            return;
-+        }
+             return;
+-        mbuf_t packet = nullptr;
+-        int copied = -1;
+-        if (fEnabled && fInterface && length <= frameBytes && (packet = allocatePacket(static_cast<UInt32>(length))) &&
+-            (copied = mbuf_copyback(packet, 0, static_cast<size_t>(length), fRx, MBUF_DONTWAIT)) == 0) {
+-            fInterface->inputPacket(packet, static_cast<UInt32>(length));
+-            ++fRxPackets;
+-        } else {
+-            if (packet)
+-                freePacket(packet);
+-            if (++fRxDrops <= 3 && fEnabled)   // frames before the interface is enabled (boot) are dropped as expected
+-                IOLog("XnuEthernet: frame of %ld bytes dropped (packet %p, copyback %d)\n", length, packet, copied);
+         }
+-        fActive = true;
 +        ethernet->fTxBusy = true;
 +        uint32_t batchOff = 0;
 +        unsigned count = 0;
@@ -2080,49 +2426,66 @@ index a2c6178..3416b45 100644
 +            }
 +        }
      }
--    ++fTxPackets;
--    return kIOReturnOutputSuccess;
  }
  
- void XnuEthernet::onNetEvent(void *self)
-@@ -208,12 +345,13 @@ void XnuEthernet::onNetEvent(void *self)
- }
- 
- // Drains queued frames from the host in batches (up to 64 per host call) and flushes the interface input queue once per batch.
--void XnuEthernet::pollReceive()
+-// 1 ms polls for a second after traffic, 10 ms otherwise (as DroidVMEthernet).
++void XnuEthernet::onNetEvent(void *self)
++{
++    XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
++    IOLockLock(ethernet->fRxLock);
++    ethernet->fWakePending = true;
++    IOLockWakeup(ethernet->fRxLock, &ethernet->fWakePending, true);
++    IOLockUnlock(ethernet->fRxLock);
++}
++
++// Drains queued frames from the host in batches (up to 64 per host call) and flushes the interface input queue once per batch.
 +// Returns true if more frames may still be queued (hit round cap), so pollThread continues immediately without sleeping 50 ms.
 +bool XnuEthernet::pollReceive()
- {
--    for (unsigned round = 0; round < 16; round++) {
++{
 +    for (unsigned round = 0; round < 64; round++) {
-         long bytes = linux64_net_recv_batch(fRxBatch, kRxBatchBytes);
-         if (bytes <= 0)
--            return;
++        long bytes = linux64_net_recv_batch(fRxBatch, kRxBatchBytes);
++        if (bytes <= 0)
 +            return false;
-         unsigned long off = 0;
-         unsigned queued = 0;
-         while (off + 4 <= static_cast<unsigned long>(bytes)) {
-@@ -224,7 +362,7 @@ void XnuEthernet::pollReceive()
-                 break;
-             mbuf_t packet = nullptr;
-             int copied = -1;
--            if (fEnabled && fInterface && length <= frameBytes && (packet = allocatePacket(length)) &&
++        unsigned long off = 0;
++        unsigned queued = 0;
++        while (off + 4 <= static_cast<unsigned long>(bytes)) {
++            uint32_t length = 0;
++            memcpy(&length, fRxBatch + off, 4);
++            off += 4;
++            if (length < ETHER_HDR_LEN || off + length > static_cast<unsigned long>(bytes))
++                break;
++            mbuf_t packet = nullptr;
++            int copied = -1;
 +            if (fEnabled && fInterface && length <= maxFrameBytes && (packet = allocatePacket(length)) &&
-                 (copied = mbuf_copyback(packet, 0, length, fRxBatch + off, MBUF_DONTWAIT)) == 0) {
-                 fInterface->inputPacket(packet, length, IONetworkInterface::kInputOptionQueuePacket);
-                 ++fRxPackets;
-@@ -240,16 +378,23 @@ void XnuEthernet::pollReceive()
-         if (queued && fInterface)
-             fInterface->flushInputQueue();
-     }
++                (copied = mbuf_copyback(packet, 0, length, fRxBatch + off, MBUF_DONTWAIT)) == 0) {
++                fInterface->inputPacket(packet, length, IONetworkInterface::kInputOptionQueuePacket);
++                ++fRxPackets;
++                ++queued;
++            } else {
++                if (packet)
++                    freePacket(packet);
++                if (++fRxDrops <= 3 && fEnabled)
++                    IOLog("XnuEthernet: frame of %u bytes dropped (packet %p, copyback %d)\n", length, packet, copied);
++            }
++            off = (off + length + 3UL) & ~3UL;
++        }
++        if (queued && fInterface)
++            fInterface->flushInputQueue();
++    }
 +    return true;
- }
- 
++}
++
  void XnuEthernet::pollThread(void *self, wait_result_t)
  {
      XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
-     for (;;) {
+-    for (unsigned quiet = fastPollTicks;;) {
 -        ethernet->pollReceive();
+-        if (ethernet->fActive) {
+-            ethernet->fActive = false;
+-            quiet = 0;
+-        } else if (quiet < fastPollTicks) {
+-            ++quiet;
++    for (;;) {
 +        if (ethernet->fStopping) {
 +            thread_terminate(current_thread());
 +            return;
@@ -2130,15 +2493,24 @@ index a2c6178..3416b45 100644
 +        bool more = ethernet->pollReceive();
 +        if (more)
 +            continue;
-         if (ethernet->fEventDriven) {
-             IOLockLock(ethernet->fRxLock);
--            if (!ethernet->fWakePending) {
++        if (ethernet->fEventDriven) {
++            IOLockLock(ethernet->fRxLock);
 +            if (!ethernet->fWakePending && !ethernet->fStopping) {
-                 uint64_t deadline = 0;
-                 clock_interval_to_deadline(eventFallbackMs, kMillisecondScale, &deadline);
-                 IOLockSleepDeadline(ethernet->fRxLock, &ethernet->fWakePending, deadline, THREAD_UNINT);
++                uint64_t deadline = 0;
++                clock_interval_to_deadline(eventFallbackMs, kMillisecondScale, &deadline);
++                IOLockSleepDeadline(ethernet->fRxLock, &ethernet->fWakePending, deadline, THREAD_UNINT);
++            }
++            ethernet->fWakePending = false;
++            IOLockUnlock(ethernet->fRxLock);
++        } else {
++            IOSleep(1);
+         }
+-        IOSleep(quiet < fastPollTicks ? fastPollMs : idlePollMs);
+     }
+ }
+ 
 diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
-index 0dc735d..14ecb6b 100755
+index 962c158..d0855dd 100755
 --- a/scripts/xnulinux-boot.sh
 +++ b/scripts/xnulinux-boot.sh
 @@ -67,7 +67,7 @@ MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's,
@@ -2150,7 +2522,7 @@ index 0dc735d..14ecb6b 100755
  BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
  : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
  [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
-@@ -124,6 +124,7 @@ bash scripts/vm-net-up.sh
+@@ -121,6 +121,7 @@ bash scripts/vm-net-up.sh
  # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
  : > "$INPUT_IN"; : > "$FB_DUMP"
  [ -s "$KEYSTORE" ] || truncate -s 1M "$KEYSTORE"	# persist keystore across boots (create once if missing)
@@ -2158,7 +2530,7 @@ index 0dc735d..14ecb6b 100755
  # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
  # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
  # for up to three minutes.
-@@ -239,7 +240,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
+@@ -232,7 +233,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
    sudo dmesg -C
    sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
      ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
@@ -2168,10 +2540,10 @@ index 0dc735d..14ecb6b 100755
    sleep 5
    if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
 diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
-index ce63231..e2e21e7 100644
+index fb34ed7..69e66be 100644
 --- a/xnu-ko/test/test.c
 +++ b/xnu-ko/test/test.c
-@@ -220,6 +220,23 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
+@@ -228,6 +228,23 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
  	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
  }
  unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
@@ -2196,10 +2568,10 @@ index ce63231..e2e21e7 100644
  void fki_contig_free(struct fki_region *r) {}
  int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 29d7eb5..a8c02d6 100644
+index 6fb5e57..6eac14a 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -186,6 +186,9 @@ module_param(input_in, charp, 0444);
+@@ -209,6 +209,9 @@ module_param(input_in, charp, 0444);
  static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
  module_param(keystore, charp, 0444);
  static void *ks_file;
@@ -2209,7 +2581,16 @@ index 29d7eb5..a8c02d6 100644
  /* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
  static char *disk;
  module_param(disk, charp, 0444);
-@@ -816,6 +819,44 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
+@@ -663,7 +666,7 @@ static void host_events_post(unsigned slot)
+ 
+ 	if (linux_cpu_of_slot[slot] != 0)
+ 		return;
+-	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
++	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+ 	if (!ev || !xnu_host_events)
+ 		return;
+ 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+@@ -839,6 +842,44 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
  	return (stripped & ~(3ULL << 61)) | (1ULL << 61);
  }
  
@@ -2254,26 +2635,36 @@ index 29d7eb5..a8c02d6 100644
  static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2)
  {
  	if (call == LINUX64_CALL_USER_PAC_OP) {
-@@ -1039,11 +1080,14 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
+@@ -1062,10 +1103,18 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
  		}
  		return 0;
  	}
--	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
+-	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
 +	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_SEND_BATCH ||
 +	    call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
  		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
  		if (!q) return 0;
- 		if (call == LINUX64_CALL_NET_SEND)
- 			q->result = fki_net_send(q->buf, (unsigned long)q->len);
+-		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send(q->buf, (unsigned long)q->len) : fki_net_recv(q->buf, (unsigned long)q->len);
++		if (call == LINUX64_CALL_NET_SEND)
++			q->result = fki_net_send(q->buf, (unsigned long)q->len);
 +		else if (call == LINUX64_CALL_NET_SEND_BATCH)
 +			q->result = fki_net_send_batch(q->buf, (unsigned long)q->len);
- 		else if (call == LINUX64_CALL_NET_RECV)
- 			q->result = fki_net_recv(q->buf, (unsigned long)q->len);
- 		else
-@@ -1082,6 +1126,22 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
- 		if (q) q->result = dk_file ? fki_file_discard(dk_file, q->off, (unsigned long)q->len) : -6;
++		else if (call == LINUX64_CALL_NET_RECV)
++			q->result = fki_net_recv(q->buf, (unsigned long)q->len);
++		else
++			q->result = fki_net_recv_batch(q->buf, (unsigned long)q->len);
  		return 0;
  	}
+ 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
+@@ -1095,6 +1144,27 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
+ 		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+ 		return 0;
+ 	}
++	if (call == LINUX64_CALL_DISK_DISCARD) {	/* punch hole [off, off+len) on the system disk */
++		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
++		if (q) q->result = dk_file ? fki_file_discard(dk_file, q->off, (unsigned long)q->len) : -6;
++		return 0;
++	}
 +	if (call == LINUX64_CALL_DISK_SUBMIT) {		/* async zero-copy scatter-gather disk I/O */
 +		xnu_handle_disk_submit((struct linux64_disk_submit_req *)a1);
 +		return 0;
@@ -2293,7 +2684,7 @@ index 29d7eb5..a8c02d6 100644
  	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
  		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
  		if (!q) return 0;
-@@ -1420,12 +1480,61 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -1433,12 +1503,61 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  		adt_prop(&a, "boot-manifest-hash", zero48, sizeof(zero48));
  	}
  	{
@@ -2359,7 +2750,7 @@ index 29d7eb5..a8c02d6 100644
  	}
  	/*
  	 * The identity a bootloader states for the AP, which Image4 reads: Apple's VM platform (chip 0xFE00, board 0x20)
-@@ -2572,6 +2681,8 @@ static int run_m2b_el0(void)
+@@ -2632,6 +2751,8 @@ static int run_m2b_el0(void)
  
  static void xnu_cleanup(void)
  {
@@ -2368,7 +2759,7 @@ index 29d7eb5..a8c02d6 100644
  	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
  		if (cpu_hot[i].utcb) {
  			fki_utcb_destroy(cpu_hot[i].utcb);
-@@ -2607,6 +2718,7 @@ static void xnu_cleanup(void)
+@@ -2667,6 +2788,7 @@ static void xnu_cleanup(void)
  	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
  	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
  	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
@@ -2376,7 +2767,7 @@ index 29d7eb5..a8c02d6 100644
  	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
  	xnu_host_events = 0;
  	xnu_ipi_pending = 0;
-@@ -2658,6 +2770,11 @@ static int __init xnu_init(void)
+@@ -2718,6 +2840,11 @@ static int __init xnu_init(void)
  		ks_file = fki_file_open(keystore, 1, &sz);
  		if (!ks_file) logs("xnu: cannot open the keystore file");
  	}
@@ -2389,19 +2780,17 @@ index 29d7eb5..a8c02d6 100644
  		fki_u64 sz = 0;
  		in_file = fki_file_open(input_in, 0, &sz);
 diff --git a/xnu-patches/0027-linux64-disk-net-batch.patch b/xnu-patches/0027-linux64-disk-net-batch.patch
-index d8d97ad..45b1557 100644
---- a/xnu-patches/0027-linux64-disk-net-batch.patch
+new file mode 100644
+index 0000000..45b1557
+--- /dev/null
 +++ b/xnu-patches/0027-linux64-disk-net-batch.patch
-@@ -1,12 +1,46 @@
--Add linux64_net_recv_batch and linux64_disk_discard upcall wrappers.
+@@ -0,0 +1,125 @@
 +Add linux64_net_send_batch, linux64_net_recv_batch, Jumbo MTU limit,
 +linux64_disk_discard, linux64_disk_submit/poll, and linux64_nvram_rw upcall wrappers.
- 
- diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
- --- a/bsd/kern/linux64_host.c
- +++ b/bsd/kern/linux64_host.c
--@@ -61,6 +61,20 @@
-- 	return q.result > 0 ? q.result : 0;
++
++diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
++--- a/bsd/kern/linux64_host.c
+++++ b/bsd/kern/linux64_host.c
 +@@ -31,7 +31,7 @@
 + #include <os/atomic_private.h>
 + #include <linux64/linux64.h>
@@ -2413,8 +2802,8 @@ index d8d97ad..45b1557 100644
 + #define L64_EINVAL      22      /* Linux's EINVAL */
 +@@ -50,6 +50,20 @@
 + 	return q.result > 0 ? (long)length : 0;
-  }
-  
++ }
++ 
 ++/* Multiple packed frames ([u32 len, bytes...] 4-byte aligned) to the host: frames sent, or negative errno. */
 ++long linux64_net_send_batch(const void *buffer, unsigned long size);
 ++long
@@ -2439,31 +2828,37 @@ index d8d97ad..45b1557 100644
 ++	return q.result > 0 ? q.result : 0;
 ++}
 ++
- +/* Multiple packed frames ([u32 len, bytes...] 4-byte aligned): total bytes written, or 0 when none wait. */
- +long linux64_net_recv_batch(void *buffer, unsigned long size);
- +long
-@@ -18,13 +52,10 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
- +		return 0;
- +	}
- +	linux64_call(LINUX64_CALL_NET_RECV_BATCH, &q);
--+	return q.result > 0 ? q.result : 0;
--+}
--+
-- /*
--  * Whole struct linux64_input_event records into buffer: their bytes, 0 when none wait, or a negative errno (-ENODEV: the
--  * host has no input source, and no event will come).
--@@ -129,6 +143,20 @@
+++/* Multiple packed frames ([u32 len, bytes...] 4-byte aligned): total bytes written, or 0 when none wait. */
+++long linux64_net_recv_batch(void *buffer, unsigned long size);
+++long
+++linux64_net_recv_batch(void *buffer, unsigned long size)
+++{
+++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
+++
+++	if (linux64_hook == 0) {
+++		return 0;
+++	}
+++	linux64_call(LINUX64_CALL_NET_RECV_BATCH, &q);
 + 	return q.result > 0 ? q.result : 0;
 + }
 + 
 +@@ -132,6 +160,67 @@
-  		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
-  	}
-  	return (long)result;
-@@ -41,6 +72,53 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
- +		return -L64_ENXIO;
- +	}
- +	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
++ 		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
++ 	}
++ 	return (long)result;
+++}
+++
+++/* Discard [offset, offset + length) on the system disk (host punch-hole): 0, or a negative errno. */
+++long linux64_disk_discard(unsigned long offset, unsigned long length);
+++long
+++linux64_disk_discard(unsigned long offset, unsigned long length)
+++{
+++	struct linux64_rw_req q = { .write = 0, .off = offset, .len = length, .buf = NULL, .result = -L64_ENXIO };
+++
+++	if (linux64_hook == 0) {
+++		return -L64_ENXIO;
+++	}
+++	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
 ++	return (long)q.result;
 ++}
 ++
@@ -2511,15 +2906,16 @@ index d8d97ad..45b1557 100644
 ++		return -L64_ENXIO;
 ++	}
 ++	linux64_call(LINUX64_CALL_NVRAM_RW, &q);
- +	return (long)q.result;
-  }
-  
+++	return (long)q.result;
++ }
++ 
++ /*
 diff --git a/xnu-patches/0028-linux64-nvram-persist.patch b/xnu-patches/0028-linux64-nvram-persist.patch
 new file mode 100644
-index 0000000..d52b44e
+index 0000000..c9d75ba
 --- /dev/null
 +++ b/xnu-patches/0028-linux64-nvram-persist.patch
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,79 @@
 +Register a hosted IONVRAMController backed by LINUX64_CALL_NVRAM_RW so
 +IODTNVRAM persists CHRP NVRAM changes to the host file across reboots.
 +
@@ -2583,14 +2979,32 @@ index 0000000..d52b44e
 + }
 + 
 + void
++
++diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
++--- a/iokit/Kernel/IOPlatformExpert.cpp
+++++ b/iokit/Kernel/IOPlatformExpert.cpp
++@@ -1810,6 +1810,11 @@
++ {
++ 	IOService *         nub;
++ 
+++	/* LINUX64 (xnulinux): publishNVRAM() already replaced /options with IODTNVRAM; do not clobber it. */
+++	if (OSDynamicCast(IODTNVRAM, from) != nullptr) {
+++		return nullptr;
+++	}
+++
++ 	nub = new IOPlatformDevice;
++ 	if (nub) {
++ 		if (!nub->init( from, gIODTPlane )) {
 diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
-index 7191af4..cbd8b68 100644
+index 028c4d1..cbd8b68 100644
 --- a/xnu-patches/include/linux64_abi.h
 +++ b/xnu-patches/include/linux64_abi.h
-@@ -62,7 +62,11 @@ enum linux64_call {
+@@ -60,7 +60,13 @@ enum linux64_call {
+ 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+ 	LINUX64_CALL_FB_NOTIFY      = 825,	/* XnuDisplay finished writing a frame into the boot framebuffer */
  	LINUX64_CALL_FB_CURSOR      = 826,	/* a1 = struct linux64_cursor_req: update host cursor image/visibility */
- 	LINUX64_CALL_DISK_DISCARD   = 827,	/* a1 = struct linux64_rw_req: punch hole [off, off+len) on the system disk */
- 	LINUX64_CALL_NET_RECV_BATCH = 828,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames */
++	LINUX64_CALL_DISK_DISCARD   = 827,	/* a1 = struct linux64_rw_req: punch hole [off, off+len) on the system disk */
++	LINUX64_CALL_NET_RECV_BATCH = 828,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames */
 +	LINUX64_CALL_NET_SEND_BATCH = 829,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames to host */
  	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 +	LINUX64_CALL_DISK_SUBMIT    = 831,	/* a1 = struct linux64_disk_submit_req: async zero-copy scatter-gather disk I/O */
@@ -2599,7 +3013,7 @@ index 7191af4..cbd8b68 100644
  	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
  	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
  	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
-@@ -179,6 +183,35 @@ struct linux64_rw_req {
+@@ -177,6 +183,35 @@ struct linux64_rw_req {
  	__INT64_TYPE__ result;
  };
  
@@ -2635,7 +3049,7 @@ index 7191af4..cbd8b68 100644
  /* A host call: request and reply in XNU memory. result: the reply's length or -errno. */
  struct linux64_hostcall_req {
  	const void *req;
-@@ -233,6 +266,7 @@ struct linux64_chan_req {
+@@ -231,6 +266,7 @@ struct linux64_chan_req {
  #define LINUX64_EVENT_CHAN(n) (1U << (n))
  #define LINUX64_EVENT_NET     (1U << 8)
  #define LINUX64_EVENT_INPUT   (1U << 9)

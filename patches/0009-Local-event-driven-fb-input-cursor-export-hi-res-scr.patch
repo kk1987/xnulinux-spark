@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Fri, 11 Dec 2026 20:53:58 -0800
-Subject: [PATCH 14/34] Local: event-driven fb/input, cursor export, hi-res
+Subject: [PATCH 09/32] Local: event-driven fb/input, cursor export, hi-res
  scroll, persistent keystore
 
 Add frame sequence / poll() notification and cursor export ioctl to
@@ -16,14 +16,14 @@ Co-Authored-By: Gemini 4 Neon <noreply@google.com>
  fki-ko/fki.h                                  |  16 ++
  fki-ko/fki_common.c                           |  94 ++++++++
  fki-ko/fki_fb.c                               | 179 +++++++++++++-
- kexts/XnuDisplay/XnuDisplay.cpp               | 132 ++++++++++-
+ kexts/XnuDisplay/XnuDisplay.cpp               | 123 +++++++++-
  kexts/XnuInput/XnuInput.cpp                   |  39 +++-
  scripts/xnulinux-boot.sh                      |   6 +-
  tools/hosted/xnu-sdl-viewer.c                 | 219 ++++++++++++++++--
  xnu-ko/xnu_main.c                             |  29 ++-
  .../0025-linux64-fb-cursor-events.patch       | 110 +++++++++
  xnu-patches/include/linux64_abi.h             |  11 +
- 10 files changed, 792 insertions(+), 43 deletions(-)
+ 10 files changed, 792 insertions(+), 34 deletions(-)
  create mode 100644 xnu-patches/0025-linux64-fb-cursor-events.patch
 
 diff --git a/fki-ko/fki.h b/fki-ko/fki.h
@@ -439,7 +439,7 @@ index 7b27cb8..dbaea31 100644
  	.llseek = default_llseek,
  };
 diff --git a/kexts/XnuDisplay/XnuDisplay.cpp b/kexts/XnuDisplay/XnuDisplay.cpp
-index 8e8f8ac..720841e 100644
+index 7844ea5..b844d87 100644
 --- a/kexts/XnuDisplay/XnuDisplay.cpp
 +++ b/kexts/XnuDisplay/XnuDisplay.cpp
 @@ -43,6 +43,8 @@
@@ -451,7 +451,7 @@ index 8e8f8ac..720841e 100644
  
  // macOS 27's offsets. The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
  // names the same instruction of the same function in 27's.
-@@ -294,6 +296,10 @@ private:
+@@ -350,6 +352,10 @@ private:
      uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
      uint64_t fReportedTrouble;              // fDropped + fStalled at the last report: either one grown is a reason to log
      uint32_t fStatsAlways;                  // boot-arg xnudisplay-stats=1: log every report, not only those with trouble
@@ -462,7 +462,7 @@ index 8e8f8ac..720841e 100644
      uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
      uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
      uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
-@@ -364,6 +370,10 @@ bool XnuDisplay::start(IOService *provider)
+@@ -420,6 +426,10 @@ bool XnuDisplay::start(IOService *provider)
      PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
      fStatsAlways = 0;
      PE_parse_boot_argn("xnudisplay-stats", &fStatsAlways, sizeof(fStatsAlways));
@@ -473,31 +473,27 @@ index 8e8f8ac..720841e 100644
      if (fRefreshHz < 30 || fRefreshHz > 240)
          fRefreshHz = 120;
      if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
-@@ -411,7 +421,10 @@ bool XnuDisplay::start(IOService *provider)
+@@ -488,6 +498,9 @@ bool XnuDisplay::start(IOService *provider)
          if (fCopyLock)
              IOLockFree(fCopyLock);
          fCopyLock = nullptr;
--        OSSafeReleaseNULL(fScanoutMap);
 +        if (fHostCursorBuf)
-+        IOFree(fHostCursorBuf, 128 * 128 * 4);
-+    fHostCursorBuf = nullptr;
-+    OSSafeReleaseNULL(fScanoutMap);
-         return false;
-     }
-     thread_deallocate(copier);
-@@ -420,7 +433,10 @@ bool XnuDisplay::start(IOService *provider)
++            IOFree(fHostCursorBuf, 128 * 128 * 4);
++        fHostCursorBuf = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         fControl = nullptr;
+         OSSafeReleaseNULL(fControlMap);
+@@ -499,6 +512,9 @@ bool XnuDisplay::start(IOService *provider)
      if (!IOMobileFramebufferLegacy::start(provider)) {
          IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
          stopCopies();
--        OSSafeReleaseNULL(fScanoutMap);
 +        if (fHostCursorBuf)
-+        IOFree(fHostCursorBuf, 128 * 128 * 4);
-+    fHostCursorBuf = nullptr;
-+    OSSafeReleaseNULL(fScanoutMap);
-         return false;
-     }
-     IOLog("XnuDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
-@@ -457,6 +473,9 @@ void XnuDisplay::stop(IOService *provider)
++            IOFree(fHostCursorBuf, 128 * 128 * 4);
++        fHostCursorBuf = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         fControl = nullptr;
+         OSSafeReleaseNULL(fControlMap);
+@@ -549,6 +565,9 @@ void XnuDisplay::stop(IOService *provider)
      if (fCursorSurface)
          reinterpret_cast<OSObject *>(fCursorSurface)->release();
      fCursorSurface = nullptr;
@@ -507,7 +503,7 @@ index 8e8f8ac..720841e 100644
      OSSafeReleaseNULL(fScanoutMap);
      fScanout = nullptr;
  }
-@@ -669,6 +688,11 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long
+@@ -970,6 +989,11 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long
      bool changed = fCursorVisible != !!values[3];
      fCursorVisible = !!values[3];
      fCursorMoves++;
@@ -519,7 +515,7 @@ index 8e8f8ac..720841e 100644
      return moveCursor(changed);
  }
  
-@@ -696,6 +720,10 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
+@@ -997,6 +1021,10 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
  {
      if (!surface) {
          fCursorVisible = false;
@@ -530,7 +526,7 @@ index 8e8f8ac..720841e 100644
          moveCursor(true);
          return;
      }
-@@ -710,9 +738,69 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
+@@ -1011,9 +1039,69 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
          bool hidden = !fCursorVisible;
          fCursorVisible = true;
          fCursorMoves++;
@@ -600,7 +596,7 @@ index 8e8f8ac..720841e 100644
      // The Android app displays a 64x64 cursor view. macOS supplies a 128x128 canvas with the glyph inside transparent padding;
      // send the glyph at its original pixel scale and account for the removed padding in its position.
      constexpr uint32_t cursorSize = 64;
-@@ -1001,7 +1089,8 @@ const uint8_t *XnuDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *
+@@ -1346,7 +1434,8 @@ const uint8_t *XnuDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *
      }
      if (memory->prepare() != kIOReturnSuccess)
          return nullptr;
@@ -610,12 +606,12 @@ index 8e8f8ac..720841e 100644
      if (!map) {
          memory->complete();
          return nullptr;
-@@ -1242,16 +1331,18 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
-         return;
+@@ -1768,7 +1857,16 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
+         under = nullptr;
      uint64_t lit = 0, raw = 0, center = 0;
      bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
 -    for (uint64_t y = 0; y < copyHeight; y++) {
-+    if (format == kFormatBGRA) {
++    if (format == kFormatBGRA && !under) {   // a video under the desktop goes row by row below
 +        if (copyWidth == fVideo.v_width && rowBytes == fVideo.v_rowBytes) {
 +            memcpy(fScanout, bytes + base, copyHeight * rowBytes);
 +        } else {
@@ -627,17 +623,8 @@ index 8e8f8ac..720841e 100644
 +    } else for (uint64_t y = 0; y < copyHeight; y++) {
          uint8_t *line = fScanout + y * fVideo.v_rowBytes;
          const uint8_t *source = bytes + base + y * rowBytes;
--        if (format == kFormatBGRA) {
--            memcpy(fLine, source, copyWidth * 4);
--            lap(fReadNs);
--            memcpy(line, fLine, copyWidth * 4);
--            lap(fWriteNs);
--            continue;
--        }
-         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
-             memcpy(fLine, source, copyWidth * 4);
-             lap(fReadNs);
-@@ -1290,6 +1381,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
+         if (format == kFormatBGRA) {
+@@ -1820,6 +1918,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
      }
      uint64_t ns;
      absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -645,7 +632,7 @@ index 8e8f8ac..720841e 100644
      fCopies++;
      fCopyNs += ns;
      if (ns > fCopyMaxNs)
-@@ -1452,10 +1544,26 @@ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
+@@ -1983,10 +2082,28 @@ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
  
  // AppleParavirtDisplay's hooks with nothing to do on a CPU-copied scanout: the swap and its layers need no mapping, there is no
  // gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them).
@@ -663,6 +650,8 @@ index 8e8f8ac..720841e 100644
 +            if (!candidate)
 +                continue;
 +            uint32_t fmt = ioSurfacePixelFormat(candidate);
++            if (fmt == kFormat420v && layer == 2)   // shown under the desktop by the copy (Underlay)
++                continue;
 +            if (fmt == '420v' || fmt == '420f' || fmt == 'x420' || fmt == 'xf20' || fmt == 'y420' || fmt == 'v420') {
 +                if (++fYuvRejected <= 5)
 +                    IOLog("XnuDisplay: rejected detached YUV layer %u (%#x), forcing composite\n", layer, fmt);
@@ -773,7 +762,7 @@ index 8f11f7a..14f8681 100644
    thread_terminate(current_thread());
  }
 diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
-index 16e6dbf..ec16276 100755
+index d4d4656..962c158 100755
 --- a/scripts/xnulinux-boot.sh
 +++ b/scripts/xnulinux-boot.sh
 @@ -120,7 +120,7 @@ bash scripts/vm-net-up.sh
@@ -797,7 +786,7 @@ index 16e6dbf..ec16276 100755
    sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
      ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
 diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
-index 143709d..b6e0287 100644
+index 32f174e..64e4529 100644
 --- a/tools/hosted/xnu-sdl-viewer.c
 +++ b/tools/hosted/xnu-sdl-viewer.c
 @@ -10,33 +10,53 @@
@@ -901,9 +890,9 @@ index 143709d..b6e0287 100644
 +	void (*SetCursor)(void *cursor);
 +	void (*FreeCursor)(void *cursor);
  	void (*EnableScreenSaver)(void);
+ 	void (*StopTextInput)(void);
  	uint32_t (*GetTicks)(void);
- 	void (*Delay)(uint32_t ms);
-@@ -292,6 +323,12 @@ static int load_sdl(struct sdl_api *s)
+@@ -293,6 +324,12 @@ static int load_sdl(struct sdl_api *s)
  	*(void **)(&s->SetHint) = dlsym(s->lib, "SDL_SetHint");
  	*(void **)(&s->GetRendererOutputSize) = dlsym(s->lib, "SDL_GetRendererOutputSize");
  	*(void **)(&s->WaitEventTimeout) = dlsym(s->lib, "SDL_WaitEventTimeout");
@@ -914,9 +903,9 @@ index 143709d..b6e0287 100644
 +	*(void **)(&s->SetCursor) = dlsym(s->lib, "SDL_SetCursor");
 +	*(void **)(&s->FreeCursor) = dlsym(s->lib, "SDL_FreeCursor");
  	*(void **)(&s->EnableScreenSaver) = dlsym(s->lib, "SDL_EnableScreenSaver");
+ 	*(void **)(&s->StopTextInput) = dlsym(s->lib, "SDL_StopTextInput");
  	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
- 	*(void **)(&s->SetWindowTitle) = dlsym(s->lib, "SDL_SetWindowTitle");
-@@ -308,6 +345,12 @@ static int load_sdl(struct sdl_api *s)
+@@ -310,6 +347,12 @@ static int load_sdl(struct sdl_api *s)
  
  static int open_input(const char *path)
  {
@@ -929,7 +918,7 @@ index 143709d..b6e0287 100644
  	int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
  	if (fd < 0)
  		fprintf(stderr, "warning: cannot open input %s: %s\n", path, strerror(errno));
-@@ -319,7 +362,7 @@ static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *e
+@@ -321,7 +364,7 @@ static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *e
  	if (!count)
  		return;
  	if (*in_fd < 0) {
@@ -938,7 +927,7 @@ index 143709d..b6e0287 100644
  		if (*in_fd < 0)
  			return;
  	}
-@@ -395,9 +438,25 @@ struct viewer_input {
+@@ -397,9 +440,25 @@ struct viewer_input {
  	float scroll_scale;
  	float wheel_acc_x;
  	float wheel_acc_y;
@@ -964,7 +953,7 @@ index 143709d..b6e0287 100644
  static uint8_t mod_bit(uint32_t sc)
  {
  	if (sc >= SDL_SCANCODE_LCTRL && sc <= SDL_SCANCODE_RGUI)
-@@ -529,18 +588,24 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
+@@ -532,18 +591,24 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
  			fx = -fx;
  			fy = -fy;
  		}
@@ -993,7 +982,7 @@ index 143709d..b6e0287 100644
  		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
  		break;
  	}
-@@ -759,6 +824,88 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
+@@ -762,6 +827,88 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
  	return 0;
  }
  
@@ -1082,7 +1071,7 @@ index 143709d..b6e0287 100644
  static int env_truthy(const char *name)
  {
  	const char *v = getenv(name);
-@@ -792,14 +939,15 @@ int main(int argc, char **argv)
+@@ -795,14 +942,15 @@ int main(int argc, char **argv)
  	const char *in_path = getenv("INPUT_IN");
  	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
  	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
@@ -1101,7 +1090,7 @@ index 143709d..b6e0287 100644
  	if (!scale_quality || !scale_quality[0])
  		scale_quality = "1";
  
-@@ -1001,6 +1149,19 @@ int main(int argc, char **argv)
+@@ -1012,6 +1160,19 @@ int main(int argc, char **argv)
  	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
  	uint64_t next_frame_ns = monotonic_ns();
  	uint64_t last_seq = fb_info.seq;
@@ -1121,7 +1110,7 @@ index 143709d..b6e0287 100644
  	uint8_t *shadow = NULL;
  	size_t shadow_bytes = 0;
  	int force_full = 1;
-@@ -1032,6 +1193,10 @@ int main(int argc, char **argv)
+@@ -1043,6 +1204,10 @@ int main(int argc, char **argv)
  				g_stop = 1;
  				break;
  			}
@@ -1132,7 +1121,7 @@ index 143709d..b6e0287 100644
  			if (ev.type == SDL_WINDOWEVENT) {
  				uint8_t wev = ev_u8(&ev, 12);
  				if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
-@@ -1069,7 +1234,10 @@ int main(int argc, char **argv)
+@@ -1080,7 +1245,10 @@ int main(int argc, char **argv)
  			break;
  
  		uint64_t now = monotonic_ns();
@@ -1144,7 +1133,7 @@ index 143709d..b6e0287 100644
  			next_frame_ns += period_ns;
  			if (now >= next_frame_ns + period_ns)
  				next_frame_ns = now + period_ns;
-@@ -1081,6 +1249,11 @@ int main(int argc, char **argv)
+@@ -1092,6 +1260,11 @@ int main(int argc, char **argv)
  					seq_changed = 1;
  					hot_frames = HOT_FRAMES_AFTER_EVENT;
  				}
@@ -1156,7 +1145,7 @@ index 143709d..b6e0287 100644
  				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
  				if ((size_t)fb_info.size != fb_map_bytes) {
  					if (fb_map) {
-@@ -1129,6 +1302,9 @@ int main(int argc, char **argv)
+@@ -1140,6 +1313,9 @@ int main(int argc, char **argv)
  				if (force_full || !shadow) {
  					bands[0] = (struct dirty_band){ 0, height - 1, 0, width };
  					nbands = 1;
@@ -1166,7 +1155,7 @@ index 143709d..b6e0287 100644
  				} else if (hot_frames > 0 || seq_changed) {
  					nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
  					if (nbands > 0)
-@@ -1177,7 +1353,15 @@ int main(int argc, char **argv)
+@@ -1188,7 +1364,15 @@ int main(int argc, char **argv)
  		}
  
  		now = monotonic_ns();
@@ -1183,7 +1172,7 @@ index 143709d..b6e0287 100644
  			uint64_t rem_ns = next_frame_ns - now;
  			int rem_ms = (int)(rem_ns / 1000000ULL);
  			if (sdl.WaitEventTimeout && rem_ms > 0) {
-@@ -1194,6 +1378,11 @@ int main(int argc, char **argv)
+@@ -1205,6 +1389,11 @@ int main(int argc, char **argv)
  		}
  	}
  
@@ -1196,10 +1185,10 @@ index 143709d..b6e0287 100644
  	free(shadow);
  
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index d26a583..e093495 100644
+index fbbbad3..844fdec 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -640,7 +640,7 @@ static void host_events_post(unsigned slot)
+@@ -663,7 +663,7 @@ static void host_events_post(unsigned slot)
  
  	if (linux_cpu_of_slot[slot] != 0)
  		return;
@@ -1208,7 +1197,7 @@ index d26a583..e093495 100644
  	if (!ev || !xnu_host_events)
  		return;
  	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
-@@ -1013,16 +1013,29 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
+@@ -1036,16 +1036,29 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
  		if (q) q->result = xnu_chan(q);
  		return 0;
  	}

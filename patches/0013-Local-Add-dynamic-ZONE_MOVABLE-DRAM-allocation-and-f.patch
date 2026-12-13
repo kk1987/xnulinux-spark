@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 01:38:48 -0800
-Subject: [PATCH 20/34] Local: Add dynamic ZONE_MOVABLE DRAM allocation and fb
+Subject: [PATCH 13/32] Local: Add dynamic ZONE_MOVABLE DRAM allocation and fb
  remap
 
 Support allocating guest DRAM on demand from ZONE_MOVABLE (configured
@@ -440,7 +440,7 @@ index dbaea31..e03134e 100644
  	mutex_unlock(&fb_lock);
  	return err;
 diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
-index ec16276..0dc735d 100755
+index d0855dd..8315656 100755
 --- a/scripts/xnulinux-boot.sh
 +++ b/scripts/xnulinux-boot.sh
 @@ -105,6 +105,8 @@ if [ -z "$FKI_BUILTIN" ]; then
@@ -462,7 +462,7 @@ index ec16276..0dc735d 100755
    echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
  bash scripts/vm-net-up.sh
  
-@@ -227,7 +230,11 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
+@@ -228,7 +231,11 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
  START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
  for try in 1 2 3 4 5 6 7 8 9; do
    if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 0)" = 0 ]; then
@@ -475,7 +475,7 @@ index ec16276..0dc735d 100755
    fi
    sudo dmesg -C
    sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
-@@ -242,7 +249,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
+@@ -243,7 +250,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
    fi
    sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
    if [ $try = 9 ]; then

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 7 Dec 2026 13:17:09 -0800
-Subject: [PATCH 04/34] Local: XnuDisplay logs its 10 s statistics only on
+Subject: [PATCH 04/32] Local: XnuDisplay logs its 10 s statistics only on
  trouble
 
 The statistics group (5-6 lines) went to the host log every 10 s while
@@ -17,10 +17,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 22 insertions(+), 9 deletions(-)
 
 diff --git a/kexts/XnuDisplay/XnuDisplay.cpp b/kexts/XnuDisplay/XnuDisplay.cpp
-index 318f358..8e8f8ac 100644
+index 6eef0b4..7844ea5 100644
 --- a/kexts/XnuDisplay/XnuDisplay.cpp
 +++ b/kexts/XnuDisplay/XnuDisplay.cpp
-@@ -292,6 +292,8 @@ private:
+@@ -348,6 +348,8 @@ private:
      uint64_t fLayerShape;             // bring-up: the layers of the last swap, logged when they change
      uint64_t fLastLit, fLastCenter;   // bring-up: lit pixels and centre pixel of the last frame shown
      uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
@@ -29,7 +29,7 @@ index 318f358..8e8f8ac 100644
      uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
      uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
      uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
-@@ -360,6 +362,8 @@ bool XnuDisplay::start(IOService *provider)
+@@ -416,6 +418,8 @@ bool XnuDisplay::start(IOService *provider)
      PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
      fSeedFence = 1;
      PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
@@ -38,7 +38,7 @@ index 318f358..8e8f8ac 100644
      if (fRefreshHz < 30 || fRefreshHz > 240)
          fRefreshHz = 120;
      if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
-@@ -556,36 +560,45 @@ IOReturn XnuDisplay::swap_begin_gated()
+@@ -857,36 +861,45 @@ IOReturn XnuDisplay::swap_begin_gated()
          fStalled++;
      if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
          fReported = fSubmitted + fFrames + fDropped + fStalled;

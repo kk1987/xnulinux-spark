@@ -7,13 +7,66 @@
 # (kwinrulesrc next to this script) puts it on Desktop 2.
 # MAC_GUI_VNC=1 uses TigerVNC instead: xnu-vnc.service on 127.0.0.1:5900, or MAC_GUI_HOST=192.168.77.77 for the
 # guest's own Screen Sharing (Apple's DH auth does not work with TigerVNC); the arguments then go to vncviewer.
+# One viewer at a time: while one is open (or a mac-gui is still starting the guest), another mac-gui brings that
+# window forward (a KWin script) and exits.
+# Settings: ~/.config/xnulinux/mac-gui.env (template: mac-gui.env next to this script), shell assignments exported to
+# the viewer, e.g. XNU_TOUCHPAD_PASSTHROUGH=1 for the raw Magic Trackpad 2 passthrough. Read when the viewer starts.
 # Docs: docs/setup.md
 set -euo pipefail
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/xnulinux/mac-gui.env
+if [ -r "$CONF" ]; then set -a; . "$CONF"; set +a; fi
 HOST=${MAC_GUI_HOST:-127.0.0.1}
 PLAIN=${MAC_GUI_PASSWORD_FILE:-/etc/xnulinux/vnc-password}  # root 0600, xnu-vnc.service reads it too
 OBF=${XDG_CONFIG_HOME:-$HOME/.config}/xnulinux/vncpasswd
 
 note() { echo "mac-gui: $*" >&2; command -v notify-send >/dev/null && [ ! -t 2 ] && notify-send -a mac-gui "macOS" "$*" || true; }
+
+# Bring the open viewer's window forward: un-minimize it, switch to its desktop, focus it.
+activate_viewer() {
+  local js id
+  js=$(mktemp --tmpdir mac-gui-XXXXXX.js)
+  cat > "$js" <<'JS'
+for (const w of workspace.windowList()) {
+  if (w.resourceClass !== "xnu-sdl-viewer")
+    continue;
+  w.minimized = false;
+  if (w.desktops.length && !w.desktops.includes(workspace.currentDesktop))
+    workspace.currentDesktop = w.desktops[0];
+  workspace.activeWindow = w;
+  break;
+}
+JS
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript mac-gui-activate >/dev/null 2>&1 || true
+  id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$js" mac-gui-activate 2>/dev/null) || id=-1
+  if [ "$id" -ge 0 ] 2>/dev/null; then
+    qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1 || true
+  fi
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript mac-gui-activate >/dev/null 2>&1 || true
+  rm -f "$js"
+}
+
+if [ -z "${MAC_GUI_VNC:-}" ] && [ -z "${MAC_GUI_HOST:-}" ]; then
+  # Held from here through the exec'd viewer's whole life: fd 9 stays open across exec.
+  exec 9> "${XDG_RUNTIME_DIR:-/tmp}/mac-gui.lock"
+  if ! flock -n 9; then
+    # F12 (KWin's "Launch (2)", which runs this) pressed in the focused viewer while the keyboard is not captured:
+    # go back to the Linux desktop used last, as the viewer itself does for F12 when it gets the key.
+    rdir=${XDG_RUNTIME_DIR:-/tmp}
+    if [ "$(cat "$rdir/mac-gui.viewer-focused" 2>/dev/null)" = 1 ] && pgrep -u "$UID" -x xnu-sdl-viewer >/dev/null; then
+      back=$(cat "$rdir/mac-gui.prev-desktop" 2>/dev/null || true)
+      case "$back" in ''|*[!0-9]*) back=1 ;; esac
+      qdbus6 org.kde.KWin /KWin org.kde.KWin.setCurrentDesktop "$back" >/dev/null 2>&1 || true
+      exit 0
+    fi
+    prev=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop 2>/dev/null || true)
+    activate_viewer
+    after=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop 2>/dev/null || true)
+    if [ -n "$prev" ] && [ "$prev" != "$after" ]; then
+      printf '%s\n' "$prev" > "${XDG_RUNTIME_DIR:-/tmp}/mac-gui.prev-desktop"
+    fi
+    exit 0
+  fi
+fi
 
 if ! grep -qw 'kvm-arm.mode=nvhe' /proc/cmdline; then
   note "not booted from the xnulinux entry (kvm-arm.mode=nvhe missing): the hosted macOS cannot run"; exit 1
@@ -32,6 +85,10 @@ if [ -z "${MAC_GUI_VNC:-}" ] && [ -z "${MAC_GUI_HOST:-}" ]; then
     sleep 1
   done
   [ -r /dev/xnu-fb ] || { note "no readable /dev/xnu-fb after 3 minutes"; exit 1; }
+  prev=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop 2>/dev/null || true)
+  if [ -n "$prev" ] && [ "$prev" != "2" ]; then
+    printf '%s\n' "$prev" > "${XDG_RUNTIME_DIR:-/tmp}/mac-gui.prev-desktop"
+  fi
   exec "${XNU_SDL_VIEWER:-$HOME/.local/bin/xnu-sdl-viewer}" --swap-alt-cmd --fullscreen "$@"
 fi
 

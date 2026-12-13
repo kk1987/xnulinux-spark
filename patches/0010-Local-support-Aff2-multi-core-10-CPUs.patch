@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 02:06:03 -0800
-Subject: [PATCH 15/34] Local: support Aff2 multi-core (>10 CPUs)
+Subject: [PATCH 10/32] Local: support Aff2 multi-core (>10 CPUs)
 
 Fold MPIDR Aff2[0] into bit 3 of the 256-slot CPU table (keeping the
 slot count unchanged for k27 segaddrs) and preserve Aff2 in xnu_main.c
@@ -44,10 +44,10 @@ index e77e016..fede3ed 100644
  /*
   * The user half (TTBR0, TCR.T0SZ) belongs to whichever world runs: XNU switches TTBR0 to its user pmaps (with its own
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index e093495..50e5c3e 100644
+index 844fdec..6fb5e57 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -1358,7 +1358,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -1381,7 +1381,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  			cpus = c;
  			break;
  		}

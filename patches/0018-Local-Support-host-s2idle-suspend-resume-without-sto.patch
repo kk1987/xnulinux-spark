@@ -1,8 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
-Date: Sat, 12 Dec 2026 10:34:17 -0800
-Subject: [PATCH 29/34] Local: Review fixes for s2idle, async disk, CPU slots
- and tests
+Date: Sat, 12 Dec 2026 10:20:36 -0800
+Subject: [PATCH 18/32] Local: Support host s2idle suspend/resume without
+ stopping XNU
+
+Add Linux PM notifier coordination so hosted macOS pauses cleanly
+across host s2idle instead of blocking freeze_processes() for 20 s:
+
+- fki-ko: register PM notifier (PM_SUSPEND_PREPARE / PM_POST_SUSPEND /
+  PM_HIBERNATION_PREPARE) and export fki_pm_register/unregister,
+  fki_pm_park_cpu (wait_event_freezable on Linux alt stack with IRQs
+  enabled), and fki_pm_parked_count.
+- xnu-ko: add two-phase suspend_park() rendezvous across all active XNU
+  CPUs (preventing spinlock deadlocks), drain async disk workqueue
+  before suspend, suppress false monitor_fn silent-CPU alerts across
+  resume via suspend_gen, and resume all CPUs together on
+  PM_POST_SUSPEND.
 
 - Suspend no longer drops unpolled disk completions: fki_disk_drain()
   only flushes the workqueue; the new fki_disk_reset() also forgets
@@ -28,22 +41,23 @@ Subject: [PATCH 29/34] Local: Review fixes for s2idle, async disk, CPU slots
 
 xnu-ko/test/run.sh: 74 of 74 pass.
 
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- fki-ko/fki.h                      |  6 ++++--
- fki-ko/fki_common.c               | 32 ++++++++++++++++---------------
- fki-ko/fki_hostcall.c             | 20 +++++++++++++++++--
- gpu/xnu-drm/xnudrmd.c             |  8 ++++++++
- kexts/XnuDisk/XnuDisk.cpp         | 14 ++++++++++----
- kexts/XnuDrm/XnuDrm.cpp           |  6 +++++-
- xnu-ko/test/test.c                | 15 ++++++++++-----
- xnu-ko/world.S                    |  6 +++---
- xnu-ko/xnu_main.c                 |  9 ++++++---
- xnu-patches/include/linux64_abi.h |  9 +++++----
- 10 files changed, 86 insertions(+), 39 deletions(-)
+ fki-ko/fki.h                      |  17 +++-
+ fki-ko/fki_common.c               | 126 ++++++++++++++++++++++++++++--
+ fki-ko/fki_hostcall.c             |  20 ++++-
+ gpu/xnu-drm/xnudrmd.c             |   8 ++
+ kexts/XnuDisk/XnuDisk.cpp         |  14 +++-
+ kexts/XnuDrm/XnuDrm.cpp           |   6 +-
+ xnu-ko/test/test.c                |  19 +++--
+ xnu-ko/world.S                    |   6 +-
+ xnu-ko/xnu_main.c                 | 120 +++++++++++++++++++++++++++-
+ xnu-patches/include/linux64_abi.h |   9 ++-
+ 10 files changed, 313 insertions(+), 32 deletions(-)
 
 diff --git a/fki-ko/fki.h b/fki-ko/fki.h
-index e178819..9a3a20e 100644
+index 45b6e34..9a3a20e 100644
 --- a/fki-ko/fki.h
 +++ b/fki-ko/fki.h
 @@ -212,8 +212,9 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size);
@@ -66,19 +80,37 @@ index e178819..9a3a20e 100644
  /*
   * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
   * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
+@@ -321,6 +323,17 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long
+ #define FKI_EVENT_INPUT   (1U << 9)
+ #define FKI_EVENT_DISK    (1U << 10)
+ unsigned int fki_events(void);
++
++/*
++ * Host suspend/resume (s2idle) coordination:
++ * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
++ * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)
++ * before freeze_processes() freezes the loading task and resume seamlessly after thaw.
++ */
++void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
++void fki_pm_unregister(void);
++void fki_pm_park_cpu(void);
++int fki_pm_parked_count(void);
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
-index e78079b..a6b3d53 100644
+index 4288cf7..a6b3d53 100644
 --- a/fki-ko/fki_common.c
 +++ b/fki-ko/fki_common.c
-@@ -15,7 +15,6 @@
- #include <linux/etherdevice.h>
- #include <linux/falloc.h>
- #include <linux/firmware.h>
--#include <linux/freezer.h>
- #include <linux/fs.h>
- #include <linux/hrtimer.h>
- #include <linux/irqflags.h>
-@@ -886,19 +885,27 @@ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max)
+@@ -32,6 +32,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
+ #include <linux/smp.h>
++#include <linux/suspend.h>
+ #include <linux/timekeeping.h>
+ #include <linux/uio.h>
+ #include <linux/workqueue.h>
+@@ -884,19 +885,27 @@ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max)
  }
  EXPORT_SYMBOL(fki_disk_poll);
  
@@ -109,27 +141,119 @@ index e78079b..a6b3d53 100644
  
  long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
  {
-@@ -1028,13 +1035,12 @@ static void fki_pm_park_body(void *p)
- 	local_irq_enable();
- 	preempt_enable();
- 	atomic_inc(&fki_pm_parked);
--	while (atomic_read(&fki_pm_quiesce)) {
--		if (wait_event_freezable(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce)) == -ERESTARTSYS) {
--			if (fatal_signal_pending(current))
--				break;
--			try_to_freeze();
--		}
--	}
+@@ -1011,6 +1020,111 @@ EXPORT_SYMBOL(fki_input_read);
+ 
+ /* ---- module init / exit ---- */
+ 
++/* ---- host suspend/resume (s2idle) coordination ---- */
++
++static DEFINE_MUTEX(fki_pm_lock);
++static int (*fki_pm_on_suspend)(void);
++static void (*fki_pm_on_resume)(void);
++static atomic_t fki_pm_quiesce;
++static atomic_t fki_pm_parked;
++static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
++
++static void fki_pm_park_body(void *p)
++{
++	(void)p;
++	local_irq_enable();
++	preempt_enable();
++	atomic_inc(&fki_pm_parked);
 +	/*
 +	 * TASK_IDLE: no signal ends the wait (the loading task cannot take one inside a foreign kernel's call, so an
 +	 * interruptible wait would spin on a pending one) and the hung-task check leaves it alone. TASK_FREEZABLE: the
 +	 * freezer counts the task frozen while it sleeps here, so freeze_processes() does not wait for it.
 +	 */
 +	wait_event_state(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce), (TASK_IDLE | TASK_FREEZABLE));
- 	atomic_dec(&fki_pm_parked);
- 	preempt_disable();
- 	local_irq_disable();
-@@ -1126,10 +1132,6 @@ static int __init fki_init(void)
++	atomic_dec(&fki_pm_parked);
++	preempt_disable();
++	local_irq_disable();
++}
++
++void fki_pm_park_cpu(void)
++{
++	fki_linux_runs(fki_pm_park_body, NULL);
++}
++EXPORT_SYMBOL(fki_pm_park_cpu);
++
++int fki_pm_parked_count(void)
++{
++	return atomic_read(&fki_pm_parked);
++}
++EXPORT_SYMBOL(fki_pm_parked_count);
++
++void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void))
++{
++	mutex_lock(&fki_pm_lock);
++	fki_pm_on_suspend = on_suspend;
++	fki_pm_on_resume = on_resume;
++	mutex_unlock(&fki_pm_lock);
++}
++EXPORT_SYMBOL(fki_pm_register);
++
++void fki_pm_unregister(void)
++{
++	mutex_lock(&fki_pm_lock);
++	fki_pm_on_suspend = NULL;
++	fki_pm_on_resume = NULL;
++	atomic_set(&fki_pm_quiesce, 0);
++	wake_up_all(&fki_pm_resume_wq);
++	mutex_unlock(&fki_pm_lock);
++}
++EXPORT_SYMBOL(fki_pm_unregister);
++
++static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	int err = 0;
++
++	(void)nb;
++	(void)data;
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++		mutex_lock(&fki_pm_lock);
++		if (fki_pm_on_suspend) {
++			/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
++			for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
++				msleep(5);
++			atomic_set(&fki_pm_quiesce, 1);
++			err = fki_pm_on_suspend();
++			if (err) {
++				atomic_set(&fki_pm_quiesce, 0);
++				wake_up_all(&fki_pm_resume_wq);
++			}
++		}
++		mutex_unlock(&fki_pm_lock);
++		return err ? notifier_from_errno(err) : NOTIFY_DONE;
++	case PM_POST_SUSPEND:
++		mutex_lock(&fki_pm_lock);
++		if (fki_pm_on_resume)
++			fki_pm_on_resume();
++		atomic_set(&fki_pm_quiesce, 0);
++		wake_up_all(&fki_pm_resume_wq);
++		mutex_unlock(&fki_pm_lock);
++		return NOTIFY_DONE;
++	case PM_HIBERNATION_PREPARE:
++		mutex_lock(&fki_pm_lock);
++		if (fki_pm_on_suspend) {
++			pr_warn("fki: refusing hibernation while hosted kernel is running (stop xnulinux first)\n");
++			err = -EBUSY;
++		}
++		mutex_unlock(&fki_pm_lock);
++		return err ? notifier_from_errno(err) : NOTIFY_DONE;
++	default:
++		return NOTIFY_DONE;
++	}
++}
++
++static struct notifier_block fki_pm_nb = {
++	.notifier_call = fki_pm_notify,
++};
++
+ static int __init fki_init(void)
+ {
+ 	struct net_device *dev;
+@@ -1018,10 +1132,6 @@ static int __init fki_init(void)
  
  	for_each_possible_cpu(cpu)
  		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
@@ -140,6 +264,20 @@ index e78079b..a6b3d53 100644
  	for (int i = 0; i < FKI_FILE_POOL; i++) {
  		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
  		if (fki_file_pool[i])
+@@ -1075,11 +1185,13 @@ static int __init fki_init(void)
+ 		return 0;
+ 	}
+ 	fki_netdev = dev;
++	register_pm_notifier(&fki_pm_nb);
+ 	return 0;
+ }
+ 
+ static void __exit fki_exit(void)
+ {
++	unregister_pm_notifier(&fki_pm_nb);
+ 	if (fki_input_dev.this_device) {
+ 		misc_deregister(&fki_input_dev);
+ 		fki_input_dev.this_device = NULL;
 diff --git a/fki-ko/fki_hostcall.c b/fki-ko/fki_hostcall.c
 index 66310f0..96d1b03 100644
 --- a/fki-ko/fki_hostcall.c
@@ -257,10 +395,10 @@ index 2257acc..dc81824 100644
              return;
          }
 diff --git a/kexts/XnuDrm/XnuDrm.cpp b/kexts/XnuDrm/XnuDrm.cpp
-index fe10aff..7221d5e 100644
+index 314ec76..51d0dab 100644
 --- a/kexts/XnuDrm/XnuDrm.cpp
 +++ b/kexts/XnuDrm/XnuDrm.cpp
-@@ -306,7 +306,11 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
+@@ -313,7 +313,11 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
  	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
  	uint8_t *inBuf, *outBuf;
  	size_t outCap;
@@ -274,18 +412,22 @@ index fe10aff..7221d5e 100644
  	size_t wantOut = (inlen <= kFastBufBytes) ? (maxOut < kFastBufBytes ? maxOut : kFastBufBytes) : maxOut;
  	int slot = callAcquire((size_t)inlen, wantOut, &inBuf, &outBuf, &outCap);
 diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
-index 4e4e48e..6bc6a61 100644
+index 69e66be..d51b877 100644
 --- a/xnu-ko/test/test.c
 +++ b/xnu-ko/test/test.c
-@@ -235,6 +235,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+@@ -243,6 +243,11 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
  { (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
  unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
  void fki_disk_drain(void) {}
 +void fki_disk_reset(void) {}
- void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)on_suspend; (void)on_resume; }
- void fki_pm_unregister(void) {}
- void fki_pm_park_cpu(void) {}
-@@ -646,15 +647,15 @@ static int boot_data(uint64_t image_end)
++void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)on_suspend; (void)on_resume; }
++void fki_pm_unregister(void) {}
++void fki_pm_park_cpu(void) {}
++int fki_pm_parked_count(void) { return 0; }
+ long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+ { (void)file; (void)buf; (void)len; (void)off; return -95; }
+ int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
+@@ -651,15 +656,15 @@ static int boot_data(uint64_t image_end)
  
  		CK((int)n->nchildren == want.cpus && want.cpus <= 32, "/cpus has %u CPUs, not %d (XNU's tables hold 32)", n->nchildren, want.cpus);
  		for (c = n->child, i = 0; c; c = c->next, i++) {
@@ -304,7 +446,7 @@ index 4e4e48e..6bc6a61 100644
  			u64(c, path, "timebase-frequency", host_hz);	/* pe_identify_machine: 8 bytes, or 4 */
  			u32(c, path, "cluster-type", want.ecpus >> i & 1 ? 'E' : 'P');
  			p = xr_prop(c, "device_type");
-@@ -924,6 +925,9 @@ static int c_cpus_max(void)
+@@ -937,6 +942,9 @@ static int c_cpus_max(void)
  	small(); host_cpus = 64; host_mpidr = mpidr_16; cpus = 64; want.cpus = 32; ecpus = want.ecpus = 0xffff0000UL;
  	return insmod(0, handed);
  }
@@ -314,7 +456,7 @@ index 4e4e48e..6bc6a61 100644
  static fki_u64 mpidr_dup(int cpu) { return cpu == 2 ? 0x11 : (fki_u64)cpu; }	/* Aff0 17: CPU 1's slot (the low 4 bits) */
  static int c_cpus_slot(void) { small(); host_mpidr = mpidr_dup; cpus = 4; want.cpus = 2; return insmod(0, handed); }
  
-@@ -1065,7 +1069,7 @@ static int no_input(void)
+@@ -1078,7 +1086,7 @@ static int no_input(void)
  	long n = input_read(buf, sizeof(buf));
  	int bad = 0;
  
@@ -323,7 +465,7 @@ index 4e4e48e..6bc6a61 100644
  	return bad;
  }
  static int c_input_none(void) { small(); return insmod(0, no_input); }
-@@ -1635,6 +1639,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+@@ -1700,6 +1708,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
  	{ "cpus=12 on a host of 4: the host's 4", c_cpus_host },
  	{ "CPUs told apart by MPIDR affinity 1: each node's reg is its CPU's", c_cpus_aff1 },
  	{ "cpus=64 on a host of 64: the 32 XNU's tables hold", c_cpus_max },
@@ -331,7 +473,7 @@ index 4e4e48e..6bc6a61 100644
  	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
  	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
  	{ "soc_name and gpu_model given empty: no property", c_names_empty },
-@@ -1655,7 +1660,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+@@ -1720,7 +1729,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
  	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
  	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
  	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
@@ -360,10 +502,138 @@ index fede3ed..a758cb9 100644
  
  /*
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index e20cc79..431107c 100644
+index 4e998d6..198232f 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -1582,8 +1582,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -65,6 +65,12 @@ static volatile unsigned stop_state = STOP_ACTIVE_ONE;
+ static inline int stop_cas(unsigned old, unsigned new);
+ static void stop_commit(void);
+ static int stop_park(int me);
++
++#define SUSPEND_COMMIT 0x80000000u
++static volatile int suspend_run;
++static volatile unsigned suspend_state;
++static volatile unsigned suspend_gen;
++static int suspend_park(int me);
+ static u64_t a_cpu_entry;			/* XNU's linux64_cpu_entry */
+ static int el0_mode;				/* nonzero when host reports FKI_CAP_EL0 */
+ struct cpu_slot_hot {
+@@ -654,6 +660,87 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
+ 	}
+ }
+ 
++/*
++ * Pausing the run for host s2idle: mirrors stop_park() so all active XNU CPUs leave XNU together
++ * (preventing a CPU parked inside a spinlock from deadlocking another CPU spinning in XNU).
++ * Once parked >= active, SUSPEND_COMMIT is set and every CPU enters fki_pm_park_cpu() (freezable sleep).
++ */
++static inline int suspend_cas(unsigned old, unsigned new)
++{
++	return __atomic_compare_exchange_n(&suspend_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++}
++static int suspend_try_leave(void)
++{
++	unsigned s;
++	do {
++		s = suspend_state;
++		if (s & SUSPEND_COMMIT) return 1;
++	} while (!suspend_cas(s, s - 1));
++	return 0;
++}
++static int suspend_park(int me)	/* 1: all active CPUs parked, enter fki_pm_park_cpu() */
++{
++	unsigned s, last_active;
++	u64_t end;
++
++	do {
++		s = suspend_state;
++		if (s & SUSPEND_COMMIT) return 1;
++		if (!READ_ONCE(suspend_run) || READ_ONCE(stop_run)) return 0;
++	} while (!suspend_cas(s, s + 1));
++	last_active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
++	kick_other_cpus(me);
++	end = fki_counter() + fki_counter_frequency() / 500;	/* 2 ms */
++	for (;;) {
++		unsigned parked, active;
++
++		s = suspend_state;
++		if (s & SUSPEND_COMMIT) return 1;
++		if (!READ_ONCE(suspend_run) || READ_ONCE(stop_run))
++			return suspend_try_leave();
++		parked = s & STOP_PARKED_MASK;
++		active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
++		if (active != last_active) {
++			last_active = active;
++			kick_other_cpus(me);
++		}
++		if (parked >= active) { suspend_cas(s, s | SUSPEND_COMMIT); continue; }
++		if (fki_counter() > end && suspend_cas(s, s - 1)) return 0;
++	}
++}
++
++static int xnu_pm_suspend(void)
++{
++	if (READ_ONCE(stop_run))
++		return 0;
++	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&suspend_run, 1, __ATOMIC_RELEASE);
++	for (int t = 0; t < 1000; t++) {	/* up to 5 s */
++		if (READ_ONCE(stop_run))
++			return 0;
++		unsigned active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
++		if ((READ_ONCE(suspend_state) & SUSPEND_COMMIT) && fki_pm_parked_count() >= (int)active) {
++			fki_disk_drain();
++			logs("xnu: suspended for host s2idle (all CPUs parked)");
++			return 0;
++		}
++		kick_other_cpus(-1);
++		fki_msleep(5);
++	}
++	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
++	logs_alert("xnu: s2idle park timed out; aborting host suspend");
++	return -16;	/* -EBUSY */
++}
++
++static void xnu_pm_resume(void)
++{
++	__atomic_add_fetch(&suspend_gen, 1, __ATOMIC_RELEASE);
++	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
++	logs("xnu: resuming after host s2idle");
++}
++
+ /*
+  * Before a call on XNU's CPU 0 returns to XNU: the host's events for XNU's channels, into XNU's memory, where XNU
+  * takes them with that CPU's interrupts (linux64_ipi_take: after its idle and preempted calls, and wherever its kernel
+@@ -761,6 +848,13 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
+ 		logs("xnu: run stopped by the host (stop_run)");
+ 		return 1;
+ 	}
++	if (unlikely(READ_ONCE(suspend_run)) && suspend_park(linux_cpu_of_slot[in_s])) {
++		fki_pm_park_cpu();
++		if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {
++			logs("xnu: run stopped by the host (stop_run)");
++			return 1;
++		}
++	}
+ 	u64_t t0 = 0;
+ 	int do_perf = unlikely(READ_ONCE(perf));
+ 	if (do_perf) {
+@@ -787,6 +881,12 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
+ 	} else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
+ 		logs("xnu: run stopped by the host (stop_run)");
+ 		r = 1;
++	} else if (unlikely(READ_ONCE(suspend_run)) && suspend_park(linux_cpu_of_slot[in_s])) {
++		fki_pm_park_cpu();
++		if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {
++			logs("xnu: run stopped by the host (stop_run)");
++			r = 1;
++		}
+ 	}
+ 	if (!r) {
+ 		host_events_post(in_s);
+@@ -1505,8 +1605,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  	{
  		/* NVRAM as iBoot hands it over: load from persistent nvram= file when valid, else format a valid blank CHRP v2 bank. */
  		static unsigned char nvram_buf[0x10000];
@@ -374,7 +644,7 @@ index e20cc79..431107c 100644
  			unsigned int sum = nvram_buf[0], hdr_a, calc_a, low = 1, high = 0;
  			for (unsigned i = 2; i < 16; i++) sum += nvram_buf[i];
  			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
-@@ -1601,6 +1602,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+@@ -1524,6 +1625,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  			}
  		}
  		if (!valid) {
@@ -383,7 +653,37 @@ index e20cc79..431107c 100644
  			unsigned short cblks = (unsigned short)((0xC000 - 0x20) / 16);
  			unsigned short sblks = (unsigned short)((sizeof(nvram_buf) - 0xC000) / 16);
  			unsigned int sum, low = 1, high = 0, adler;
-@@ -2790,8 +2793,8 @@ static int run_m2b_el0(void)
+@@ -1835,9 +1938,14 @@ static int monitor_fn(void *arg)
+ 		}
+ 		{	/* a CPU in XNU that has not called the host for 2 s holds its Linux CPU with interrupts masked */
+ 			static unsigned long seen[XNU_MAX_CPUS], still[XNU_MAX_CPUS];
++			static unsigned seen_suspend_gen;
++			unsigned cur_sgen = READ_ONCE(suspend_gen);
++			int s2idle_reset = (cur_sgen != seen_suspend_gen) || READ_ONCE(suspend_run);
++			if (cur_sgen != seen_suspend_gen)
++				seen_suspend_gen = cur_sgen;
+ 			for (int c = 0; c < cpus && xnu_dbg; c++) {
+ 				unsigned s = LINUX64_CPU_SLOT(cpu_mpidr[c]);
+-				if ((c && !cpu_running[c]) || cpu_hot[s].upcalls != seen[c]) { seen[c] = cpu_hot[s].upcalls; still[c] = 0; continue; }
++				if (s2idle_reset || (c && !cpu_running[c]) || cpu_hot[s].upcalls != seen[c]) { seen[c] = cpu_hot[s].upcalls; still[c] = 0; continue; }
+ 				if (++still[c] == 1) {
+ 					struct xnu_world *w = xnu_worlds[s];
+ 					unsigned long fp = w->xnu_regs[10];
+@@ -2614,9 +2722,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+ 	}
+ 	logs("xnu: entering arm_init");
+ 	stop_state = STOP_ACTIVE_ONE;
++	suspend_run = 0;
++	suspend_state = 0;
++	fki_pm_register(xnu_pm_suspend, xnu_pm_resume);
+ 	in_xnu = 1;
+ 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
+ 	in_xnu = 0;
++	fki_pm_unregister();
+ 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
+ 	stop_commit();
+ 	for (int c = 1; c < cpus; c++) {
+@@ -2760,8 +2872,8 @@ static int run_m2b_el0(void)
  
  static void xnu_cleanup(void)
  {

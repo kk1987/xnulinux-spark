@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sun, 13 Dec 2026 08:46:36 -0800
+Subject: [PATCH 22/32] fki: Keep upcalls on their CPU, unmask D/A, never nest
+ on the stack
+
+XNU enters hostcalls with D, A, I and F all masked (DAIF 0x3c0). A
+body under fki_arch_linux_runs() that enables interrupts and sleeps
+(fki_yield, fki_idle_until, fki_file_rw, the fb surface bodies) then
+went through __switch_to() with D and A still masked: arm64's DAIF
+warning, and masked SError/Debug leaking into other Linux tasks.
+fki_alt_call_body() now unmasks D and A once sp is on the alt or task
+stack, and masks them again before returning to the foreign stack.
+
+A body that called back into fki_arch_linux_runs() (fb_wake() from an
+unregister) reset sp to the top of the same alt stack and zeroed the
+outer frame's saved LR (pc=0 oops in xnu-cpu). A nested call on any
+CPU's alt stack now runs in place (WARN if it is not the current
+CPU's).
+
+The callback runs between migrate_disable() and migrate_enable(): the
+foreign kernel's per-CPU state (world.S's save area by MPIDR, the alt
+stack) belongs to the CPU it entered on, and the new sleep points let
+the insmod task (foreign CPU0) move. fki_bind_cpu() also sets
+PF_NO_SETAFFINITY, so taskset is refused instead of waiting.
+fki_idle_body() clears the fki_idle_task[] slot it set.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fki-ko/fki_arm64.c  | 76 +++++++++++++++++++++++++++++++++++++++++----
+ fki-ko/fki_common.c | 20 +++++++++---
+ 2 files changed, 86 insertions(+), 10 deletions(-)
+
+diff --git a/fki-ko/fki_arm64.c b/fki-ko/fki_arm64.c
+index aa19c6a..7995952 100644
+--- a/fki-ko/fki_arm64.c
++++ b/fki-ko/fki_arm64.c
+@@ -23,6 +23,7 @@
+ #include <asm/arch_timer.h>
+ #include <asm/barrier.h>
+ #include <asm/cpufeature.h>
++#include <asm/daifflags.h>
+ #include <asm/neon.h>
+ #include <asm/simd.h>
+ #include <asm/stacktrace.h>
+@@ -746,17 +747,80 @@ asm(
+ "	.popsection\n");
+ void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);
+ 
++/*
++ * The alternate stack that holds sp, or -1. A nested fki_arch_linux_runs() on any CPU's alternate stack must run in
++ * place: jumping to a stack top would overwrite the frames of the call that is still running below it.
++ */
++static int fki_alt_stack_owner(unsigned long sp)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		unsigned long base = (unsigned long)fki_alt_stack[cpu];
++
++		if (base && sp >= base && sp < base + THREAD_SIZE)
++			return cpu;
++	}
++	return -1;
++}
++
++struct fki_alt_call {
++	void (*fn)(void *);
++	void *arg;
++	unsigned long daif;	/* the foreign kernel's DAIF on entry */
++};
++
++/*
++ * Runs on the alternate stack or on the task stack, never on the foreign kernel's: debug and SError exceptions are
++ * only unmasked here, so one that is pending is taken by Linux's vectors on a Linux stack.
++ *
++ * Linux process context expects D and A unmasked (DAIF_PROCCTX_NOIRQ), whereas the foreign kernel may enter with all
++ * of D|A|I|F masked (early boot, its exception paths); a schedule() in fn() with D or A still masked would carry them
++ * into __switch_to() and other tasks. local_daif_restore() keeps PMR right with pseudo-NMI.
++ *
++ * The task must not change CPU while fn() may sleep: the foreign kernel's per-CPU state (world.S picks its save area
++ * by MPIDR before and after the call, and the alternate stack is per CPU) belongs to the CPU it entered on.
++ * migrate_disable() allows sleeping and preemption but keeps the task here.
++ */
++static void fki_alt_call_body(void *p)
++{
++	struct fki_alt_call *c = p;
++	unsigned long daif = c->daif;
++
++	if (daif & (PSR_D_BIT | PSR_A_BIT)) {
++		if (daif & PSR_I_BIT) {
++			write_sysreg(DAIF_MASK, daif);
++			local_daif_restore(DAIF_PROCCTX_NOIRQ);
++		} else {
++			write_sysreg(daif & ~(PSR_D_BIT | PSR_A_BIT), daif);
++		}
++	}
++	migrate_disable();
++	c->fn(c->arg);
++	migrate_enable();
++	/* mask again what the foreign kernel had masked before sp goes back to its stack */
++	write_sysreg(daif, daif);
++}
++
+ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
+ {
+-	unsigned long daif = read_sysreg(daif);
++	struct fki_alt_call c = { .fn = fn, .arg = arg, .daif = read_sysreg(daif) };
+ 	unsigned long sp = current_stack_pointer;
+ 	int cpu = smp_processor_id();
++	int owner;
+ 
+-	if (on_task_stack(current, sp, 1))
+-		fn(arg);
+-	else
+-		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
+-	write_sysreg(daif, daif);
++	if (on_task_stack(current, sp, 1)) {
++		fki_alt_call_body(&c);
++		return;
++	}
++	owner = fki_alt_stack_owner(sp);
++	if (owner >= 0) {
++		/* nested call; another CPU's stack means the task moved while it was in use, which must not happen */
++		WARN_ON_ONCE(owner != cpu);
++		fki_alt_call_body(&c);
++		return;
++	}
++	fki_run_on_stack(fki_alt_call_body, &c, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
+ }
+ 
+ static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index a6b3d53..bfd8552 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -102,9 +102,19 @@ int fki_cpu_map(int cpu)
+ int fki_bind_cpu(int cpu)
+ {
+ 	cpu = fki_cpu_map(cpu);
++	int ret;
++
+ 	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_online(cpu))
+ 		return -EINVAL;
+-	return set_cpus_allowed_ptr(current, cpumask_of(cpu));
++	ret = set_cpus_allowed_ptr(current, cpumask_of(cpu));
++	/*
++	 * The calling task (insmod, running foreign CPU0) must stay on this CPU like the kthread_bind()'ed ones:
++	 * refuse sched_setaffinity() (taskset) and moves to another cpuset up front instead of having them wait on
++	 * fki_arch_linux_runs()'s migrate_disable() windows.
++	 */
++	if (!ret)
++		current->flags |= PF_NO_SETAFFINITY;
++	return ret;
+ }
+ EXPORT_SYMBOL(fki_bind_cpu);
+ 
+@@ -219,16 +229,18 @@ static void fki_idle_body(void *p)
+ {
+ 	struct fki_idle_args *a = p;
+ 	ktime_t t = ns_to_ktime(a->ns);
++	/* fki_arch_linux_runs() keeps the task on this CPU (migrate_disable); clear the same slot it set */
++	int cpu = smp_processor_id();
+ 
+ 	local_irq_enable();
+ 	preempt_enable();
+ 	set_current_state(TASK_IDLE);
+-	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
++	WRITE_ONCE(fki_idle_task[cpu], current);
+ 	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
+-	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
++	if ((!a->wake || !READ_ONCE(*a->wake)) && !(cpu == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
+ 		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
+ 	__set_current_state(TASK_RUNNING);
+-	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
++	WRITE_ONCE(fki_idle_task[cpu], NULL);
+ 	preempt_disable();
+ 	local_irq_disable();
+ }
