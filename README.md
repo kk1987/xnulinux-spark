@@ -29,7 +29,7 @@ Highlights of the patch set:
 - **Persistence**: NVRAM and the keystore survive restarts.
 - **Sound**: two-way audio between the guest and PipeWire, with a playback device and an on-demand microphone.
 - **Apple Account**: App Store and iCloud sign-in work. This uses FairPlayIOKit, a Wi-Fi MAC in `/chosen` for Absinthe, and removes the 60 s mobileactivation wait and the 600 s two-factor wait.
-- **USB**: the USB host stack is kept in the kernel collection, and a trust-cache tool makes the USB/IP client platform code, so Xcode can talk to an iPhone.
+- **USB**: the USB host stack is kept in the kernel collection, and a trust-cache tool makes a small host process platform code, which loads the USB/IP client, so Xcode can talk to an iPhone.
 
 ## Licenses
 
