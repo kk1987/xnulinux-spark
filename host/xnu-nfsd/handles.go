@@ -2,11 +2,12 @@ package main
 
 import (
 	"bufio"
-	"bytes"
+	"context"
 	"crypto/sha256"
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,19 +18,21 @@ import (
 	nfs "github.com/willscott/go-nfs"
 )
 
-// handleHandler replaces go-nfs's CachingHandler. That one hands out
-// random handles from a 4096-entry LRU, so a git status over a tree with
-// more files than that evicts the handles the guest still holds (.git,
-// .git/objects/pack), and a restart of the server loses all of them:
+// handleHandler is the server's nfs.Handler. It mounts each export by name
+// (and the export list at /), and replaces go-nfs's CachingHandler. That
+// one hands out random handles from a 4096-entry LRU, so a git status over
+// a tree with more files than that evicts the handles the guest still holds
+// (.git, .git/objects/pack), and a restart of the server loses all of them:
 // both show up in the guest as "Stale NFS file handle".
 //
-// Here a handle is the first 16 bytes of SHA-256 of the file's path, kept
-// in a map that is never evicted, and every path is appended to a file
-// that is read back at start, so handles stay valid across restarts.
+// Here a handle is the first 16 bytes of SHA-256 of "export:path", kept in
+// a map that is never evicted, and every such key is appended to a file
+// that is read back at start, so handles stay valid across restarts. The
+// export list's own key has an empty export name.
 type handleHandler struct {
-	nfs.Handler
-	fs   billy.Filesystem
-	root string
+	exports map[string]billy.Filesystem
+	index   billy.Filesystem
+	names   map[billy.Filesystem]string
 
 	mu    sync.RWMutex
 	paths map[[16]byte]string
@@ -40,8 +43,8 @@ type handleHandler struct {
 
 const handleSize = 16
 
-func handleOf(p string) [16]byte {
-	sum := sha256.Sum256([]byte(p))
+func handleOf(key string) [16]byte {
+	sum := sha256.Sum256([]byte(key))
 	var h [16]byte
 	copy(h[:], sum[:handleSize])
 	return h
@@ -57,13 +60,44 @@ func joinPath(path []string) string {
 	return strings.Join(parts, "/")
 }
 
-// newHandleHandler loads the paths in logPath, keeps those that still
-// exist under root, rewrites the file with them and appends to it from
-// then on. Paths are NUL-separated, since a path can't contain NUL.
-func newHandleHandler(h nfs.Handler, fsys billy.Filesystem, root, logPath string) (*handleHandler, error) {
-	c := &handleHandler{Handler: h, fs: fsys, root: root, paths: map[[16]byte]string{}}
+// fsOf gives the filesystem and path of a key, or false for an export that
+// is not (or no longer) in the list.
+func (c *handleHandler) fsOf(key string) (billy.Filesystem, string, bool) {
+	name, p, ok := strings.Cut(key, ":")
+	if !ok {
+		return nil, "", false
+	}
+	if name == "" {
+		return c.index, p, true
+	}
+	f, ok := c.exports[name]
+	return f, p, ok
+}
+
+func (c *handleHandler) exists(key string) bool {
+	f, p, ok := c.fsOf(key)
+	if !ok {
+		return false
+	}
+	if p == "" {
+		return true
+	}
+	_, err := f.Lstat(p)
+	return err == nil
+}
+
+// newHandleHandler loads the keys in logPath, keeps those that still name
+// an existing file of a listed export, rewrites the file with them and
+// appends to it from then on. Keys are NUL-separated, since a path can't
+// contain NUL.
+func newHandleHandler(exports map[string]billy.Filesystem, index billy.Filesystem, logPath string) (*handleHandler, error) {
+	c := &handleHandler{exports: exports, index: index, names: map[billy.Filesystem]string{index: ""}, paths: map[[16]byte]string{}}
+	for name, f := range exports {
+		c.names[f] = name
+		c.paths[handleOf(name+":")] = name + ":"
+	}
+	c.paths[handleOf(":")] = ":"
 	c.verifiers, _ = lru.New[uint64, []fs.FileInfo](1024)
-	c.paths[handleOf("")] = ""
 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return nil, err
@@ -71,7 +105,7 @@ func newHandleHandler(h nfs.Handler, fsys billy.Filesystem, root, logPath string
 	if f, err := os.Open(logPath); err == nil {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for {
-			p, err := r.ReadString(0)
+			k, err := r.ReadString(0)
 			if err == io.EOF {
 				break
 			}
@@ -79,9 +113,9 @@ func newHandleHandler(h nfs.Handler, fsys billy.Filesystem, root, logPath string
 				f.Close()
 				return nil, err
 			}
-			p = strings.TrimSuffix(p, "\x00")
-			if _, err := os.Lstat(filepath.Join(root, p)); err == nil {
-				c.paths[handleOf(p)] = p
+			k = strings.TrimSuffix(k, "\x00")
+			if c.exists(k) {
+				c.paths[handleOf(k)] = k
 			}
 		}
 		f.Close()
@@ -93,11 +127,9 @@ func newHandleHandler(h nfs.Handler, fsys billy.Filesystem, root, logPath string
 		return nil, err
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
-	for _, p := range c.paths {
-		if p != "" {
-			w.WriteString(p)
-			w.WriteByte(0)
-		}
+	for _, k := range c.paths {
+		w.WriteString(k)
+		w.WriteByte(0)
 	}
 	if err := w.Flush(); err != nil {
 		f.Close()
@@ -117,20 +149,42 @@ func newHandleHandler(h nfs.Handler, fsys billy.Filesystem, root, logPath string
 	return c, nil
 }
 
-func (c *handleHandler) ToHandle(_ billy.Filesystem, path []string) []byte {
-	p := joinPath(path)
-	h := handleOf(p)
+// Mount gives / (the export list) or /<name> (an export).
+func (c *handleHandler) Mount(_ context.Context, _ net.Conn, req nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
+	name := strings.Trim(string(req.Dirpath), "/")
+	if name == "" {
+		return nfs.MountStatusOk, c.index, []nfs.AuthFlavor{nfs.AuthFlavorNull}
+	}
+	if f, ok := c.exports[name]; ok {
+		return nfs.MountStatusOk, f, []nfs.AuthFlavor{nfs.AuthFlavorNull}
+	}
+	return nfs.MountStatusErrNoEnt, nil, nil
+}
+
+func (c *handleHandler) Change(f billy.Filesystem) billy.Change {
+	if ch, ok := f.(billy.Change); ok {
+		return ch
+	}
+	return nil
+}
+
+func (c *handleHandler) FSStat(context.Context, billy.Filesystem, *nfs.FSStat) error { return nil }
+
+func (c *handleHandler) ToHandle(f billy.Filesystem, path []string) []byte {
+	name, ok := c.names[f]
+	if !ok {
+		return nil
+	}
+	k := name + ":" + joinPath(path)
+	h := handleOf(k)
 	c.mu.RLock()
-	_, ok := c.paths[h]
+	_, ok = c.paths[h]
 	c.mu.RUnlock()
 	if !ok {
 		c.mu.Lock()
 		if _, ok := c.paths[h]; !ok {
-			c.paths[h] = p
-			var b bytes.Buffer
-			b.WriteString(p)
-			b.WriteByte(0)
-			if _, err := c.log.Write(b.Bytes()); err != nil {
+			c.paths[h] = k
+			if _, err := c.log.Write([]byte(k + "\x00")); err != nil {
 				log.Printf("xnu-nfsd: handle log: %v", err)
 			}
 		}
@@ -147,18 +201,16 @@ func (c *handleHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error
 	var h [16]byte
 	copy(h[:], fh)
 	c.mu.RLock()
-	p, ok := c.paths[h]
+	k, ok := c.paths[h]
 	c.mu.RUnlock()
-	if !ok {
+	if !ok || !c.exists(k) {
 		return nil, nil, stale
 	}
-	if _, err := os.Lstat(filepath.Join(c.root, p)); os.IsNotExist(err) {
-		return nil, nil, stale
-	}
+	f, p, _ := c.fsOf(k)
 	if p == "" {
-		return c.fs, []string{}, nil
+		return f, []string{}, nil
 	}
-	return c.fs, strings.Split(p, "/"), nil
+	return f, strings.Split(p, "/"), nil
 }
 
 // InvalidateHandle forgets a removed or renamed path. The log keeps it
@@ -169,11 +221,10 @@ func (c *handleHandler) InvalidateHandle(_ billy.Filesystem, fh []byte) error {
 	}
 	var h [16]byte
 	copy(h[:], fh)
-	if h == handleOf("") {
-		return nil
-	}
 	c.mu.Lock()
-	delete(c.paths, h)
+	if k, ok := c.paths[h]; ok && !strings.HasSuffix(k, ":") {
+		delete(c.paths, h)
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -208,4 +259,7 @@ func (c *handleHandler) DataForVerifier(_ string, v uint64) []fs.FileInfo {
 	return nil
 }
 
-var _ nfs.CachingHandler = (*handleHandler)(nil)
+var (
+	_ nfs.Handler        = (*handleHandler)(nil)
+	_ nfs.CachingHandler = (*handleHandler)(nil)
+)

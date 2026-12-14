@@ -1,0 +1,5 @@
+# xnu-nfsd's exports: copy to ~/.config/xnu-nfsd/exports. One "name dir" per line, or just "dir" to
+# name it after its last component; a leading ~ is your home. The guest mounts each at ~/name
+# (guest/bin/xnu-mount-host-shares). After a change: systemctl --user restart xnu-nfsd, then in the
+# guest: sudo xnu-mount-host-shares
+code  ~/code

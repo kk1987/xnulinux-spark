@@ -10,7 +10,6 @@ require (
 )
 
 require (
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 // indirect
 	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572 // indirect
 	golang.org/x/sys v0.46.0 // indirect

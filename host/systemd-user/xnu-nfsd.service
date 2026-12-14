@@ -1,8 +1,8 @@
 [Unit]
-Description=xnulinux userspace NFSv3 server for ~/code (192.168.77.1:12049)
+Description=xnulinux userspace NFSv3 server for the directories in ~/.config/xnu-nfsd/exports (192.168.77.1:12049)
 
 [Service]
-ExecStart=%h/.local/bin/xnu-nfsd -listen 192.168.77.1:12049 -root %h/code
+ExecStart=%h/.local/bin/xnu-nfsd -listen 192.168.77.1:12049
 Restart=always
 RestartSec=2
 

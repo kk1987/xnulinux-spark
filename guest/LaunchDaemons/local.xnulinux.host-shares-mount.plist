@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>local.xnulinux.host-code-mount</string>
+    <string>local.xnulinux.host-shares-mount</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/xnu-mount-host-code</string>
+        <string>/usr/local/bin/xnu-mount-host-shares</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
