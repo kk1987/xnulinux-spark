@@ -10,7 +10,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 - **Apple Account.** App Store and iCloud sign-in work.
 - **Sound.** Speakers and microphone go through PipeWire, and volume and mute stay in sync with Linux.
 - **Native touchpad.** The laptop's touchpad shows up in macOS as a Magic Trackpad 2, with multi-finger gestures, inertia and pinch. Opt-in.
-- **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Four-finger swipes do Mission Control and Spaces.
+- **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Ctrl+Alt+arrows still reach KWin's Overview and desktop switching in fullscreen. Four-finger swipes do Mission Control and Spaces.
 - **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts.
 - **iPhone and iPad over USB.** Passed through over USB/IP, so Xcode can talk to the device.
 - **Clipboard and files.** Text and images copy both ways, and host directories you list are shared into macOS.
