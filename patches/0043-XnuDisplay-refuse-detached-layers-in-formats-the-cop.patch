@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 10:43:41 -0800
+Subject: [PATCH 43/44] XnuDisplay: refuse detached layers in formats the copy
+ cannot show
+
+A fullscreen app's CAMetalLayer surface reaches verify_swap detached,
+in the app's own pixel format. The copy shows only BGRA, '&BGA', 'RGhA'
+and 'b3a8' (plus '420v' under the desktop) and returned early for
+anything else, so the screen kept the last frame: a fullscreen
+BGR10A2 layer ('l10r') stayed black or frozen, which is how 3DMark
+Steel Nomad ran without a picture.
+
+Refuse such swaps, as for detached YUV layers, so WindowServer
+composites the layer into its own framebuffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+---
+ kexts/XnuDisplay/XnuDisplay.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/kexts/XnuDisplay/XnuDisplay.cpp b/kexts/XnuDisplay/XnuDisplay.cpp
+index b5b6c8b..89ac033 100644
+--- a/kexts/XnuDisplay/XnuDisplay.cpp
++++ b/kexts/XnuDisplay/XnuDisplay.cpp
+@@ -369,6 +369,7 @@ private:
+     uint32_t fCachedSurface;                // boot-arg xnudisplay-cached=1: map IOSurfaces copyback-cached on coherent hosts
+     uint32_t fNoYuvOverlay;                 // boot-arg xnudisplay-no-yuv-overlay=1: reject detached YUV video layers so WindowServer composites them
+     uint64_t fYuvRejected;
++    uint64_t fFormatRejected;               // detached layers refused for a format the copy cannot show
+     uint8_t *fHostCursorBuf;                // 128x128x4 tightly-packed BGRA cursor buffer for linux64_fb_cursor
+     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
+     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
+@@ -2222,6 +2223,24 @@ IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *swap)   // AppleParavirtDis
+             }
+         }
+     }
++    // A fullscreen app's own surface arrives here detached, in whatever format it draws (e.g. 'l10r' for a BGR10A2 CAMetalLayer).
++    // The copy shows only the formats below and leaves the last frame up for any other, so refuse the swap: WindowServer then
++    // composites the layer into its own framebuffer.
++    if (swap) {
++        uint8_t layers = at<uint8_t>(swap, kSwapLayers);
++        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
++            IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
++            if (!candidate || layer == 1)   // the cursor
++                continue;
++            uint32_t fmt = ioSurfacePixelFormat(candidate);
++            if (fmt == kFormatBGRA || fmt == kFormatLosslessBGRA || fmt == kFormatRGhA || fmt == kFormatB3A8 ||
++                (fmt == kFormat420v && layer == 2))
++                continue;
++            if (++fFormatRejected <= 5)
++                IOLog("XnuDisplay: rejected detached layer %u of format %#x, forcing composite\n", layer, fmt);
++            return 0;
++        }
++    }
+     return 1;
+ }
+ IOReturn XnuDisplay::swap_layer_map(IOMFBSwapIORequest *, unsigned int) {return kIOReturnSuccess;}

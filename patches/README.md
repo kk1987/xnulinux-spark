@@ -45,6 +45,11 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0034 | Host events (network, input, disk) reach XNU only once their driver has called in. Before, one left over from the last run crashed the first start after a stop in `sched_startup` (`SIGPdisabled`), and the automatic restart came up. |
 | 0035 | Battery: the host's battery and charger (percentage, charging, time left, USB-C PD watts) show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset` (`fki_power.c`, kext `XnuBattery`). |
 | 0036 | Palm rejection for the passed-through touchpad, which libinput no longer sees while the viewer holds the grab: contacts the touchpad itself reports as palms (`MT_TOOL_PALM`), new touches within 300 ms of typing, and touches landing in the left/right 8% strips are held back from macOS until they lift or move into the middle. A click with no other finger down lets only the newest held-back touch through, so a resting palm doesn't turn it into a secondary click. `XNU_TOUCHPAD_PALM`, `XNU_TOUCHPAD_DWT_MS`, `XNU_TOUCHPAD_EDGE_PCT`. |
+| 0037 | Extended attributes on file systems without native ones (NFSv3, FAT, exFAT) answer "no such attribute" like real macOS, through AppleDouble `._` files, instead of "not supported": `fileproviderd` no longer reloads its domain at 130% CPU while `~/Documents` is on the NFS share. |
+| 0038, 0039, 0040 | Sensors: the host's hwmon temperatures and powers as Apple silicon HID sensor services (kext `XnuSensors`), so apps that look for them (3DMark's launcher traps without them) start. |
+| 0041, 0042 | The CPU Metal plug-in presents `CAMetalLayer` drawables from a command buffer, and implements the pipeline-state entry points it fell through on (WindowServer aborted in GameOverlay's `compute_average_luma`). |
+| 0043 | XnuDisplay refuses to scan out a fullscreen app's surface in a format it cannot copy (10-bit `l10r`), so WindowServer composites instead of the screen freezing. |
+| 0044 | `xnu-sdl-viewer --screenshot FILE` saves the frame the running viewer shows, over a Unix socket, for automated tests. |
 
 ## Credits
 

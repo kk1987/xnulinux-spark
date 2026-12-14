@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Thu, 10 Dec 2026 21:48:40 -0800
-Subject: [PATCH 07/36] Local: xnu-sdl-viewer from upstream PR 133, on fki.ko's
+Subject: [PATCH 07/44] Local: xnu-sdl-viewer from upstream PR 133, on fki.ko's
  /dev/xnu-fb
 
 tools/hosted/xnu-sdl-viewer.c as AFK-surf/xnulinux#133 has it
@@ -12,6 +12,7 @@ and on a scaled desktop it sizes its window so that one guest pixel
 is one screen pixel.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7VFye2AWvrbfisPzZU
 (cherry picked from commit 0b6df498f134d79dd347f3b221fe3c8966237f6f)
 ---
  tools/hosted/xnu-sdl-viewer.c | 1159 +++++++++++++++++++++++++++++++++

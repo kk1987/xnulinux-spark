@@ -11,7 +11,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 - **Sound.** Speakers and microphone go through PipeWire, and volume and mute stay in sync with Linux.
 - **Native touchpad.** The laptop's touchpad shows up in macOS as a Magic Trackpad 2, with multi-finger gestures, inertia, pinch and palm rejection. Opt-in.
 - **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Ctrl+Alt+arrows still reach KWin's Overview and desktop switching in fullscreen. Four-finger swipes do Mission Control and Spaces.
-- **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts.
+- **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts. The host's temperature and power sensors show up as Apple silicon's HID sensors, which some apps (3DMark's launcher) refuse to start without.
 - **iPhone and iPad over USB.** Passed through over USB/IP, so Xcode can talk to the device.
 - **Clipboard and files.** Text and images copy both ways, and host directories you list are shared into macOS.
 - **More and lighter.** More than 10 CPUs (I run 14). Linux gives up RAM only while macOS runs. Disk, network and GPU are faster. The laptop can sleep with macOS running. Sign-ins and settings survive restarts.
@@ -27,7 +27,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 36 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 44 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and file sharing, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard agent, the USB/IP helper. |
 | [`third-party/sing-usbip/`](third-party/sing-usbip/) | 4 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the iPhone passthrough. |

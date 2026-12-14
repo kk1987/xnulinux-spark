@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 02:06:13 -0800
-Subject: [PATCH 11/36] Local: Parallel disk I/O, batched net, concurrent GPU,
+Subject: [PATCH 11/44] Local: Parallel disk I/O, batched net, concurrent GPU,
  NVRAM
 
 Replace per-I/O kvmalloc/kvfree in fki_file_rw_body() with a 16-slot

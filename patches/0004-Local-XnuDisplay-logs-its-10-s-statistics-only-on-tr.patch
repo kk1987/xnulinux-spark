@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 7 Dec 2026 13:17:09 -0800
-Subject: [PATCH 04/36] Local: XnuDisplay logs its 10 s statistics only on
+Subject: [PATCH 04/44] Local: XnuDisplay logs its 10 s statistics only on
  trouble
 
 The statistics group (5-6 lines) went to the host log every 10 s while
@@ -11,6 +11,7 @@ gap, late GPU work or pixels, or a copy wakeup or VBL tick over 20 ms
 late; boot-arg xnudisplay-stats=1 logs every interval as before.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TuW4GJLgvbBkY3cCK
 (cherry picked from commit cb8c2db86942285c1f05235dc9a4de773b93c34f)
 ---
  kexts/XnuDisplay/XnuDisplay.cpp | 31 ++++++++++++++++++++++---------

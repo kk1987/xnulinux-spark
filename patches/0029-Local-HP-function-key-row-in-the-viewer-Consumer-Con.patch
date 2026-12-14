@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sun, 13 Dec 2026 00:11:04 -0800
-Subject: [PATCH 29/36] Local: HP function-key row in the viewer; Consumer
+Subject: [PATCH 29/44] Local: HP function-key row in the viewer; Consumer
  Control HID
 
 When xnu-sdl-viewer grabs the keyboard in fullscreen (Wayland
