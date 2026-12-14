@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Fri, 11 Dec 2026 20:53:58 -0800
-Subject: [PATCH 09/34] Local: event-driven fb/input, cursor export, hi-res
+Subject: [PATCH 09/35] Local: event-driven fb/input, cursor export, hi-res
  scroll, persistent keystore
 
 Add frame sequence / poll() notification and cursor export ioctl to

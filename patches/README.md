@@ -42,7 +42,8 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0024, 0029 | Keys in the fullscreen viewer: Ctrl+Alt+arrows run KWin's Overview, Grid View and desktop switching; the HP function-key row (brightness, mute, mic mute, media keys through a Consumer Control HID device). |
 | 0025, 0026, 0027 | `tools/hosted/xnu-audio/`: an `XnuAudio.driver` HAL plug-in (speakers and microphone) talking UDP to `xnu-audio-sink` on the host, which plays and records through PipeWire, with volume and mute kept in sync both ways. |
 | 0033 | `mk-macvm-disk.sh`: no 60 s mobileactivationd wait and no 600 s two-factor wait when signing in to an Apple Account. |
-| 0034 | Battery: the host's battery and charger (percentage, charging, time left, USB-C PD watts) show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset` (`fki_power.c`, kext `XnuBattery`). It also stops host events reaching XNU before its drivers are up, which crashed the first start after a stop in `sched_startup` (`SIGPdisabled`). |
+| 0034 | Host events (network, input, disk) reach XNU only once their driver has called in. Before, one left over from the last run crashed the first start after a stop in `sched_startup` (`SIGPdisabled`), and the automatic restart came up. |
+| 0035 | Battery: the host's battery and charger (percentage, charging, time left, USB-C PD watts) show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset` (`fki_power.c`, kext `XnuBattery`). |
 
 ## Credits
 
