@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 02:00:12 -0800
-Subject: [PATCH 14/35] Local: Keep /dev/xnu-fb open on -ENODEV at viewer
+Subject: [PATCH 14/36] Local: Keep /dev/xnu-fb open on -ENODEV at viewer
  startup
 
 When xnu-sdl-viewer launches at desktop login before xnu.ko finishes

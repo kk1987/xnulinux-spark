@@ -44,6 +44,7 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0033 | `mk-macvm-disk.sh`: no 60 s mobileactivationd wait and no 600 s two-factor wait when signing in to an Apple Account. |
 | 0034 | Host events (network, input, disk) reach XNU only once their driver has called in. Before, one left over from the last run crashed the first start after a stop in `sched_startup` (`SIGPdisabled`), and the automatic restart came up. |
 | 0035 | Battery: the host's battery and charger (percentage, charging, time left, USB-C PD watts) show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset` (`fki_power.c`, kext `XnuBattery`). |
+| 0036 | Palm rejection for the passed-through touchpad, which libinput no longer sees while the viewer holds the grab: contacts the touchpad itself reports as palms (`MT_TOOL_PALM`), new touches within 300 ms of typing, and touches landing in the left/right 8% strips are held back from macOS until they lift or move into the middle. A click with no other finger down lets only the newest held-back touch through, so a resting palm doesn't turn it into a secondary click. `XNU_TOUCHPAD_PALM`, `XNU_TOUCHPAD_DWT_MS`, `XNU_TOUCHPAD_EDGE_PCT`. |
 
 ## Credits
 

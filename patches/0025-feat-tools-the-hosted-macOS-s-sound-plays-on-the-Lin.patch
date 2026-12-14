@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Thu, 10 Dec 2026 17:17:28 -0800
-Subject: [PATCH 25/35] feat(tools): the hosted macOS's sound plays on the
+Subject: [PATCH 25/36] feat(tools): the hosted macOS's sound plays on the
  Linux host
 
 mk-macvm-disk.sh disables coreaudiod and audiomxd, so the hosted

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sun, 13 Dec 2026 23:22:24 -0800
-Subject: [PATCH 35/35] XnuBattery: Expose host battery and AC/PD power state
+Subject: [PATCH 35/36] XnuBattery: Expose host battery and AC/PD power state
  to macOS
 
 Add an end-to-end in-kernel host-to-guest battery and AC power pipeline
