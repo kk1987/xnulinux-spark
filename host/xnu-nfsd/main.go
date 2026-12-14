@@ -17,15 +17,22 @@ func main() {
 	addr := flag.String("listen", "192.168.77.1:12049", "listen address")
 	home, _ := os.UserHomeDir()
 	root := flag.String("root", filepath.Join(home, "code"), "directory to export")
+	guestUID := flag.Uint("guest-uid", 501, "guest uid that files owned by this server's uid are shown as")
+	guestGID := flag.Uint("guest-gid", 20, "guest gid that files owned by this server's gid are shown as")
 	flag.Parse()
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatalf("xnu-nfsd: listen %s: %v", *addr, err)
 	}
-	log.Printf("xnu-nfsd: serving %s on %s", *root, *addr)
+	ids := idMap{
+		hostUID: uint32(os.Getuid()), hostGID: uint32(os.Getgid()),
+		guestUID: uint32(*guestUID), guestGID: uint32(*guestGID),
+	}
+	log.Printf("xnu-nfsd: serving %s on %s, uid %d<->%d, gid %d<->%d",
+		*root, *addr, ids.hostUID, ids.guestUID, ids.hostGID, ids.guestGID)
 
-	fs := osfs.New(*root)
+	fs := newMappedFS(osfs.New(*root), *root, ids)
 	handler := nfshelper.NewNullAuthHandler(fs)
 	cache := nfshelper.NewCachingHandler(handler, 4096)
 	if err := nfs.Serve(listener, cache); err != nil {
