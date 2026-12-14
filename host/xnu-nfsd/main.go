@@ -19,6 +19,7 @@ func main() {
 	root := flag.String("root", filepath.Join(home, "code"), "directory to export")
 	guestUID := flag.Uint("guest-uid", 501, "guest uid that files owned by this server's uid are shown as")
 	guestGID := flag.Uint("guest-gid", 20, "guest gid that files owned by this server's gid are shown as")
+	handles := flag.String("handles", filepath.Join(home, ".local/state/xnu-nfsd/handles"), "file that keeps the file handles across restarts")
 	flag.Parse()
 
 	listener, err := net.Listen("tcp", *addr)
@@ -33,9 +34,11 @@ func main() {
 		*root, *addr, ids.hostUID, ids.guestUID, ids.hostGID, ids.guestGID)
 
 	fs := newMappedFS(osfs.New(*root), *root, ids)
-	handler := nfshelper.NewNullAuthHandler(fs)
-	cache := nfshelper.NewCachingHandler(handler, 4096)
-	if err := nfs.Serve(listener, cache); err != nil {
+	handler, err := newHandleHandler(nfshelper.NewNullAuthHandler(fs), fs, *root, *handles)
+	if err != nil {
+		log.Fatalf("xnu-nfsd: handles: %v", err)
+	}
+	if err := nfs.Serve(listener, handler); err != nil {
 		log.Fatalf("xnu-nfsd: serve: %v", err)
 	}
 }
