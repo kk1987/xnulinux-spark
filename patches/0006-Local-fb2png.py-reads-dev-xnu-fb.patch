@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Thu, 10 Dec 2026 21:22:34 -0800
-Subject: [PATCH 06/44] Local: fb2png.py reads /dev/xnu-fb
+Subject: [PATCH 06/67] Local: fb2png.py reads /dev/xnu-fb
 
 The fb_dump copy is off on this machine (fb_dump_ms=0): it rewrote
 16 MB a second to /var/tmp for nobody, since xnu-vnc maps the device.

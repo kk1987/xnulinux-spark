@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 18:25:22 -0800
+Subject: [PATCH 55/67] XnuCpuMetal: XCM_DUMP_METALLIB keeps the libraries a
+ process makes
+
+With XCM_DUMP_METALLIB=<dir>, every library the plugin makes from
+data, a URL, source or stitching is written there as
+<origin>-<fnv64>.metallib (a URL's file name as its origin), so a
+run-time compiled shader can be translated offline with the
+metal2vulkan CLI. Default off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+---
+ .../src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm         | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index 8a15adc..d559649 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -3615,6 +3615,14 @@ static id xcmDev_newTextureIOSurfaceSlice(id self, SEL, MTLTextureDescriptor *de
+     return xcmDev_newTextureIOSurface(self, nullptr, desc, surface, plane);
+ }
+ static id xcmDev_newLibraryFromNSData(id self, NSData *nsdata, const char *origin, NSError **error) {
++    // Diagnostics: XCM_DUMP_METALLIB=<dir> keeps every library the process makes, by size and hash.
++    if (const char *dumpDir = getenv("XCM_DUMP_METALLIB"); dumpDir && nsdata.length) {
++        uint64_t h = 1469598103934665603ull;
++        const uint8_t *p = (const uint8_t *)nsdata.bytes;
++        for (NSUInteger i = 0; i < nsdata.length; i++) h = (h ^ p[i]) * 1099511628211ull;
++        NSString *name = [@(origin ?: "lib").lastPathComponent stringByDeletingPathExtension];
++        [nsdata writeToFile:[NSString stringWithFormat:@"%s/%@-%016llx.metallib", dumpDir, name, (unsigned long long)h] atomically:NO];
++    }
+     if (!gXm2vDevice || !nsdata || nsdata.length == 0) {
+         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibrary empty (origin=%{public}s data=%p len=%lu)",
+                      origin ?: "?", (__bridge void *)nsdata, (unsigned long)nsdata.length);

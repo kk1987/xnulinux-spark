@@ -2,4 +2,7 @@
 # name it after its last component; a leading ~ is your home. The guest mounts each at ~/name
 # (guest/bin/xnu-mount-host-shares). After a change: systemctl --user restart xnu-nfsd, then in the
 # guest: sudo xnu-mount-host-shares
-code  ~/code
+# "nocase" after "name dir" looks names up ignoring case, as a Mac volume does (some Mac apps rely
+# on it); keep it off source trees, where builds and git expect case to matter.
+code       ~/code
+Documents  ~/Documents  nocase

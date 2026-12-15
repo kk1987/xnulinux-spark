@@ -50,6 +50,22 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0041, 0042 | The CPU Metal plug-in presents `CAMetalLayer` drawables from a command buffer, and implements the pipeline-state entry points it fell through on (WindowServer aborted in GameOverlay's `compute_average_luma`). |
 | 0043 | XnuDisplay refuses to scan out a fullscreen app's surface in a format it cannot copy (10-bit `l10r`), so WindowServer composites instead of the screen freezing. |
 | 0044 | `xnu-sdl-viewer --screenshot FILE` saves the frame the running viewer shows, over a Unix socket, for automated tests. |
+| 0045 | Drops the viewer's Shift+brightness 1% step: this keyboard's firmware turns any modifier plus F1-F12 into plain F-keys, so the branch was unreachable. |
+| 0046 | Brightness in macOS: a virtual HID Monitor Control device paired with the display, so Control Center and System Settings show brightness sliders. The kext only records the level macOS sets and announces changes; moving the host's backlight needs a user-space bridge, which isn't part of this repository. |
+| 0047 | Pipeline reflection answered from metal2vulkan, so engines that compile shaders at run time bind their arguments (3DMark Steel Nomad drew a black screen). |
+| 0048, 0051 | The viewer takes the touchpad only once the pointer is really in its window, and never while a KWin overlay such as Overview is up (it asks KWin over D-Bus), so a gesture in Overview no longer ends up in macOS. |
+| 0049, 0053 | metal2vulkan's guest isolation is off by default, which takes Steel Nomad from about 230 to 145 ms of GPU time a frame; `XNU_CPU_METAL_ISOLATION=1` turns it back on, `XNU_CPU_METAL_UNCONTAINED=1` drops buffer containment as well. |
+| 0050, 0052 | metal2vulkan: LLVM integer intrinsics on odd widths (Wild Life Extreme's `llvm.bitreverse.i4`), and handle tables probed at the id before a binary search. |
+| 0054, 0055, 0056 | Shader debugging, off by default: `METAL2VULKAN_REPLACE_SPIRV` swaps in a hand-edited SPIR-V module, `XCM_DUMP_METALLIB` saves the Metal libraries a process makes. |
+| 0057 | `xnu.ko`'s console line buffer is serialized across CPUs, so concurrent console output no longer interleaves or overruns. |
+| 0058, 0059 | macOS 27.3's kernelcache: kclink rebinds a kept kext's pointers by symbol name instead of a build-specific address, three new launch-constraint accessors AMFI calls, and the collection header's new size. |
+| 0060 | `xnulinux-boot.sh` uses the modules already built for the running kernel when a kernel update has replaced its build tree before the reboot. |
+| 0061 | A/B slots: two macOS installs on one disk as APFS root snapshots, each with its own cryptex volume, kernel collection and trust cache; `scripts/xnulinux-slot` switches, runs trial boots and rolls back. |
+| 0062 | A second disk for the guest, `disk2=`, shown to macOS as an external disk. |
+| 0063 | `tools/hosted/xnu-nfsd`: the user-space NFSv3 server that shares host directories with the guest. Stable file handles, host files shown as the first macOS user's, optional case-insensitive lookups. |
+| 0064, 0066 | `scripts/xnulinux-upgrade` installs another macOS build into the inactive slot from the running guest, fetching only the parts of the IPSW it needs and keeping setuid bits (0066); `scripts/xnulinux-mkimage` makes a new disk from an IPSW without a Mac. |
+| 0065 | `scripts/xnulinux-powerwash` resets the install to a clean one of the same version; `scripts/xnulinux-export` packs an install for another host. |
+| 0067 | XnuDisplay on macOS 27.3, whose framebuffer object's layout moved: the field offsets of 27.2 and 27.3 are a table chosen at start, and an unknown layout is refused. |
 
 ## Credits
 

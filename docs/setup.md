@@ -8,7 +8,7 @@ Words: the **host** is Linux, the **guest** is the macOS running inside `xnu.ko`
 
 1. Apply [`patches/`](../patches/README.md) to upstream xnulinux. I keep the tree at `/opt/xnulinux` in these examples, and the service runs the scripts from there as your user.
 2. Build XNU and the kernel collection the way upstream's README says. The patches change `xnu-patches/` and `scripts/apple-kc/keep.txt`, so a kernel collection built from unpatched upstream won't do.
-3. Make the system disk on a Mac with upstream's `scripts/mk-macvm-disk.sh`. Patch 0033 changes that script.
+3. Make the first system disk on a Mac with upstream's `scripts/mk-macvm-disk.sh`. Patch 0033 changes that script. That disk has no A/B slots, so once it runs, use it to make a slot disk with `scripts/xnulinux-mkimage` and move onto that (section 8). After that the host needs no Mac.
 4. GPU: build virglrenderer the way upstream's `tools/dgx-spark/gpu/build-virglrenderer.sh` does. I installed it to `/usr/local`, which is why `xnulinux.conf` exports `PKG_CONFIG_PATH`; without it, `xnudrmd` builds without the virglrenderer backend.
 
 ## 2. Kernel command line
@@ -49,7 +49,8 @@ Start from [`host/etc/xnulinux.conf.example`](../host/etc/xnulinux.conf.example)
 - `XNU_ARGS="vm16k=1 fb_width=2880 fb_height=1800 ..."`: 16 KB VM pages, and the guest screen size (the panel's own). `fb_max_width=3840 fb_max_height=2400` reserves room for the larger HiDPI modes (patch 0031), 37 MB.
 - `GPU=auto`, plus `SOC_NAME` and `GPU_MODEL` for the names System Information shows.
 - `DISK`, `MAC_CONF`, `KEYSTORE`, `NVRAM`: I keep them in their own btrfs subvolume, `/var/lib/xnulinux`. The keystore and NVRAM files are what make sign-ins and settings survive a restart (patches 0009 and 0011).
-- `TRUSTCACHE`: a trust cache with my own cdhashes added (patch 0003); you only need it for USB passthrough.
+- `SLOTS_CONF`: the A/B slot file (section 8). The booted slot supplies the kernel collection and the static trust cache, so `IMAGE` and `TRUSTCACHE` aren't set. Your own platform binaries (`xnu-apfs`, `usbci-host`) go in `/etc/xnulinux/local-cdhashes.txt`, one cdhash per line, and every slot the tools install gets them.
+- `GUEST_SSH`, `IPSW_CACHE`, and optionally `BUILD_IMAGE`/`BUILD_HOME`: for the update and disk tools (section 8).
 
 ## 4. Host services and files
 
@@ -72,7 +73,7 @@ The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the gues
 - `host/kde/kwinrulesrc.example`: a KWin rule that opens the viewer on a given virtual desktop. Fill in your desktop's UUID.
 - `host/kde/inputactions/`: with the [InputActions](https://github.com/InputActions/kwin) KWin plugin (`host/kde/inputactions-kwin/PKGBUILD` builds it for aarch64), four-finger swipes in the macOS window become Mission Control, App Exposé and Space switching, sent with `host/bin/mac-key.c` (`cc -O2 -o ~/.local/bin/mac-key mac-key.c`). Three-finger swipes stay Plasma's.
 - `host/bin/xnu-clipd.py` (as `~/.local/bin/xnu-clipd`, with `host/systemd-user/xnu-clipd.service`) and `guest/src/xnu-clip-agent.m` (built in the guest, run by `guest/LaunchAgents/local.xnulinux.xnu-clipboard.plist`): a two-way clipboard for text and PNG images, over TCP on 192.168.77.1:19877.
-- `host/xnu-nfsd/` (`go build`, run by `host/systemd-user/xnu-nfsd.service`) and `guest/bin/xnu-mount-host-shares` (run by `guest/LaunchDaemons/local.xnulinux.host-shares-mount.plist`; set `U` in it to your macOS user): shares host directories with the guest over NFSv3 on 192.168.77.1:12049. List them in `~/.config/xnu-nfsd/exports`, one `name dir` per line (`host/xnu-nfsd/exports.example`); the guest mounts each at `/Users/<you>/<name>`. After changing the list, restart `xnu-nfsd` and run `sudo xnu-mount-host-shares` in the guest. Files the host user owns show up as the guest's first user, 501:20 (`-guest-uid`, `-guest-gid`), so git in the guest doesn't complain about dubious ownership. File handles are kept in `~/.local/state/xnu-nfsd/handles`, so the guest's mount survives a restart of `xnu-nfsd`. There's no authentication, so it relies on that address being reachable only from the guest (see `xnulinux-lan-route`).
+- `xnu-nfsd` (`tools/hosted/xnu-nfsd/` in the patched tree, patch 0063; build and install it as its README says) and `guest/bin/xnu-mount-host-shares` (run by `guest/LaunchDaemons/local.xnulinux.host-shares-mount.plist`; set `U` in it to your macOS user): shares host directories with the guest over NFSv3 on 192.168.77.1:12049. List them in `~/.config/xnu-nfsd/exports` ([`host/xnu-nfsd/exports.example`](../host/xnu-nfsd/exports.example)); the guest mounts each at `/Users/<you>/<name>`. `nocase` after an entry looks names up ignoring case, as a Mac volume does; I use it for `~/Documents`, which macOS apps expect. After changing the list, restart `xnu-nfsd` and run `sudo xnu-mount-host-shares` in the guest. Files the host user owns show up as the guest's first user, 501:20, so git in the guest doesn't complain about dubious ownership, and file handles survive a restart of `xnu-nfsd`. There's no authentication, so it relies on that address being reachable only from the guest (see `xnulinux-lan-route`). The update and disk tools (section 8) also need `xnu-nfsd` in `PATH`.
 - `host/bin/mac-gui.env`: copy to `~/.config/xnulinux/mac-gui.env`. Settings the viewer reads when it starts: `XNU_TOUCHPAD_PASSTHROUGH=1` passes the touchpad through as a Magic Trackpad 2 (patch 0021; turn on natural scrolling in macOS then), with palm rejection tuned by `XNU_TOUCHPAD_PALM`, `XNU_TOUCHPAD_DWT_MS` and `XNU_TOUCHPAD_EDGE_PCT` (patch 0036), `XNU_FB_ZEROCOPY=0` makes the guest copy every frame again (for comparisons).
 - Display modes: System Settings > Displays offers "looks like" 800x600 up to 1920x1200 at 2x (patches 0031, 0032). The switch happens in place.
 - `host/hp-arm64-hotkeys/`: the HP OmniBook X 14's F11 (mic mute) and F12 keys come through ACPI WMI, and `linux-omarchy` is built without `CONFIG_ACPI_WMI`; this driver turns them into `KEY_MICMUTE` and `KEY_PROG2`. Install it with DKMS (`sudo cp -r host/hp-arm64-hotkeys /usr/src/hp-arm64-hotkeys-1.0 && sudo dkms install hp-arm64-hotkeys/1.0`). I bind F12 ("Launch (2)" in KDE's shortcuts) to `mac-gui`, which switches to the macOS desktop and back. In the fullscreen viewer the whole function-key row works (patch 0029).
@@ -95,12 +96,23 @@ guest: usbci-host -> libsingusbip.dylib (sing-usbip client) -> AppleUSBUserHCI -
 
 1. Build sing-usbip with [`third-party/sing-usbip/`](../third-party/sing-usbip/README.md): the server for the host (`/usr/local/bin/sing-usbip`), and the client in the guest as `-buildmode=c-shared` (`/usr/local/lib/libsingusbip.dylib`).
 2. In the guest, build `guest/usb/usbci-host.c`, sign it ad hoc with `guest/usb/entitlements.plist`, and install it as `/usr/local/libexec/usbci-host`, with `guest/usb/local.xnulinux.usbci-host.plist` in `/Library/LaunchDaemons/`.
-3. Add `usbci-host`'s cdhash (`codesign -dvvv`) to a trust cache with `scripts/add-trustcache.py`, set `TRUSTCACHE=` and restart the guest. The USB host-controller entitlement is only honoured for platform code. That's why `usbci-host` is a tiny fixed binary that loads the client with `dlopen`: the client can be rebuilt without another trust cache.
+3. Add `usbci-host`'s cdhash (`codesign -dvvv`) to `/etc/xnulinux/local-cdhashes.txt` and to the booted slot's trust cache with `scripts/add-trustcache.py` (on a disk without slots: a trust cache of your own, set as `TRUSTCACHE=`), and restart the guest. The USB host-controller entitlement is only honoured for platform code. That's why `usbci-host` is a tiny fixed binary that loads the client with `dlopen`: the client can be rebuilt without another trust cache.
 
 While `xnu-usbip.service` runs, Apple devices plugged into the host (iPhone, iPad, recovery mode, DFU) are taken away from Linux. Charging still works.
 
+## 8. macOS updates, new disks, factory reset
+
+Patches 0061 to 0066 add A/B slots and the host tools around them (0059 and 0067 add macOS 27.3); `docs/ab-upgrade.md` in the patched tree is the manual. In short:
+
+- A slot disk holds two macOS installs (slots A and B) as APFS root snapshots of the System volume, each with its own cryptex volume and its own kernel collection and trust cache in `/lib/firmware/xnu/slots/<SLOT>/`. The Data volume is shared. `scripts/xnulinux-slot` switches slots, runs trial boots (`switch B --try 2`) and rolls back to the good slot after failed ones.
+- `scripts/xnulinux-upgrade --version 27.3` installs another macOS build into the inactive slot from the running guest and boots it on trial; `xnulinux-slot mark-good` keeps it.
+- `scripts/xnulinux-mkimage` makes a new disk from an IPSW, on a second disk the running guest gets (`disk2=`, patch 0062). `scripts/xnulinux-powerwash` replaces the install with a clean one of the same version; `scripts/xnulinux-export` packs an install for another host.
+
+They need `xnu-apfs` built in the guest and its cdhash trusted, blacktop's [`ipsw`](https://github.com/blacktop/ipsw), and `xnu-nfsd` on the host. My disk has macOS 27.2.1 in slot A and 27.3 in slot B, which is the one I run. XnuDisplay knows the framebuffer layout of these two versions only (patch 0067) and refuses to start on any other.
+
 ## Known issues
 
+- Keep macOS's own Software Update off. It would revert the System volume or delete the slot snapshots (patch 0061 refuses those calls); update with `xnulinux-upgrade` instead.
 - Without `kvm-arm.mode=nvhe`, `fki.ko` won't load and the service skips itself.
 - Stop the guest (`systemctl stop xnulinux`) before rebooting the host by hand. Killing it is like pulling the power on the guest's disk.
 - Video in Safari: upstream (#213) composites protected video into the frame. Other separate video layers are still refused, so WindowServer composites those into the desktop itself.

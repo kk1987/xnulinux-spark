@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 10:20:36 -0800
-Subject: [PATCH 18/44] Local: Support host s2idle suspend/resume without
+Subject: [PATCH 18/67] Local: Support host s2idle suspend/resume without
  stopping XNU
 
 Add Linux PM notifier coordination so hosted macOS pauses cleanly

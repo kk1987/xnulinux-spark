@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 16:37:46 -0800
-Subject: [PATCH 21/44] Local: Opt-in Magic Trackpad 2 multi-touch passthrough
+Subject: [PATCH 21/67] Local: Opt-in Magic Trackpad 2 multi-touch passthrough
 
 Pass raw Linux MT Protocol B touchpad frames directly into macOS's
 native AppleMultitouchDriver stack (Magic Trackpad 2 / MacBookAir10,1

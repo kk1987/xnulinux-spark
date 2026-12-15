@@ -1,0 +1,1372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 15 Dec 2026 10:24:40 -0800
+Subject: [PATCH 63/67] tools: Add xnu-nfsd, host directories in the hosted
+ macOS
+
+A user-space NFSv3 server (go-nfs) that shares directories of the
+host user with the guest. It runs as that user on the host's end of
+the guest network, needs neither root nor the kernel's NFS server,
+and keeps a stable file handle per path across restarts. Exports can
+look names up ignoring case, as a Mac volume does, and the host
+user's files show as the first macOS user's.
+
+It is built with Go from its own module; its dependencies (Apache-2.0,
+MPL-2.0, BSD, ISC) are fetched at build time. CI builds, vets and
+tests it, and the SPDX check now covers Go files.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7T8LCSPnxBYTov7pzo
+---
+ .github/workflows/modules.yml          |   2 +-
+ .github/workflows/tools.yml            |  18 +-
+ LICENSE                                |   3 +-
+ README.md                              |   3 +
+ docs/hosted-service.md                 |   1 +
+ tools/hosted/xnu-nfsd/README.md        |  52 +++++
+ tools/hosted/xnu-nfsd/exports.go       | 113 ++++++++++
+ tools/hosted/xnu-nfsd/foldfs.go        | 154 ++++++++++++++
+ tools/hosted/xnu-nfsd/foldfs_test.go   |  77 +++++++
+ tools/hosted/xnu-nfsd/go.mod           |  17 ++
+ tools/hosted/xnu-nfsd/go.sum           |  42 ++++
+ tools/hosted/xnu-nfsd/handles.go       | 275 +++++++++++++++++++++++++
+ tools/hosted/xnu-nfsd/main.go          |  71 +++++++
+ tools/hosted/xnu-nfsd/mapfs.go         | 230 +++++++++++++++++++++
+ tools/hosted/xnu-nfsd/mapfs_test.go    | 119 +++++++++++
+ tools/hosted/xnu-nfsd/xnu-nfsd.service |  14 ++
+ 16 files changed, 1188 insertions(+), 3 deletions(-)
+ create mode 100644 tools/hosted/xnu-nfsd/README.md
+ create mode 100644 tools/hosted/xnu-nfsd/exports.go
+ create mode 100644 tools/hosted/xnu-nfsd/foldfs.go
+ create mode 100644 tools/hosted/xnu-nfsd/foldfs_test.go
+ create mode 100644 tools/hosted/xnu-nfsd/go.mod
+ create mode 100644 tools/hosted/xnu-nfsd/go.sum
+ create mode 100644 tools/hosted/xnu-nfsd/handles.go
+ create mode 100644 tools/hosted/xnu-nfsd/main.go
+ create mode 100644 tools/hosted/xnu-nfsd/mapfs.go
+ create mode 100644 tools/hosted/xnu-nfsd/mapfs_test.go
+ create mode 100644 tools/hosted/xnu-nfsd/xnu-nfsd.service
+
+diff --git a/.github/workflows/modules.yml b/.github/workflows/modules.yml
+index f5b506e..49ca393 100644
+--- a/.github/workflows/modules.yml
++++ b/.github/workflows/modules.yml
+@@ -54,7 +54,7 @@ jobs:
+       - uses: actions/checkout@v4
+       - name: Every source file has an SPDX-License-Identifier
+         run: |
+-          missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*Makefile' |
++          missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*.go' '*Makefile' |
+             while read -r f; do head -3 "$f" | grep -q SPDX-License-Identifier || echo "$f"; done)
+           [ -z "$missing" ] || { echo "no SPDX-License-Identifier:"; echo "$missing"; exit 1; }
+       - name: The repository names no external hypervisor project
+diff --git a/.github/workflows/tools.yml b/.github/workflows/tools.yml
+index 2c91a17..3aec56b 100644
+--- a/.github/workflows/tools.yml
++++ b/.github/workflows/tools.yml
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ # The tests of the tools (tests/tools). python3 alone, but for kcdis's: those also need an llvm-objdump (the runner has
+-# llvm-objdump-NN, which the test finds) and are skipped without one.
++# llvm-objdump-NN, which the test finds) and are skipped without one. xnu-vt is built, and xnu-nfsd built and tested.
+ name: tools
+ on:
+   push:
+@@ -24,3 +24,19 @@ jobs:
+           sudo apt-get update
+           sudo apt-get install -y --no-install-recommends libdrm-dev libvulkan-dev
+           make -C tools/hosted/xnu-vt CFLAGS='-O2 -Werror'
++  xnu-nfsd:
++    runs-on: ubuntu-24.04
++    defaults:
++      run:
++        working-directory: tools/hosted/xnu-nfsd
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-go@v5
++        with:
++          go-version-file: tools/hosted/xnu-nfsd/go.mod
++          cache-dependency-path: tools/hosted/xnu-nfsd/go.sum
++      - name: Build, vet and test xnu-nfsd
++        run: |
++          go build ./...
++          go vet ./...
++          go test ./...
+diff --git a/LICENSE b/LICENSE
+index 28a1c5d..4de51b9 100644
+--- a/LICENSE
++++ b/LICENSE
+@@ -6,7 +6,8 @@ Each source file names its license in an SPDX-License-Identifier line; the full
+   APSL-2.0             xnu-ko/, xnu-patches/, kexts/ (kexts/free/compat/ too)
+   BSD-2-Clause-Patent  kexts/XnuDisplay/, kexts/XnuEthernet/, kexts/XnuInput/ (from macOS-DroidVM),
+                        gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h (from UniXNU/AdrenoMetal)
+-  MIT                  gpu/xnu-drm/darwin/, gpu/xnu-drm/test/, gpu/xnu-drm/xnudrm_proto.h; the patches to Mesa and virglrenderer
++  MIT                  gpu/xnu-drm/darwin/, gpu/xnu-drm/test/, gpu/xnu-drm/xnudrm_proto.h, tools/hosted/xnu-nfsd/ (its Go
++                       libraries are Apache-2.0); the patches to Mesa and virglrenderer
+                        (under their upstream's license, as are the patches to metal2vulkan: GPL-2.0-or-later)
+ 
+ docs/images/ holds screenshots of macOS running on xnulinux; the macOS interface and wallpaper in them are Apple's.
+diff --git a/README.md b/README.md
+index 71a8f1d..c58b5ed 100644
+--- a/README.md
++++ b/README.md
+@@ -144,6 +144,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower
+ 7. Sound (optional): `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac, before step 3) builds the hosted system's
+    speakers, which `scripts/mk-macvm-disk.sh` installs; `xnu-audio-sink` plays them through PipeWire on the Linux host
+    (see its README).
++8. Host directories (optional): `tools/hosted/xnu-nfsd` shares directories of the Linux host with the hosted system over
++   NFSv3, as a user service of the host user (see its README).
+ 
+ ## Release downloads
+ 
+@@ -173,6 +175,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI.
+ | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
+ | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
+ | `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
++| `tools/hosted/xnu-nfsd/` | MIT | The host-directory NFS server; MIT because the Go NFS libraries it links are Apache-2.0 |
+ 
+ `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
+ Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not
+diff --git a/docs/hosted-service.md b/docs/hosted-service.md
+index 4558c79..b42a0a3 100644
+--- a/docs/hosted-service.md
++++ b/docs/hosted-service.md
+@@ -29,6 +29,7 @@ None of it is Apple's, and every artifact comes with its source.
+ | `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates; a host without the kernel's headers reuses the `fki.ko` and `xnu.ko` in the tree when `modinfo` shows they were built for the running kernel). Do not ship it prebuilt inside a kernel package |
+ | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
+ | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
++| host shares | `tools/hosted/xnu-nfsd/` | GPL-2.0-only | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
+ | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
+ | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
+ 
+diff --git a/tools/hosted/xnu-nfsd/README.md b/tools/hosted/xnu-nfsd/README.md
+new file mode 100644
+index 0000000..39e793f
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/README.md
+@@ -0,0 +1,52 @@
++<!-- SPDX-License-Identifier: MIT -->
++# xnu-nfsd: host directories in the hosted macOS
++
++A user-space NFSv3 server (Go, [go-nfs](https://github.com/willscott/go-nfs)) that shares directories of the host
++user with the hosted macOS. It runs as that user, needs neither root nor the kernel's NFS server, and listens on the
++host's end of the guest network only (`xnu0`, `192.168.77.1`, `scripts/vm-net-up.sh`).
++
++## Build and install
++
++Go as `go.mod` names it, on the host:
++
++```
++cd tools/hosted/xnu-nfsd
++go build -o ~/.local/bin/xnu-nfsd .
++go vet ./... && go test ./...
++```
++
++As a user service (`xnu-nfsd.service` starts `~/.local/bin/xnu-nfsd -listen 192.168.77.1:12049`):
++
++```
++install -D -m 644 xnu-nfsd.service ~/.config/systemd/user/xnu-nfsd.service
++systemctl --user enable --now xnu-nfsd
++```
++
++The server has no authentication: whoever reaches `192.168.77.1:12049` reads and writes the shared directories as the
++host user. On a host that routes `192.168.77.0/24` for its LAN, drop packets to `192.168.77.1` that neither come in on
++`xnu0` nor come from the host itself.
++
++## Exports
++
++`~/.config/xnu-nfsd/exports` (`-exports`) holds one export per line, `name dir`, or just `dir` to name it after its
++last component; a leading `~` is the home directory, `#` starts a comment. `nocase` after `name dir` looks names up
++ignoring case, as a Mac volume does: some Mac apps write a path in one case and read it back in another. Keep it off
++source trees, whose builds probe many names that do not exist and where git expects case to matter.
++
++```
++code       ~/code
++Documents  ~/Documents  nocase
++```
++
++Restart the service after a change. Files owned by the host user are shown to the guest as uid 501, gid 20 (the first
++macOS user; `-guest-uid`, `-guest-gid`), and a chown to that user lands on the host user. File handles are kept in
++`~/.local/state/xnu-nfsd/handles` (`-handles`), so a restart of the server does not make the guest's mounts stale.
++
++## In the guest
++
++Mounting the server's `/` shows one empty directory per export; each export is mounted from `/<name>`:
++
++```
++mkdir -p ~/code
++sudo mount_nfs -o vers=3,tcp,port=12049,mountport=12049,nolocks,soft,intr 192.168.77.1:/code ~/code
++```
+diff --git a/tools/hosted/xnu-nfsd/exports.go b/tools/hosted/xnu-nfsd/exports.go
+new file mode 100644
+index 0000000..eba8955
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/exports.go
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"bufio"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++
++	"github.com/go-git/go-billy/v5"
++	"github.com/go-git/go-billy/v5/memfs"
++)
++
++// An export is one host directory shared under a name. The guest mounts
++// 192.168.77.1:/<name>; mounting / gives a read-only directory with one
++// empty subdirectory per name, which is how the guest learns the list.
++type export struct {
++	name   string
++	dir    string
++	nocase bool // look names up as a Mac volume does, see foldFS
++}
++
++var exportName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
++
++// readExports parses the exports file: one export per line, "name dir" or
++// just "dir" (named after its last component), optionally followed by
++// "nocase" after "name dir"; blank lines and lines starting with # are
++// skipped, and a leading ~ in dir is the home directory.
++func readExports(path, home string) ([]export, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	var list []export
++	seen := map[string]bool{}
++	s := bufio.NewScanner(f)
++	for n := 1; s.Scan(); n++ {
++		line := strings.TrimSpace(s.Text())
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		fields := strings.Fields(line)
++		var e export
++		switch {
++		case len(fields) == 1:
++			e.dir = fields[0]
++		case len(fields) == 2:
++			e.name, e.dir = fields[0], fields[1]
++		case len(fields) == 3 && fields[2] == "nocase":
++			e.name, e.dir, e.nocase = fields[0], fields[1], true
++		default:
++			return nil, fmt.Errorf("%s:%d: want \"name dir [nocase]\" or \"dir\"", path, n)
++		}
++		if e.dir == "~" || strings.HasPrefix(e.dir, "~/") {
++			e.dir = filepath.Join(home, e.dir[1:])
++		}
++		if !filepath.IsAbs(e.dir) {
++			return nil, fmt.Errorf("%s:%d: %s is not an absolute path", path, n, e.dir)
++		}
++		e.dir = filepath.Clean(e.dir)
++		if e.name == "" {
++			e.name = filepath.Base(e.dir)
++		}
++		if !exportName.MatchString(e.name) || e.name == "." || e.name == ".." {
++			return nil, fmt.Errorf("%s:%d: %q is not a usable name (letters, digits, . _ -)", path, n, e.name)
++		}
++		if seen[e.name] {
++			return nil, fmt.Errorf("%s:%d: %s is exported twice", path, n, e.name)
++		}
++		if fi, err := os.Stat(e.dir); err != nil || !fi.IsDir() {
++			return nil, fmt.Errorf("%s:%d: %s is not a directory", path, n, e.dir)
++		}
++		seen[e.name] = true
++		list = append(list, e)
++	}
++	if err := s.Err(); err != nil {
++		return nil, err
++	}
++	if len(list) == 0 {
++		return nil, fmt.Errorf("%s: no exports", path)
++	}
++	return list, nil
++}
++
++// indexFS is the export list as directories, refusing every change.
++type indexFS struct{ billy.Filesystem }
++
++func newIndexFS(list []export) (billy.Filesystem, error) {
++	fs := memfs.New()
++	for _, e := range list {
++		if err := fs.MkdirAll(e.name, 0o755); err != nil {
++			return nil, err
++		}
++	}
++	return indexFS{fs}, nil
++}
++
++func (indexFS) Create(string) (billy.File, error) { return nil, os.ErrPermission }
++func (fs indexFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
++	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
++		return nil, os.ErrPermission
++	}
++	return fs.Filesystem.OpenFile(name, flag, perm)
++}
++func (indexFS) Rename(string, string) error                 { return os.ErrPermission }
++func (indexFS) Remove(string) error                         { return os.ErrPermission }
++func (indexFS) MkdirAll(string, os.FileMode) error          { return os.ErrPermission }
++func (indexFS) Symlink(string, string) error                { return os.ErrPermission }
++func (indexFS) TempFile(string, string) (billy.File, error) { return nil, os.ErrPermission }
+diff --git a/tools/hosted/xnu-nfsd/foldfs.go b/tools/hosted/xnu-nfsd/foldfs.go
+new file mode 100644
+index 0000000..1292b30
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/foldfs.go
+@@ -0,0 +1,154 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"errors"
++	"io/fs"
++	"os"
++	"path"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/go-git/go-billy/v5"
++)
++
++// foldFS gives an export the name lookup of a Mac's default volume, which
++// ignores case: a path component that names nothing exactly stands for an
++// entry of the same name in another case. Mac apps count on it; 3DMark
++// writes its results to ~/Documents/3DMark/Results and reads them back from
++// .../results, which on the case-sensitive host fails with ENOENT and ends
++// every run with "No scores". An exact name always wins, so a directory
++// holding both "a" and "A" keeps both reachable; when only other-case
++// spellings exist, the first in sorted order is taken. A miss costs a read
++// of the directory, so this is for exports like Documents, not source
++// trees, whose builds probe many names that don't exist (and git, which
++// expects case to matter on Linux-made checkouts).
++type foldFS struct {
++	billy.Filesystem // a *mappedFS
++	root             string
++}
++
++func newFoldFS(inner billy.Filesystem, root string) *foldFS {
++	return &foldFS{Filesystem: inner, root: root}
++}
++
++// canon gives name with each component that names nothing exactly
++// replaced by an existing entry that differs only in case. Components
++// past the first that matches nothing are kept as given, so a new file in
++// an existing directory of another case lands in that directory.
++func (f *foldFS) canon(name string) string {
++	clean := path.Clean("/" + filepath.ToSlash(name))
++	if clean == "/" {
++		return name
++	}
++	if _, err := os.Lstat(filepath.Join(f.root, clean)); err == nil || !errors.Is(err, fs.ErrNotExist) {
++		return name
++	}
++	parts := strings.Split(clean[1:], "/")
++	dir := f.root
++	for i, p := range parts {
++		next := filepath.Join(dir, p)
++		if _, err := os.Lstat(next); err == nil {
++			dir = next
++			continue
++		}
++		m := foldMatch(dir, p)
++		if m == "" {
++			break
++		}
++		parts[i] = m
++		dir = filepath.Join(dir, m)
++	}
++	return strings.Join(parts, "/")
++}
++
++// foldMatch gives the entry of dir whose name equals name but for case,
++// or "" if there is none.
++func foldMatch(dir, name string) string {
++	ents, err := os.ReadDir(dir)
++	if err != nil {
++		return ""
++	}
++	var found []string
++	for _, e := range ents {
++		if strings.EqualFold(e.Name(), name) {
++			found = append(found, e.Name())
++		}
++	}
++	if len(found) == 0 {
++		return ""
++	}
++	sort.Strings(found)
++	return found[0]
++}
++
++// canonPath lets the handle table key a file by its name on disk, so both
++// spellings give the guest one handle, and one cache entry, for one file.
++func (f *foldFS) canonPath(p string) string { return f.canon(p) }
++
++func (f *foldFS) Create(name string) (billy.File, error) { return f.Filesystem.Create(f.canon(name)) }
++func (f *foldFS) Open(name string) (billy.File, error)   { return f.Filesystem.Open(f.canon(name)) }
++func (f *foldFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
++	return f.Filesystem.OpenFile(f.canon(name), flag, perm)
++}
++func (f *foldFS) Stat(name string) (os.FileInfo, error)  { return f.Filesystem.Stat(f.canon(name)) }
++func (f *foldFS) Lstat(name string) (os.FileInfo, error) { return f.Filesystem.Lstat(f.canon(name)) }
++func (f *foldFS) ReadDir(name string) ([]os.FileInfo, error) {
++	return f.Filesystem.ReadDir(f.canon(name))
++}
++func (f *foldFS) Readlink(name string) (string, error) { return f.Filesystem.Readlink(f.canon(name)) }
++func (f *foldFS) Remove(name string) error             { return f.Filesystem.Remove(f.canon(name)) }
++func (f *foldFS) MkdirAll(name string, perm os.FileMode) error {
++	return f.Filesystem.MkdirAll(f.canon(name), perm)
++}
++func (f *foldFS) Symlink(target, link string) error {
++	return f.Filesystem.Symlink(target, f.canon(link))
++}
++func (f *foldFS) TempFile(dir, prefix string) (billy.File, error) {
++	return f.Filesystem.TempFile(f.canon(dir), prefix)
++}
++
++// Rename onto another spelling of the same entry is a change of case,
++// which needs the target's own spelling, not the one on disk.
++func (f *foldFS) Rename(from, to string) error {
++	from = f.canon(from)
++	t := f.canon(to)
++	if t == from {
++		clean := path.Clean("/" + filepath.ToSlash(to))
++		t = path.Join(f.canon(path.Dir(clean)), path.Base(clean))
++		t = strings.TrimPrefix(t, "/")
++	}
++	return f.Filesystem.Rename(from, t)
++}
++
++func (f *foldFS) Chroot(name string) (billy.Filesystem, error) {
++	c := f.canon(name)
++	sub, err := f.Filesystem.Chroot(c)
++	if err != nil {
++		return nil, err
++	}
++	return newFoldFS(sub, filepath.Join(f.root, c)), nil
++}
++
++func (f *foldFS) change() billy.Change {
++	ch, _ := f.Filesystem.(billy.Change)
++	return ch
++}
++
++func (f *foldFS) Chmod(name string, mode os.FileMode) error {
++	return f.change().Chmod(f.canon(name), mode)
++}
++func (f *foldFS) Lchown(name string, uid, gid int) error {
++	return f.change().Lchown(f.canon(name), uid, gid)
++}
++func (f *foldFS) Chown(name string, uid, gid int) error {
++	return f.change().Chown(f.canon(name), uid, gid)
++}
++func (f *foldFS) Chtimes(name string, atime, mtime time.Time) error {
++	return f.change().Chtimes(f.canon(name), atime, mtime)
++}
++
++var _ billy.Change = (*foldFS)(nil)
+diff --git a/tools/hosted/xnu-nfsd/foldfs_test.go b/tools/hosted/xnu-nfsd/foldfs_test.go
+new file mode 100644
+index 0000000..fca7191
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/foldfs_test.go
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/go-git/go-billy/v5/osfs"
++)
++
++func newTestFoldFS(t *testing.T) (*foldFS, string) {
++	t.Helper()
++	dir := t.TempDir()
++	ids := idMap{hostUID: uint32(os.Getuid()), hostGID: uint32(os.Getgid()), guestUID: 501, guestGID: 20}
++	return newFoldFS(newMappedFS(osfs.New(dir), dir, ids), dir), dir
++}
++
++func TestFoldFSLookup(t *testing.T) {
++	f, dir := newTestFoldFS(t)
++	if err := os.MkdirAll(filepath.Join(dir, "3DMark", "Results"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "3DMark", "Results", "a.zip"), []byte("x"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	fi, err := f.Lstat("3DMark/results/A.ZIP")
++	if err != nil || fi.Size() != 1 {
++		t.Fatalf("Lstat other case: %v", err)
++	}
++	ents, err := f.ReadDir("3dmark/results")
++	if err != nil || len(ents) != 1 || ents[0].Name() != "a.zip" {
++		t.Fatalf("ReadDir other case: %v %v", ents, err)
++	}
++	if got := f.canonPath("3dmark/results/new"); got != "3DMark/Results/new" {
++		t.Fatalf("canonPath = %q", got)
++	}
++	nf, err := f.Create("3dmark/RESULTS/new.txt")
++	if err != nil {
++		t.Fatal(err)
++	}
++	nf.Close()
++	if _, err := os.Stat(filepath.Join(dir, "3DMark", "Results", "new.txt")); err != nil {
++		t.Fatalf("create landed elsewhere: %v", err)
++	}
++	if _, err := f.Lstat("nothere/x"); !os.IsNotExist(err) {
++		t.Fatalf("missing path: %v", err)
++	}
++}
++
++func TestFoldFSExactWins(t *testing.T) {
++	f, dir := newTestFoldFS(t)
++	os.WriteFile(filepath.Join(dir, "a"), []byte("1"), 0o644)
++	os.WriteFile(filepath.Join(dir, "A"), []byte("22"), 0o644)
++	if fi, _ := f.Lstat("a"); fi.Size() != 1 {
++		t.Fatal("a")
++	}
++	if fi, _ := f.Lstat("A"); fi.Size() != 2 {
++		t.Fatal("A")
++	}
++}
++
++func TestFoldFSCaseRename(t *testing.T) {
++	f, dir := newTestFoldFS(t)
++	os.MkdirAll(filepath.Join(dir, "Sub"), 0o755)
++	os.WriteFile(filepath.Join(dir, "Sub", "readme"), nil, 0o644)
++	if err := f.Rename("sub/readme", "sub/README"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Lstat(filepath.Join(dir, "Sub", "README")); err != nil {
++		t.Fatalf("case rename: %v", err)
++	}
++	if _, err := os.Lstat(filepath.Join(dir, "Sub", "readme")); !os.IsNotExist(err) {
++		t.Fatalf("old name left: %v", err)
++	}
++}
+diff --git a/tools/hosted/xnu-nfsd/go.mod b/tools/hosted/xnu-nfsd/go.mod
+new file mode 100644
+index 0000000..4543657
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/go.mod
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: MIT
++module xnu-nfsd
++
++go 1.27.5
++
++require (
++	github.com/cyphar/filepath-securejoin v0.6.1
++	github.com/go-git/go-billy/v5 v5.9.2
++	github.com/hashicorp/golang-lru/v2 v2.0.7
++	github.com/willscott/go-nfs v0.1.0
++)
++
++require (
++	github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 // indirect
++	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572 // indirect
++	golang.org/x/sys v0.46.0 // indirect
++)
+diff --git a/tools/hosted/xnu-nfsd/go.sum b/tools/hosted/xnu-nfsd/go.sum
+new file mode 100644
+index 0000000..cc08530
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/go.sum
+@@ -0,0 +1,42 @@
++github.com/cyphar/filepath-securejoin v0.6.1 h1:5CeZ1jPXEiYt3+Z6zqprSAgSWiggmpVyciv8syjIpVE=
++github.com/cyphar/filepath-securejoin v0.6.1/go.mod h1:A8hd4EnAeyujCJRrICiOWqjS1AX0a9kM5XL+NwKoYSc=
++github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
++github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
++github.com/go-git/go-billy/v5 v5.9.2 h1:OXFSRyz4g20upsGDJgQG9Bak1l/ZEv8GHVYB52O71sE=
++github.com/go-git/go-billy/v5 v5.9.2/go.mod h1:ExsU+jcGwXTBOnyilvAnEM1wug1IxHr4yP2ZXsNRtV0=
++github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
++github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
++github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
++github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
++github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
++github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
++github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
++github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
++github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
++github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
++github.com/onsi/gomega v1.34.1 h1:EUMJIKUjM8sKjYbtxQI9A4z2o+rruxnzNvpknOXie6k=
++github.com/onsi/gomega v1.34.1/go.mod h1:kU1QgUvBDLXBJq618Xvm2LUX6rSAfRaFRTcdOeDLwwY=
++github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
++github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
++github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 h1:UVArwN/wkKjMVhh2EQGC0tEc1+FqiLlvYXY5mQ2f8Wg=
++github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93/go.mod h1:Nfe4efndBz4TibWycNE+lqyJZiMX4ycx+QKV8Ta0f/o=
++github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
++github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
++github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
++github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
++github.com/willscott/go-nfs v0.1.0 h1:JIKQz0V9avsb4oYOIzTQBazh3FFYExCGuXqM1BaA/ns=
++github.com/willscott/go-nfs v0.1.0/go.mod h1:HEkMWMzgrEKpF6pmcfNzv3bx8BXHRGeHXnO/3fBLv6E=
++github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572 h1:5rTDLNB6qC0mEnGfzFu9G/gQx7kUvqJQ1VLZpWACM1E=
++github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572/go.mod h1:Tq++Lr/FgiS3X48q5FETemXiSLGuYMQT2sPjYNPJSwA=
++golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f h1:W3F4c+6OLc6H2lb//N1q4WpJkhzJCK5J6kUi1NTVXfM=
++golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f/go.mod h1:J1xhfL/vlindoeF/aINzNzt2Bket5bjo9sdOYzOsU80=
++golang.org/x/net v0.56.0 h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=
++golang.org/x/net v0.56.0/go.mod h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=
++golang.org/x/sys v0.46.0 h1:noSf2Fq6F8DBgS+LysIkx7rIExoNHJsxOAtPp4rthXw=
++golang.org/x/sys v0.46.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/text v0.39.0 h1:UbZz4pLOvn600D6Oh6GGEI6VAmndrEBLv8/6BEXzyus=
++golang.org/x/text v0.39.0/go.mod h1:3UwRclnC2g0TU9x8PZiyfOajCd1zaUNHF9cvqcQZ+ZM=
++gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=
++gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=
++gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
++gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+diff --git a/tools/hosted/xnu-nfsd/handles.go b/tools/hosted/xnu-nfsd/handles.go
+new file mode 100644
+index 0000000..4667841
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/handles.go
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"bufio"
++	"context"
++	"crypto/sha256"
++	"io"
++	"io/fs"
++	"log"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	"github.com/go-git/go-billy/v5"
++	lru "github.com/hashicorp/golang-lru/v2"
++	nfs "github.com/willscott/go-nfs"
++)
++
++// handleHandler is the server's nfs.Handler. It mounts each export by name
++// (and the export list at /), and replaces go-nfs's CachingHandler. That
++// one hands out random handles from a 4096-entry LRU, so a git status over
++// a tree with more files than that evicts the handles the guest still holds
++// (.git, .git/objects/pack), and a restart of the server loses all of them:
++// both show up in the guest as "Stale NFS file handle".
++//
++// Here a handle is the first 16 bytes of SHA-256 of "export:path", kept in
++// a map that is never evicted, and every such key is appended to a file
++// that is read back at start, so handles stay valid across restarts. The
++// export list's own key has an empty export name.
++type handleHandler struct {
++	exports map[string]billy.Filesystem
++	index   billy.Filesystem
++	names   map[billy.Filesystem]string
++
++	mu    sync.RWMutex
++	paths map[[16]byte]string
++	log   *os.File
++
++	verifiers *lru.Cache[uint64, []fs.FileInfo]
++}
++
++const handleSize = 16
++
++func handleOf(key string) [16]byte {
++	sum := sha256.Sum256([]byte(key))
++	var h [16]byte
++	copy(h[:], sum[:handleSize])
++	return h
++}
++
++func joinPath(path []string) string {
++	var parts []string
++	for _, p := range path {
++		if p != "" && p != "." && p != "/" {
++			parts = append(parts, p)
++		}
++	}
++	return strings.Join(parts, "/")
++}
++
++// fsOf gives the filesystem and path of a key, or false for an export that
++// is not (or no longer) in the list.
++func (c *handleHandler) fsOf(key string) (billy.Filesystem, string, bool) {
++	name, p, ok := strings.Cut(key, ":")
++	if !ok {
++		return nil, "", false
++	}
++	if name == "" {
++		return c.index, p, true
++	}
++	f, ok := c.exports[name]
++	return f, p, ok
++}
++
++func (c *handleHandler) exists(key string) bool {
++	f, p, ok := c.fsOf(key)
++	if !ok {
++		return false
++	}
++	if p == "" {
++		return true
++	}
++	_, err := f.Lstat(p)
++	return err == nil
++}
++
++// newHandleHandler loads the keys in logPath, keeps those that still name
++// an existing file of a listed export, rewrites the file with them and
++// appends to it from then on. Keys are NUL-separated, since a path can't
++// contain NUL.
++func newHandleHandler(exports map[string]billy.Filesystem, index billy.Filesystem, logPath string) (*handleHandler, error) {
++	c := &handleHandler{exports: exports, index: index, names: map[billy.Filesystem]string{index: ""}, paths: map[[16]byte]string{}}
++	for name, f := range exports {
++		c.names[f] = name
++		c.paths[handleOf(name+":")] = name + ":"
++	}
++	c.paths[handleOf(":")] = ":"
++	verifiers, err := lru.New[uint64, []fs.FileInfo](1024)
++	if err != nil {
++		return nil, err
++	}
++	c.verifiers = verifiers
++
++	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
++		return nil, err
++	}
++	if f, err := os.Open(logPath); err == nil {
++		r := bufio.NewReaderSize(f, 1<<20)
++		for {
++			k, err := r.ReadString(0)
++			if err == io.EOF {
++				break
++			}
++			if err != nil {
++				f.Close()
++				return nil, err
++			}
++			k = strings.TrimSuffix(k, "\x00")
++			if c.exists(k) {
++				c.paths[handleOf(k)] = k
++			}
++		}
++		f.Close()
++	}
++
++	tmp := logPath + ".tmp"
++	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	w := bufio.NewWriterSize(f, 1<<20)
++	for _, k := range c.paths {
++		w.WriteString(k)
++		w.WriteByte(0)
++	}
++	if err := w.Flush(); err != nil {
++		f.Close()
++		return nil, err
++	}
++	if err := f.Close(); err != nil {
++		return nil, err
++	}
++	if err := os.Rename(tmp, logPath); err != nil {
++		return nil, err
++	}
++	c.log, err = os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	log.Printf("xnu-nfsd: %d file handles from %s", len(c.paths), logPath)
++	return c, nil
++}
++
++// Mount gives / (the export list) or /<name> (an export).
++func (c *handleHandler) Mount(_ context.Context, _ net.Conn, req nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
++	name := strings.Trim(string(req.Dirpath), "/")
++	if name == "" {
++		return nfs.MountStatusOk, c.index, []nfs.AuthFlavor{nfs.AuthFlavorNull}
++	}
++	if f, ok := c.exports[name]; ok {
++		return nfs.MountStatusOk, f, []nfs.AuthFlavor{nfs.AuthFlavorNull}
++	}
++	return nfs.MountStatusErrNoEnt, nil, nil
++}
++
++func (c *handleHandler) Change(f billy.Filesystem) billy.Change {
++	if ch, ok := f.(billy.Change); ok {
++		return ch
++	}
++	return nil
++}
++
++func (c *handleHandler) FSStat(context.Context, billy.Filesystem, *nfs.FSStat) error { return nil }
++
++func (c *handleHandler) ToHandle(f billy.Filesystem, path []string) []byte {
++	name, ok := c.names[f]
++	if !ok {
++		return nil
++	}
++	p := joinPath(path)
++	if cf, ok := f.(interface{ canonPath(string) string }); ok && p != "" {
++		p = cf.canonPath(p)
++	}
++	k := name + ":" + p
++	h := handleOf(k)
++	c.mu.RLock()
++	_, ok = c.paths[h]
++	c.mu.RUnlock()
++	if !ok {
++		c.mu.Lock()
++		if _, ok := c.paths[h]; !ok {
++			c.paths[h] = k
++			if _, err := c.log.Write([]byte(k + "\x00")); err != nil {
++				log.Printf("xnu-nfsd: handle log: %v", err)
++			}
++		}
++		c.mu.Unlock()
++	}
++	return h[:]
++}
++
++func (c *handleHandler) FromHandle(fh []byte) (billy.Filesystem, []string, error) {
++	stale := &nfs.NFSStatusError{NFSStatus: nfs.NFSStatusStale}
++	if len(fh) != handleSize {
++		return nil, nil, stale
++	}
++	var h [16]byte
++	copy(h[:], fh)
++	c.mu.RLock()
++	k, ok := c.paths[h]
++	c.mu.RUnlock()
++	if !ok || !c.exists(k) {
++		return nil, nil, stale
++	}
++	f, p, _ := c.fsOf(k)
++	if p == "" {
++		return f, []string{}, nil
++	}
++	return f, strings.Split(p, "/"), nil
++}
++
++// InvalidateHandle forgets a removed or renamed path. The log keeps it
++// until the next start, which drops paths that no longer exist.
++func (c *handleHandler) InvalidateHandle(_ billy.Filesystem, fh []byte) error {
++	if len(fh) != handleSize {
++		return nil
++	}
++	var h [16]byte
++	copy(h[:], fh)
++	c.mu.Lock()
++	if k, ok := c.paths[h]; ok && !strings.HasSuffix(k, ":") {
++		delete(c.paths, h)
++	}
++	c.mu.Unlock()
++	return nil
++}
++
++// HandleLimit only sizes READDIR replies in go-nfs (half of it is the
++// most entries per reply); there is no limit on handles.
++func (c *handleHandler) HandleLimit() int { return 1 << 20 }
++
++// VerifierFor and DataForVerifier keep directory listings for READDIR
++// continuations, as go-nfs's CachingHandler does.
++func (c *handleHandler) VerifierFor(path string, contents []fs.FileInfo) uint64 {
++	s := sha256.New()
++	s.Write([]byte(path))
++	s.Write([]byte{0})
++	for _, fi := range contents {
++		s.Write([]byte(fi.Name()))
++		s.Write([]byte{0})
++	}
++	sum := s.Sum(nil)
++	var v uint64
++	for _, b := range sum[:8] {
++		v = v<<8 | uint64(b)
++	}
++	c.verifiers.Add(v, contents)
++	return v
++}
++
++func (c *handleHandler) DataForVerifier(_ string, v uint64) []fs.FileInfo {
++	if contents, ok := c.verifiers.Get(v); ok {
++		return contents
++	}
++	return nil
++}
++
++var (
++	_ nfs.Handler        = (*handleHandler)(nil)
++	_ nfs.CachingHandler = (*handleHandler)(nil)
++)
+diff --git a/tools/hosted/xnu-nfsd/main.go b/tools/hosted/xnu-nfsd/main.go
+new file mode 100644
+index 0000000..7fd938c
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/main.go
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: MIT
++
++// xnu-nfsd is a user-space NFSv3 server that shares host directories with
++// the hosted macOS. It runs as the host user, without root and without the
++// kernel's NFS server, and listens on the host's end of the guest network
++// (xnu0, 192.168.77.1) only. The guest mounts each export with mount_nfs
++// (README.md). xnulinux-upgrade and xnulinux-mkimage also start a private
++// one to serve an IPSW's disk images to the guest (scripts/xnulinux_host.py).
++package main
++
++import (
++	"flag"
++	"log"
++	"net"
++	"os"
++	"path/filepath"
++
++	"github.com/go-git/go-billy/v5"
++	"github.com/go-git/go-billy/v5/osfs"
++	nfs "github.com/willscott/go-nfs"
++)
++
++func main() {
++	home, err := os.UserHomeDir()
++	if err != nil {
++		log.Fatalf("xnu-nfsd: %v", err)
++	}
++	addr := flag.String("listen", "192.168.77.1:12049", "listen address")
++	exportsPath := flag.String("exports", filepath.Join(home, ".config/xnu-nfsd/exports"),
++		`exports file: one "name dir [nocase]" (or just "dir") per line; the guest mounts each at ~/name`)
++	guestUID := flag.Uint("guest-uid", 501, "guest uid that files owned by this server's uid are shown as")
++	guestGID := flag.Uint("guest-gid", 20, "guest gid that files owned by this server's gid are shown as")
++	handles := flag.String("handles", filepath.Join(home, ".local/state/xnu-nfsd/handles"), "file that keeps the file handles across restarts")
++	flag.Parse()
++
++	list, err := readExports(*exportsPath, home)
++	if err != nil {
++		log.Fatalf("xnu-nfsd: %v", err)
++	}
++	ids := idMap{
++		hostUID: uint32(os.Getuid()), hostGID: uint32(os.Getgid()),
++		guestUID: uint32(*guestUID), guestGID: uint32(*guestGID),
++	}
++	fss := map[string]billy.Filesystem{}
++	for _, e := range list {
++		var f billy.Filesystem = newMappedFS(osfs.New(e.dir), e.dir, ids)
++		if e.nocase {
++			f = newFoldFS(f, e.dir)
++		}
++		fss[e.name] = f
++		log.Printf("xnu-nfsd: export /%s = %s (nocase %v)", e.name, e.dir, e.nocase)
++	}
++	index, err := newIndexFS(list)
++	if err != nil {
++		log.Fatalf("xnu-nfsd: %v", err)
++	}
++	handler, err := newHandleHandler(fss, index, *handles)
++	if err != nil {
++		log.Fatalf("xnu-nfsd: handles: %v", err)
++	}
++
++	listener, err := net.Listen("tcp", *addr)
++	if err != nil {
++		log.Fatalf("xnu-nfsd: listen %s: %v", *addr, err)
++	}
++	log.Printf("xnu-nfsd: serving %d exports on %s, uid %d<->%d, gid %d<->%d",
++		len(list), *addr, ids.hostUID, ids.guestUID, ids.hostGID, ids.guestGID)
++	if err := nfs.Serve(listener, handler); err != nil {
++		log.Fatalf("xnu-nfsd: serve: %v", err)
++	}
++}
+diff --git a/tools/hosted/xnu-nfsd/mapfs.go b/tools/hosted/xnu-nfsd/mapfs.go
+new file mode 100644
+index 0000000..3ae119a
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/mapfs.go
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"sync"
++	"syscall"
++	"time"
++
++	securejoin "github.com/cyphar/filepath-securejoin"
++	"github.com/go-git/go-billy/v5"
++)
++
++// idMap swaps this server's uid/gid with the guest user's, so the guest
++// sees its own files as its own (git refuses "dubious ownership"
++// otherwise) and a chown back to the guest user lands on the host user.
++type idMap struct {
++	hostUID, hostGID   uint32
++	guestUID, guestGID uint32
++}
++
++func (m idMap) toGuest(uid, gid uint32) (uint32, uint32) {
++	if uid == m.hostUID {
++		uid = m.guestUID
++	}
++	if gid == m.hostGID {
++		gid = m.guestGID
++	}
++	return uid, gid
++}
++
++func (m idMap) toHost(uid, gid int) (int, int) {
++	if uid == int(m.guestUID) {
++		uid = int(m.hostUID)
++	}
++	if gid == int(m.guestGID) {
++		gid = int(m.hostGID)
++	}
++	return uid, gid
++}
++
++// mappedInfo reports a stat with the owner translated by idMap. go-nfs
++// reads the owner from Sys().(*syscall.Stat_t).
++type mappedInfo struct {
++	os.FileInfo
++	st *syscall.Stat_t
++}
++
++func (i mappedInfo) Sys() any { return i.st }
++
++// mappedFS wraps the exported tree. Besides the owner mapping it supplies
++// billy.Change, which osfs's chroot lacks: without it go-nfs answers every
++// SETATTR of mode, owner or times with NOTSUPP, so chmod and touch -t fail
++// in the guest.
++type mappedFS struct {
++	billy.Filesystem
++	root   string
++	ids    idMap
++	permMu *sync.Mutex
++}
++
++func newMappedFS(fs billy.Filesystem, root string, ids idMap) *mappedFS {
++	return &mappedFS{Filesystem: fs, root: root, ids: ids, permMu: &sync.Mutex{}}
++}
++
++func (fs *mappedFS) mapInfo(fi os.FileInfo) os.FileInfo {
++	st, ok := fi.Sys().(*syscall.Stat_t)
++	if !ok {
++		return fi
++	}
++	c := *st
++	c.Uid, c.Gid = fs.ids.toGuest(st.Uid, st.Gid)
++	return mappedInfo{FileInfo: fi, st: &c}
++}
++
++// Stat delegates to Lstat because NFSv3 servers never follow symlinks on
++// behalf of the client: go-nfs's onRemove/onCreate/onReadlink call fs.Stat,
++// which otherwise fails with ENOENT on dangling symlinks (such as git's
++// symlink probe) and EISDIR when unlinking a symlink to a directory.
++func (fs *mappedFS) Stat(name string) (os.FileInfo, error) {
++	return fs.Lstat(name)
++}
++
++func (fs *mappedFS) Lstat(name string) (os.FileInfo, error) {
++	fi, err := fs.Filesystem.Lstat(name)
++	if err != nil {
++		return nil, err
++	}
++	return fs.mapInfo(fi), nil
++}
++
++func (fs *mappedFS) ReadDir(name string) ([]os.FileInfo, error) {
++	list, err := fs.Filesystem.ReadDir(name)
++	for i, fi := range list {
++		list[i] = fs.mapInfo(fi)
++	}
++	return list, err
++}
++
++func (fs *mappedFS) Chroot(name string) (billy.Filesystem, error) {
++	sub, err := fs.Filesystem.Chroot(name)
++	if err != nil {
++		return nil, err
++	}
++	return &mappedFS{Filesystem: sub, root: fs.Join(fs.root, name), ids: fs.ids, permMu: fs.permMu}, nil
++}
++
++// Open delegates to OpenFile so owner-override also applies to read-only opens
++// on mode-0000/0200 files owned by the host user.
++func (fs *mappedFS) Open(filename string) (billy.File, error) {
++	return fs.OpenFile(filename, os.O_RDONLY, 0)
++}
++
++// OpenFile implements RFC 1813 NFSv3 owner-override for a non-root server:
++// tools such as git index-pack create packfiles with O_CREAT|O_RDWR mode 0444
++// and then issue stateless WRITE / SETATTR-size RPCs on that file. Because
++// xnu-nfsd runs as hostUID (not root), Linux rejects open(O_RDWR) on a 0444
++// file with EACCES. When that happens for a regular file owned by hostUID,
++// briefly add the needed owner permission bits under permMu, open the fd, and
++// restore the original mode before returning (POSIX keeps the opened fd
++// writable/readable after chmod back to 0444).
++func (fs *mappedFS) OpenFile(filename string, flag int, perm os.FileMode) (billy.File, error) {
++	f, err := fs.Filesystem.OpenFile(filename, flag, perm)
++	if err == nil || !os.IsPermission(err) || flag&os.O_CREATE != 0 {
++		return f, err
++	}
++	p, rerr := fs.resolve(filename)
++	if rerr != nil {
++		return nil, err
++	}
++	var need os.FileMode
++	switch flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR) {
++	case os.O_RDWR:
++		need = 0o600
++	case os.O_WRONLY:
++		need = 0o200
++	default:
++		need = 0o400
++	}
++
++	fs.permMu.Lock()
++	defer fs.permMu.Unlock()
++
++	fi, serr := os.Lstat(p)
++	if serr != nil || !fi.Mode().IsRegular() {
++		return nil, err
++	}
++	st, ok := fi.Sys().(*syscall.Stat_t)
++	if !ok || st.Uid != fs.ids.hostUID {
++		return nil, err
++	}
++	origMode := fi.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
++	if origMode&need == need {
++		// Another goroutine may have already adjusted permissions, or access failed for another reason.
++		return fs.Filesystem.OpenFile(filename, flag, perm)
++	}
++	if cerr := os.Chmod(p, origMode|need); cerr != nil {
++		return nil, err
++	}
++	f2, err2 := fs.Filesystem.OpenFile(filename, flag, perm)
++	_ = os.Chmod(p, origMode)
++	return f2, err2
++}
++
++// resolve gives the host path of name, following symlinks only inside root.
++func (fs *mappedFS) resolve(name string) (string, error) {
++	return securejoin.SecureJoin(fs.root, name)
++}
++
++// resolveNoFollow resolves name's parent like resolve, but keeps the last
++// component as is, for calls that act on a symlink itself.
++func (fs *mappedFS) resolveNoFollow(name string) (string, error) {
++	clean := filepath.Clean("/" + name)
++	if clean == "/" {
++		return fs.root, nil
++	}
++	dir, err := fs.resolve(filepath.Dir(clean))
++	if err != nil {
++		return "", err
++	}
++	return filepath.Join(dir, filepath.Base(clean)), nil
++}
++
++func (fs *mappedFS) Chmod(name string, mode os.FileMode) error {
++	p, err := fs.resolveNoFollow(name)
++	if err != nil {
++		return err
++	}
++	fs.permMu.Lock()
++	defer fs.permMu.Unlock()
++	if fi, serr := os.Lstat(p); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
++		// Linux symlinks have no independent mode bits; following them would
++		// fail on dangling symlinks (breaking NFSv3 SYMLINK sattr3) or chmod the target.
++		return nil
++	}
++	return os.Chmod(p, mode)
++}
++
++func (fs *mappedFS) Lchown(name string, uid, gid int) error {
++	p, err := fs.resolveNoFollow(name)
++	if err != nil {
++		return err
++	}
++	uid, gid = fs.ids.toHost(uid, gid)
++	return os.Lchown(p, uid, gid)
++}
++
++func (fs *mappedFS) Chown(name string, uid, gid int) error {
++	p, err := fs.resolveNoFollow(name)
++	if err != nil {
++		return err
++	}
++	uid, gid = fs.ids.toHost(uid, gid)
++	return os.Lchown(p, uid, gid)
++}
++
++func (fs *mappedFS) Chtimes(name string, atime, mtime time.Time) error {
++	p, err := fs.resolveNoFollow(name)
++	if err != nil {
++		return err
++	}
++	if fi, serr := os.Lstat(p); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
++		return nil
++	}
++	return os.Chtimes(p, atime, mtime)
++}
++
++var _ billy.Change = (*mappedFS)(nil)
+diff --git a/tools/hosted/xnu-nfsd/mapfs_test.go b/tools/hosted/xnu-nfsd/mapfs_test.go
+new file mode 100644
+index 0000000..c9055d9
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/mapfs_test.go
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/go-git/go-billy/v5/osfs"
++)
++
++func newTestMappedFS(t *testing.T) (*mappedFS, string) {
++	t.Helper()
++	dir := t.TempDir()
++	ids := idMap{
++		hostUID: uint32(os.Getuid()), hostGID: uint32(os.Getgid()),
++		guestUID: 501, guestGID: 20,
++	}
++	return newMappedFS(osfs.New(dir), dir, ids), dir
++}
++
++func TestMappedFSReadOnlyOwnerWriteOverride(t *testing.T) {
++	fs, dir := newTestMappedFS(t)
++
++	f, err := fs.Create("tmp_pack")
++	if err != nil {
++		t.Fatalf("Create: %v", err)
++	}
++	if err := f.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	if err := fs.Chmod("tmp_pack", 0o444); err != nil {
++		t.Fatalf("Chmod 0444: %v", err)
++	}
++
++	// Concurrent writes to a 0444 file (as macOS NFSv3 async WRITE RPCs do during git index-pack).
++	var wg sync.WaitGroup
++	for g := 0; g < 8; g++ {
++		wg.Add(1)
++		go func(off int64) {
++			defer wg.Done()
++			wf, err := fs.OpenFile("tmp_pack", os.O_RDWR, 0o444)
++			if err != nil {
++				t.Errorf("OpenFile O_RDWR on 0444 failed: %v", err)
++				return
++			}
++			if _, err := wf.Write([]byte("pack")); err != nil {
++				t.Errorf("Write failed: %v", err)
++			}
++			_ = wf.Close()
++		}(int64(g * 4))
++	}
++	wg.Wait()
++
++	// Truncate (SETATTR size path: O_WRONLY|O_EXCL).
++	tf, err := fs.OpenFile("tmp_pack", os.O_WRONLY|os.O_EXCL, 0)
++	if err != nil {
++		t.Fatalf("OpenFile O_WRONLY|O_EXCL on 0444 failed: %v", err)
++	}
++	if err := tf.Truncate(2); err != nil {
++		t.Fatalf("Truncate failed: %v", err)
++	}
++	_ = tf.Close()
++
++	fi, err := os.Lstat(filepath.Join(dir, "tmp_pack"))
++	if err != nil {
++		t.Fatalf("Lstat: %v", err)
++	}
++	if got := fi.Mode().Perm(); got != 0o444 {
++		t.Fatalf("mode changed after owner-override write: got %#o, want 0444", got)
++	}
++	if fi.Size() != 2 {
++		t.Fatalf("size got %d, want 2", fi.Size())
++	}
++}
++
++func TestMappedFSDanglingAndDirSymlinks(t *testing.T) {
++	fs, _ := newTestMappedFS(t)
++
++	if err := fs.Symlink("nonexistent-target", "dangling"); err != nil {
++		t.Fatalf("Symlink dangling: %v", err)
++	}
++	if err := fs.Chmod("dangling", 0o755); err != nil {
++		t.Fatalf("Chmod dangling symlink should be no-op, got: %v", err)
++	}
++	if err := fs.Chtimes("dangling", time.Now(), time.Now()); err != nil {
++		t.Fatalf("Chtimes dangling symlink should be no-op, got: %v", err)
++	}
++	fi, err := fs.Stat("dangling")
++	if err != nil {
++		t.Fatalf("Stat dangling symlink: %v", err)
++	}
++	if fi.Mode()&os.ModeSymlink == 0 {
++		t.Fatalf("Stat dangling symlink did not report ModeSymlink: %v", fi.Mode())
++	}
++	if err := fs.Remove("dangling"); err != nil {
++		t.Fatalf("Remove dangling symlink: %v", err)
++	}
++
++	if err := fs.MkdirAll("sub", 0o755); err != nil {
++		t.Fatalf("MkdirAll: %v", err)
++	}
++	if err := fs.Symlink("sub", "dirlink"); err != nil {
++		t.Fatalf("Symlink dirlink: %v", err)
++	}
++	fi, err = fs.Stat("dirlink")
++	if err != nil {
++		t.Fatalf("Stat dirlink: %v", err)
++	}
++	if fi.IsDir() || fi.Mode()&os.ModeSymlink == 0 {
++		t.Fatalf("Stat dirlink should report symlink, not dir: mode=%v", fi.Mode())
++	}
++	if err := fs.Remove("dirlink"); err != nil {
++		t.Fatalf("Remove dirlink: %v", err)
++	}
++}
+diff --git a/tools/hosted/xnu-nfsd/xnu-nfsd.service b/tools/hosted/xnu-nfsd/xnu-nfsd.service
+new file mode 100644
+index 0000000..30eb2bf
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/xnu-nfsd.service
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: MIT
++# xnu-nfsd as a user service of the host user whose directories it shares (README.md):
++#   install -D -m 644 xnu-nfsd.service ~/.config/systemd/user/xnu-nfsd.service
++#   systemctl --user enable --now xnu-nfsd
++[Unit]
++Description=xnulinux NFSv3 server for the directories in ~/.config/xnu-nfsd/exports (192.168.77.1:12049)
++
++[Service]
++ExecStart=%h/.local/bin/xnu-nfsd -listen 192.168.77.1:12049
++Restart=always
++RestartSec=2
++
++[Install]
++WantedBy=default.target

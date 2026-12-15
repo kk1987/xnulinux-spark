@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 15:43:49 -0800
+Subject: [PATCH 48/67] xnu-sdl-viewer: wait for the pointer before grabbing
+ the touchpad on focus
+
+KWin can give the viewer the focus while its Grid View is on screen,
+after a 4-finger swipe on another desktop. The viewer then grabbed the
+touchpad and sent the gesture and later touches to macOS, which opened
+Mission Control; 3DMark failed the run with "Workload focus lost".
+After a focus gain, take the touchpad only once a host pointer event
+reaches the window, as after a 3-finger swipe to KWin.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+---
+ tools/hosted/xnu-sdl-viewer.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index 82eda85..3393686 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -4077,8 +4077,14 @@ int main(int argc, char **argv)
+ 				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
+ 					vi.win_focused = 1;
+ 					note_viewer_focus(1);
++					/* KWin can hand the window the focus while its Grid View or Overview is still on
++					 * screen (a 4-finger swipe on another desktop): grabbing the touchpad then would send
++					 * the rest of the gesture, and every touch in that UI, to macOS, which opened Mission
++					 * Control and failed a 3DMark run with "Workload focus lost". Wait instead for a host
++					 * pointer event in the window, which KWin's effects don't deliver (as after a
++					 * 3-finger swipe, see struct tp_ctx's suspended). */
+ 					if (g_tp)
+-						g_tp->suspended = 0;
++						g_tp->suspended = 1;
+ 				}
+ 				if (wev == SDL_WINDOWEVENT_EXPOSED ||
+ 				    wev == SDL_WINDOWEVENT_RESIZED ||

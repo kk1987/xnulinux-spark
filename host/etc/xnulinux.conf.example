@@ -1,18 +1,11 @@
 # Example /etc/xnulinux.conf, as used on an RTX Spark N1X laptop (20 cores, 128 GB). Started by xnulinux.service.
-# Memory mode auto-selects from /proc/cmdline:
-# - Primary GRUB entry ("Arch Linux (xnulinux)", movablecore=48G): dynamic DRAM from ZONE_MOVABLE (carve_mb=0).
-#   Linux gets full ~121 GiB when macOS is stopped; starting macOS allocates RAM_MB dynamically and returns 100%
-#   on stop. Adjust RAM_MB (e.g. 16384, 24576, 32768) and run `sudo systemctl restart xnulinux` without rebooting.
-# - Fallback GRUB entry ("Arch Linux (xnulinux, static 16G carve-out)", mem=113350M): legacy 16 GiB static carve-out.
+# Memory: guest DRAM comes from ZONE_MOVABLE (kernel command line movablecore=48G, carve_mb=0). Linux has all of its
+# ~121 GiB while macOS is stopped; starting macOS allocates RAM_MB and stopping it gives all of it back. Change RAM_MB
+# (e.g. 16384, 24576, 32768) and run `sudo systemctl restart xnulinux`, no reboot needed.
 # CPUs: 8 X925 (cpu5-9,15-17) + 6 A725 (cpu10-14,4), monitor on cpu3; ecpus=0x3f00 marks XNU CPUs 8-13 as E-cores.
 # Changing cpu_list needs `rmmod fki` (the boot script reloads fki.ko only when the module changed).
-if grep -qw 'mem=113350M' /proc/cmdline; then
-  FKI_ARGS="carve_base=0x1C44C00000 carve_mb=16380 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3"
-  RAM_MB=16124
-else
-  FKI_ARGS="carve_base=0 carve_mb=0 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3"
-  RAM_MB=24576
-fi
+FKI_ARGS="carve_base=0 carve_mb=0 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3"
+RAM_MB=24576
 CPUS=14
 GPU=auto
 GPU_MODEL="NVIDIA RTX Spark N1X"	# System Information's GPU name (default: nvidia-smi's, "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)")
@@ -26,6 +19,13 @@ DISK=/var/lib/xnulinux/mac.img
 MAC_CONF=/var/lib/xnulinux/mac.conf
 KEYSTORE=/var/lib/xnulinux/xnu-keystore.bin
 NVRAM=/var/lib/xnulinux/xnu-nvram.bin
-# Static trust cache: macOS 27.2's plus our own platform binaries (scripts/add-trustcache.py; USB/IP client)
-TRUSTCACHE=xnu/trustcache-local.bin
 XNU_ARGS="$XNU_ARGS fb_max_width=3840 fb_max_height=2400"	# room for the largest HiDPI timing (3840x2400, 37 MB): System Settings switches to it in place
+# A/B macOS slots (docs/ab-upgrade.md in the patched tree). The booted slot's entry in SLOTS_CONF gives the kernel
+# collection and the static trust cache (/lib/firmware/xnu/slots/<SLOT>/), so IMAGE and TRUSTCACHE are not set here.
+# Every slot gets the cdhashes listed in /etc/xnulinux/local-cdhashes.txt (xnu-apfs, the USB/IP helper).
+SLOTS_CONF=/var/lib/xnulinux/slots.conf
+# For xnulinux-upgrade, -mkimage, -powerwash and -export (scripts/xnulinux_host.py)
+GUEST_SSH=root@192.168.77.77	# the running guest
+IPSW_CACHE=/var/cache/xnulinux/ipsw	# about 30 GB per macOS build
+#BUILD_IMAGE=xnulinux-build	# optional: build slot kernel collections in this Docker image ...
+#BUILD_HOME=/srv/xnulinux-build/home	# ... whose home (~/w/dvm) is this directory
