@@ -1,0 +1,11 @@
+[Unit]
+Description=xnulinux KDE <-> macOS bidirectional screen brightness bridge
+After=graphical-session.target plasma-powerdevil.service
+
+[Service]
+ExecStart=%h/.local/bin/xnu-brightnessd
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
