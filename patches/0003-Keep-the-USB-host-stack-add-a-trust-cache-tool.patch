@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 5 Dec 2026 21:54:55 -0800
-Subject: [PATCH 03/79] Keep the USB host stack; add a trust cache tool
+Subject: [PATCH 03/85] Keep the USB host stack; add a trust cache tool
 
 Keep AppleUSBUserHCI and what a device on it needs (hubs, composite
 devices, iOS devices, CDC NCM/ECM and the iPhone Ethernet driver) in
@@ -67,7 +67,7 @@ index 0000000..e516d69
 +open(sys.argv[2], 'wb').write(out)
 +print(f'{sys.argv[2]}: {len(entries)} entries ({added} added)')
 diff --git a/scripts/apple-kc/keep.txt b/scripts/apple-kc/keep.txt
-index dca6f82..f7a367b 100644
+index f5a3ddb..326f726 100644
 --- a/scripts/apple-kc/keep.txt
 +++ b/scripts/apple-kc/keep.txt
 @@ -37,3 +37,13 @@ com.apple.iokit.IOAVFamily

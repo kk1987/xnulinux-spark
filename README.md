@@ -14,7 +14,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 - **Brightness.** macOS's brightness sliders (Control Center, System Settings) and KDE's move the laptop's backlight and follow each other.
 - **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Ctrl+Alt+arrows still reach KWin's Overview and desktop switching in fullscreen. Four-finger swipes do Mission Control and Spaces.
 - **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts. The host's temperature and power sensors show up as Apple silicon's HID sensors, which some apps (3DMark's launcher) refuse to start without.
-- **USB passthrough.** USB devices plugged into the laptop are passed through over USB/IP to a user-mode USB host controller in macOS. The service as shipped takes iPhones and iPads, so Xcode can talk to the device. Other devices need their IDs added and a macOS driver that the kernel collection has or that runs in user space.
+- **USB passthrough.** USB devices plugged into the laptop are passed through over USB/IP to a user-mode USB host controller in macOS: iPhones and iPads for Xcode, USB disks and card readers, cameras, audio. A menu bar item in macOS sets, per device, always, never or the default, and the default can be to pass a device through when macOS has the focus as it's plugged in.
 - **Camera.** The laptop's webcam shows up in macOS as "xnulinux Camera" for FaceTime and Photo Booth, streamed from the host only while something captures. The camera extension needs an Apple developer signature.
 - **macOS updates without a Mac.** Two macOS installs on one disk (A/B slots): a new macOS build goes into the inactive slot from the running guest and boots on trial, with automatic rollback. New disks, factory reset and moving an install to another host work from Linux too. I run macOS 27.3; 27.2.1 still works.
 - **Clipboard and files.** Text and images copy both ways, and host directories you list are shared into macOS.
@@ -24,17 +24,17 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 
 - **RTX Spark (N1X)**: tested on one laptop, an HP OmniBook X 14 (20 cores, 128 GB), running Arch Linux ARM with Omarchy's `linux-omarchy` 7.3 kernel and KDE Plasma 6 on Wayland.
 - **DGX Spark (GB10)**: presumed to work. It's the same SoC family and upstream runs on it, but I haven't tried.
-- Anything else: no idea. Some patches assume this SoC's CPU topology (patch 0010), and the touchpad and function keys are this laptop's.
+- Anything else: no idea. The touchpad, touchscreen and function keys are this laptop's.
 
 ## What's where
 
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 68 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 85 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing exports, KDE gestures, a driver for the HP function keys. |
-| [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper. |
-| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 4 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
+| [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper and its menu bar item. |
+| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 7 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
 
 There are no Apple binaries here. You need your own macOS IPSW, kernel collection and system disk, built with upstream's scripts.
 

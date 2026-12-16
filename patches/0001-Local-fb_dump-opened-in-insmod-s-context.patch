@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Wed, 25 Nov 2026 23:10:56 -0800
-Subject: [PATCH 01/79] Local: fb_dump opened in insmod's context
+Subject: [PATCH 01/85] Local: fb_dump opened in insmod's context
 
 The frame-buffer dump's file is opened by the loading task, not the
 dump thread: a kernel thread started after switch_root resolves paths
@@ -15,10 +15,10 @@ Claude-Session: https://claude.ai/code/session_017ure7SBSDDTCrDQWes6TwU
  1 file changed, 11 insertions(+), 4 deletions(-)
 
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 38ad9cc..1ae569a 100644
+index 716f87e..1c5fdaa 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -1773,14 +1773,16 @@ static int fb_mode_asked(unsigned int v[3])
+@@ -1798,14 +1798,16 @@ static int fb_mode_asked(unsigned int v[3])
   * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
  struct fb_tail { u64_t seq; unsigned int width, height; };
  static void *fb_thread;
@@ -37,7 +37,7 @@ index 38ad9cc..1ae569a 100644
  	while (!fki_thread_should_stop()) {
  		unsigned int asked[3], width, height;
  
-@@ -2393,8 +2395,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2418,8 +2420,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			monitor_cpu = host_cpu;
  		if (xnu_dbg && monitor_cpu >= 0)
  			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");

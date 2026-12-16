@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 15 Dec 2026 10:21:10 -0800
+Subject: [PATCH 58/85] xnulinux-boot: Reuse modules built for the running
+ kernel
+
+When a kernel update replaces the running kernel's build tree before
+the reboot, the start had no Module.symvers and stopped, though the
+fki.ko and xnu.ko in the tree had been built for the kernel that is
+still running. Use them when modinfo shows that vermagic; leave a
+running fki (built in, or loaded at boot) as it is when only xnu.ko
+matches. Without either, the start still fails, now saying so.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7T8LCSPnxBYTov7pzo
+---
+ docs/hosted-service.md              |  4 ++--
+ scripts/xnulinux-boot.sh            | 29 +++++++++++++++++++++++------
+ tests/scripts/xnulinux-boot.test.sh |  8 +++++++-
+ 3 files changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/docs/hosted-service.md b/docs/hosted-service.md
+index 15531fc..5c64279 100644
+--- a/docs/hosted-service.md
++++ b/docs/hosted-service.md
+@@ -26,7 +26,7 @@ None of it is Apple's, and every artifact comes with its source.
+ | Artifact | From | License | Notes |
+ |---|---|---|---|
+ | `fki.ko` | `fki-ko/` | GPL-2.0-only | the foreign kernel interface: CPUs, memory carve-out, faults, IPIs, host calls |
+-| `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates). Do not ship it prebuilt inside a kernel package |
++| `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates; a host without the kernel's headers reuses the `fki.ko` and `xnu.ko` in the tree when `modinfo` shows they were built for the running kernel). Do not ship it prebuilt inside a kernel package |
+ | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
+ | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+ | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
+@@ -161,4 +161,4 @@ Apple's installer (`tart` or another Virtualization.framework installer).
+ | Changing the user's password | `sysadminctl -newPassword` fails (`Failed. (-14483)`) and the old password keeps working: `opendirectoryd` cannot add or update the SEP credential (`Access token exists and is already bound`), so the default password cannot be changed yet (#167). The keystore's fresh-at-boot state may be the reason but is unconfirmed |
+ | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
+ | Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
+-| `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |
++| `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host, or modules built earlier for the same kernel (`xnulinux-boot.sh` reuses those; a kernel update needs a rebuild). Package it as DKMS |
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index cd4d44c..382a45e 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -80,13 +80,30 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
+ # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
+ # driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
+ # built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
+-# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
+-FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+-if [ -n "$FKI_BUILTIN" ]; then
+-  build xnu-ko
++# with the kernel's symbols.
++# Without the running kernel's build tree (its package replaced by an update before the reboot) the modules already in
++# the tree are used when modinfo shows they were built for this kernel. fki may then also be the one running (built in,
++# or loaded at boot), which is left as it is: FKI_BUILTIN skips the fki.ko load below.
++KVER=$(uname -r)
++if [ -f "$K/Module.symvers" ]; then
++  FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
++  if [ -n "$FKI_BUILTIN" ]; then
++    build xnu-ko
++  else
++    build fki-ko
++    build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
++  fi
+ else
+-  build fki-ko
+-  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
++  # (a module never built is not there: no version, not an error)
++  XNU_VER=$(modinfo -F vermagic xnu-ko/xnu.ko 2>/dev/null | awk '{print $1}' || true)
++  FKI_VER=$(modinfo -F vermagic fki-ko/fki.ko 2>/dev/null | awk '{print $1}' || true)
++  if [ "$XNU_VER" = "$KVER" ] && { [ "$FKI_VER" = "$KVER" ] || [ -d /sys/module/fki ]; }; then
++    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers); using the modules built earlier for $KVER" >&2
++    if [ "$FKI_VER" = "$KVER" ]; then FKI_BUILTIN=; else FKI_BUILTIN=1; fi
++  else
++    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers) to build fki.ko and xnu.ko, and none built for $KVER" >&2
++    exit 1
++  fi
+ fi
+ # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
+ # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
+diff --git a/tests/scripts/xnulinux-boot.test.sh b/tests/scripts/xnulinux-boot.test.sh
+index f8b98d6..a824963 100755
+--- a/tests/scripts/xnulinux-boot.test.sh
++++ b/tests/scripts/xnulinux-boot.test.sh
+@@ -29,6 +29,8 @@ stub make <<'EOF'
+ for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
+ EOF
+ stub modinfo <<'EOF'
++case " $* " in *" vermagic "*)	# prebuilt: the modules in the tree were built for the running kernel
++  [ ! -e "$T/prebuilt" ] || echo "$(uname -r) SMP preempt mod_unload aarch64"; exit 0;; esac
+ [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
+ EOF
+ stub nproc <<'EOF'
+@@ -123,7 +125,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
+   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
+   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
+   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
+-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled"; echo "${1:-run}" > "$T/scenario"
++  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled" "$T/prebuilt"; echo "${1:-run}" > "$T/scenario"
+   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
+ }
+ boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
+@@ -246,6 +248,10 @@ host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
+ check 'no Module.symvers: the start fails before any build, saying which file' \
+   [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
+ 
++host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; : > "$T/prebuilt"; boot; s=$?; boot stop
++check '... but with fki.ko and xnu.ko built earlier for the running kernel: the start reuses them, building nothing' \
++  [ $s = 0 -a "$(grep -c '^make ' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 01 ]
++
+ # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
+ FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
+ check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 16:34:20 -0800
+Subject: [PATCH 48/85] xnu-m2v: let XNU_CPU_METAL_UNCONTAINED=1 drop m2v
+ containment
+
+metal2vulkan's default policy (UNTRUSTED) contains every access a
+shader makes: each argument-buffer pointer load gets bounds checks and
+a resident-miss report branch. On Steel Nomad's volumetric fog kernels
+(33M threads, every resource through argument buffers) that is about
+half their GPU time. With the variable set, the bridge asks for
+ContainmentPolicy::UnsafeOff and GuestIsolation::Off: a frame drops
+from ~230 ms to ~124 ms of GPU time. The default is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+---
+ gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
+index 5eb27f2..40c0d84 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
++++ b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
+@@ -379,6 +379,12 @@ pub extern "C" fn xm2v_device_open_direct(
+             }
+         }
+         let mut opts = DeviceOptions::default();
++        // Diagnostics: XNU_CPU_METAL_UNCONTAINED=1 drops metal2vulkan's per-access containment
++        // checks and guest isolation, to measure what they cost.
++        if std::env::var_os("XNU_CPU_METAL_UNCONTAINED").is_some_and(|v| v == "1") {
++            opts.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
++            opts.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
++        }
+         if let Some(loader) = cstr_opt(loader_path) {
+             opts.loader = Some(PathBuf::from(loader));
+         }

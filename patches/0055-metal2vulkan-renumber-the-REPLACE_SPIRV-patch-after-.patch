@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 19:10:16 -0800
+Subject: [PATCH 55/85] metal2vulkan: renumber the REPLACE_SPIRV patch after
+ 0010
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+---
+ ...spirv-diagnostic.patch => 0011-replace-spirv-diagnostic.patch} | 0
+ 1 file changed, 0 insertions(+), 0 deletions(-)
+ rename gpu/xnu-cpu-metal/patches/metal2vulkan/{0010-replace-spirv-diagnostic.patch => 0011-replace-spirv-diagnostic.patch} (100%)
+
+diff --git a/gpu/xnu-cpu-metal/patches/metal2vulkan/0010-replace-spirv-diagnostic.patch b/gpu/xnu-cpu-metal/patches/metal2vulkan/0011-replace-spirv-diagnostic.patch
+similarity index 100%
+rename from gpu/xnu-cpu-metal/patches/metal2vulkan/0010-replace-spirv-diagnostic.patch
+rename to gpu/xnu-cpu-metal/patches/metal2vulkan/0011-replace-spirv-diagnostic.patch

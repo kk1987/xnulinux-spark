@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 16 Dec 2026 13:53:42 -0800
+Subject: [PATCH 6/7] darwin: Hide UAS alternate settings from macOS
+
+UAS on SuperSpeed needs bulk streams, which USB/IP cannot carry. A USB
+to SATA bridge passed through to macOS got IOUSBMassStorageUASDriver,
+whose first command never completed, and no disk. Rewrite UAS interface
+descriptors in configuration descriptor replies to vendor-specific
+class, subclass and protocol: macOS finds the UAS setting by subclass
+and protocol, so the class alone is not enough. The length stays the
+same, so partial reads stay consistent. The mass storage driver then
+uses the Bulk-Only setting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7UBUjktC46B1wWNxzb
+---
+ descriptor_filter.go      | 48 +++++++++++++++++++++++++++++++
+ descriptor_filter_test.go | 60 +++++++++++++++++++++++++++++++++++++++
+ endpoint_darwin.go        | 18 ++++++++----
+ 3 files changed, 120 insertions(+), 6 deletions(-)
+ create mode 100644 descriptor_filter.go
+ create mode 100644 descriptor_filter_test.go
+
+diff --git a/descriptor_filter.go b/descriptor_filter.go
+new file mode 100644
+index 0000000..33f46ff
+--- /dev/null
++++ b/descriptor_filter.go
+@@ -0,0 +1,48 @@
++package usbip
++
++const (
++	usbDescriptorTypeConfiguration     = 2
++	usbDescriptorTypeInterface         = 4
++	usbDescriptorTypeOtherSpeedConfig  = 7
++	usbClassMassStorage                = 0x08
++	usbMassStorageProtocolUAS          = 0x62
++	usbClassVendorSpecific             = 0xff
++	usbRequestGetDescriptor            = 6
++	usbRequestTypeStandardDeviceToHost = 0x80
++)
++
++// isConfigDescriptorRequest reports whether setup is a standard GET_DESCRIPTOR for a configuration descriptor, whose
++// reply hideUASAltSettings may need to rewrite.
++func isConfigDescriptorRequest(setup [8]byte) bool {
++	return setup[0] == usbRequestTypeStandardDeviceToHost && setup[1] == usbRequestGetDescriptor &&
++		(setup[3] == usbDescriptorTypeConfiguration || setup[3] == usbDescriptorTypeOtherSpeedConfig)
++}
++
++// hideUASAltSettings rewrites, in place, every USB Attached SCSI interface descriptor of a configuration descriptor
++// (whole or the first bytes of it) to vendor-specific class, subclass and protocol. UAS on SuperSpeed needs bulk
++// streams, which USB/IP cannot carry: a host that picks the UAS alternate setting gets no answer to its first command
++// and resets the device. Hidden, the host's mass storage driver uses the device's Bulk-Only alternate setting. The
++// length of the descriptor does not change, so a host that reads its first 9 bytes for wTotalLength sees a consistent
++// reply.
++func hideUASAltSettings(buf []byte) bool {
++	if len(buf) < 2 || (buf[1] != usbDescriptorTypeConfiguration && buf[1] != usbDescriptorTypeOtherSpeedConfig) {
++		return false
++	}
++	changed := false
++	for offset := 0; offset+2 <= len(buf); {
++		length := int(buf[offset])
++		if length < 2 {
++			break
++		}
++		if buf[offset+1] == usbDescriptorTypeInterface && length >= 9 && offset+8 <= len(buf) &&
++			buf[offset+5] == usbClassMassStorage && buf[offset+7] == usbMassStorageProtocolUAS {
++			// macOS's IOUSBMassStorageDriver finds the UAS setting by subclass and protocol alone, so all three go
++			buf[offset+5] = usbClassVendorSpecific
++			buf[offset+6] = usbClassVendorSpecific
++			buf[offset+7] = usbClassVendorSpecific
++			changed = true
++		}
++		offset += length
++	}
++	return changed
++}
+diff --git a/descriptor_filter_test.go b/descriptor_filter_test.go
+new file mode 100644
+index 0000000..1d700fe
+--- /dev/null
++++ b/descriptor_filter_test.go
+@@ -0,0 +1,60 @@
++package usbip
++
++import "testing"
++
++// The configuration descriptor of a USB to SATA/PCIe bridge: Bulk-Only at alternate setting 0, UAS at 1.
++var uasBridgeConfig = []byte{
++	0x09, 0x02, 0x79, 0x00, 0x01, 0x01, 0x00, 0xc0, 0x00,
++	0x09, 0x04, 0x00, 0x00, 0x02, 0x08, 0x06, 0x50, 0x00,
++	0x07, 0x05, 0x81, 0x02, 0x00, 0x04, 0x00,
++	0x06, 0x30, 0x0f, 0x00, 0x00, 0x00,
++	0x07, 0x05, 0x02, 0x02, 0x00, 0x04, 0x00,
++	0x06, 0x30, 0x0f, 0x00, 0x00, 0x00,
++	0x09, 0x04, 0x00, 0x01, 0x04, 0x08, 0x06, 0x62, 0x00,
++	0x07, 0x05, 0x01, 0x02, 0x00, 0x04, 0x00,
++	0x06, 0x30, 0x00, 0x00, 0x00, 0x00,
++	0x04, 0x24, 0x04, 0x00,
++}
++
++func TestHideUASAltSettings(t *testing.T) {
++	buf := append([]byte(nil), uasBridgeConfig...)
++	if !hideUASAltSettings(buf) {
++		t.Fatal("UAS alternate setting not found")
++	}
++	if buf[14] != usbClassMassStorage {
++		t.Fatalf("Bulk-Only interface class changed to %#x", buf[14])
++	}
++	for i := 49; i <= 51; i++ {
++		if buf[i] != usbClassVendorSpecific {
++			t.Fatalf("UAS interface byte %d is %#x, want %#x", i, buf[i], usbClassVendorSpecific)
++		}
++	}
++	for i := range buf {
++		if (i < 49 || i > 51) && buf[i] != uasBridgeConfig[i] {
++			t.Fatalf("byte %d changed", i)
++		}
++	}
++}
++
++func TestHideUASAltSettingsPartial(t *testing.T) {
++	for n := 0; n <= len(uasBridgeConfig); n++ {
++		buf := append([]byte(nil), uasBridgeConfig[:n]...)
++		got := hideUASAltSettings(buf)
++		if want := n >= 52; got != want {
++			t.Fatalf("first %d bytes: changed %v, want %v", n, got, want)
++		}
++	}
++}
++
++func TestHideUASAltSettingsIgnoresOthers(t *testing.T) {
++	device := []byte{0x12, 0x01, 0x20, 0x03, 0x00, 0x00, 0x00, 0x09}
++	if hideUASAltSettings(device) {
++		t.Fatal("rewrote a device descriptor")
++	}
++	if isConfigDescriptorRequest([8]byte{0x80, 6, 0, 1, 0, 0, 0x12, 0}) {
++		t.Fatal("device descriptor request taken for a configuration request")
++	}
++	if !isConfigDescriptorRequest([8]byte{0x80, 6, 0, 2, 0, 0, 9, 0}) {
++		t.Fatal("configuration descriptor request not recognized")
++	}
++}
+diff --git a/endpoint_darwin.go b/endpoint_darwin.go
+index c66f379..7fa9568 100644
+--- a/endpoint_darwin.go
++++ b/endpoint_darwin.go
+@@ -46,6 +46,8 @@ type pendingTransfer struct {
+ 	requestLen  int
+ 	bufferPtr   unsafe.Pointer
+ 	noResponse  bool
++	// configuration descriptor reply: hide UAS alternate settings (hideUASAltSettings)
++	configDescriptor bool
+ }
+ 
+ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, speed uint32, interval int32, key darwinEndpointKey) *darwinEndpoint {
+@@ -283,6 +285,9 @@ func (p *pendingTransfer) accept(response SubmitResponse) (int32, int, error) {
+ 			ScatterIsoResponse(dst, response.Buffer[:copyLength], response.IsoPackets)
+ 		} else {
+ 			copy(dst[:copyLength], response.Buffer[:copyLength])
++			if p.configDescriptor {
++				hideUASAltSettings(dst[:copyLength])
++			}
+ 		}
+ 	}
+ 	return response.Status, actualLength, nil
+@@ -393,12 +398,13 @@ func (e *darwinEndpoint) startControlDataTransfer(transfer darwinCITransfer, mes
+ 		return nil
+ 	}
+ 	return &pendingTransfer{
+-		transaction: transaction,
+-		transfer:    transfer,
+-		direction:   direction,
+-		requestLen:  length,
+-		bufferPtr:   message.bufferPointer(),
+-		noResponse:  noResponse,
++		transaction:      transaction,
++		transfer:         transfer,
++		direction:        direction,
++		requestLen:       length,
++		bufferPtr:        message.bufferPointer(),
++		noResponse:       noResponse,
++		configDescriptor: direction == USBIPDirIn && isConfigDescriptorRequest(setup),
+ 	}
+ }
+ 

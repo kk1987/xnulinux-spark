@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 00:30:58 -0800
+Subject: [PATCH 37/85] feat(kexts): host hwmon sensors as Apple silicon HID
+ sensor services
+
+macOS apps read an Apple silicon Mac's sensors as IOHIDEventServices:
+temperatures on page 0xff00 usage 5, PMU currents and voltages on
+page 0xff08 usages 2 and 3. The hosted system had none, so
+IOHIDEventSystemClientCopyServices() returned NULL for them, and
+3DMark's launcher, which force-unwraps the result, trapped as soon as
+a test started.
+
+- fki-ko/fki_sensors.c: find the temperatures, voltages and currents
+  of /sys/class/hwmon at load, keep their readings in a cache that a
+  kworker refreshes when a read finds it older than a second, and
+  serve it with fki_sensor_read() from atomic context.
+- LINUX64_CALL_SENSORS_READ (835), xnu-patches/0030 and xnu.ko copy
+  up to 24 sensors to the guest.
+- kexts/XnuSensors publishes one IOHIDEventService per host sensor,
+  named after it ("nvme Composite"), whose copyEvent() answers with a
+  temperature event or a power event of the power type a Mac's PMU
+  sensors carry (1 current, 2 voltage). The IOHIDEvent stub header
+  declares IOHIDFamily's two exported factories it uses.
+
+Vtable slot 16 (OSMetaClassBase's third reserved slot in the SDK) is
+ignored in the vtable check, as XnuInput's is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fki-ko/Makefile                        |   2 +-
+ fki-ko/fki.h                           |  16 ++
+ fki-ko/fki_common.c                    |   2 +
+ fki-ko/fki_internal.h                  |   2 +
+ fki-ko/fki_sensors.c                   | 161 ++++++++++++++++++
+ kexts/XnuSensors/XnuSensors.cpp        | 225 +++++++++++++++++++++++++
+ kexts/XnuSensors/XnuSensors.json       |  32 ++++
+ kexts/include/IOKit/hid/IOHIDEvent.h   |  12 +-
+ xnu-ko/test/test.c                     |  42 +++++
+ xnu-ko/xnu_main.c                      |  24 +++
+ xnu-patches/0030-linux64-sensors.patch |  26 +++
+ xnu-patches/include/linux64_abi.h      |  21 +++
+ 12 files changed, 562 insertions(+), 3 deletions(-)
+ create mode 100644 fki-ko/fki_sensors.c
+ create mode 100644 kexts/XnuSensors/XnuSensors.cpp
+ create mode 100644 kexts/XnuSensors/XnuSensors.json
+ create mode 100644 xnu-patches/0030-linux64-sensors.patch
+
+diff --git a/fki-ko/Makefile b/fki-ko/Makefile
+index 3826c6a..30911c9 100644
+--- a/fki-ko/Makefile
++++ b/fki-ko/Makefile
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-m += fki.o
+-fki-y := fki_common.o fki_hostcall.o fki_chan.o fki_fb.o fki_power.o
++fki-y := fki_common.o fki_hostcall.o fki_chan.o fki_fb.o fki_power.o fki_sensors.o
+ fki-$(CONFIG_ARM64) += fki_arm64.o
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index 427e595..5482f9b 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -380,6 +380,22 @@ struct fki_power_info {
+ };
+ long fki_power_read(struct fki_power_info *out);
+ 
++/*
++ * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages and currents, found at load.
++ * fki_sensor_read() copies sensor index's latest reading (0), or says there is no such sensor (-ENOENT, also past
++ * the last one). value is INT_MIN while the sensor cannot be read. Safe from atomic foreign context.
++ */
++#define FKI_SENSOR_TEMP     1	/* value in millidegrees Celsius */
++#define FKI_SENSOR_VOLTAGE  2	/* value in millivolts */
++#define FKI_SENSOR_CURRENT  3	/* value in milliamperes */
++#define FKI_SENSORS_MAX     24
++struct fki_sensor {
++	unsigned int kind;
++	int value;
++	char name[40];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
++};
++long fki_sensor_read(unsigned int index, struct fki_sensor *out);
++
+ /*
+  * Host suspend/resume (s2idle) coordination:
+  * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index 91922e0..34fdfe4 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -1178,6 +1178,7 @@ static int __init fki_init(void)
+ 	if (err)
+ 		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
+ 	fki_power_init();
++	fki_sensors_init();
+ 	err = misc_register(&fki_input_dev);
+ 	if (err) {
+ 		fki_input_dev.this_device = NULL;
+@@ -1209,6 +1210,7 @@ static void __exit fki_exit(void)
+ 		misc_deregister(&fki_input_dev);
+ 		fki_input_dev.this_device = NULL;
+ 	}
++	fki_sensors_exit();
+ 	fki_power_exit();
+ 	fki_fb_exit();
+ 	fki_hostcall_exit();
+diff --git a/fki-ko/fki_internal.h b/fki-ko/fki_internal.h
+index dc2bf60..43c6b1d 100644
+--- a/fki-ko/fki_internal.h
++++ b/fki-ko/fki_internal.h
+@@ -27,5 +27,7 @@ int fki_fb_init(void);
+ void fki_fb_exit(void);
+ int fki_power_init(void);
+ void fki_power_exit(void);
++int fki_sensors_init(void);
++void fki_sensors_exit(void);
+ 
+ #endif
+diff --git a/fki-ko/fki_sensors.c b/fki-ko/fki_sensors.c
+new file mode 100644
+index 0000000..7bbb889
+--- /dev/null
++++ b/fki-ko/fki_sensors.c
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Host hardware-monitoring sensors for the foreign kernel (fki.h): the temperatures, voltages and currents of Linux's
++ * hwmon devices, as /sys/class/hwmon shows them.
++ *
++ * hwmon has no in-kernel reader API, so its sysfs attributes are read as files: the sensors are found once at module
++ * load (hwmonN/{name, tempM_input, inM_input, currM_input} and their _label), and a kworker reads their values into a
++ * cache under a spinlock. fki_sensor_read() serves that cache from XNU's atomic upcall context and schedules a refresh
++ * when it is older than a second, so the host reads its sensors only while the guest asks for them.
++ */
++#include "fki.h"
++#include "fki_internal.h"
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/limits.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/workqueue.h>
++
++#define FKI_HWMON_DEVICES 32	/* hwmon0..hwmon31 are looked at; the numbers can have gaps */
++#define FKI_HWMON_CHANNELS 16	/* channels of one kind per device */
++
++struct fki_sensor_src {
++	char path[64];		/* the _input attribute */
++	unsigned int kind;
++};
++
++static struct fki_sensor_src fki_sensor_srcs[FKI_SENSORS_MAX];
++static unsigned int fki_sensor_count;
++static DEFINE_SPINLOCK(fki_sensor_lock);
++static struct fki_sensor fki_sensor_cache[FKI_SENSORS_MAX];
++static unsigned long fki_sensor_jiffies;
++
++/* path's contents without the trailing newline: its length, or a negative errno */
++static long fki_sysfs_read(const char *path, char *buf, size_t size)
++{
++	struct file *f = filp_open(path, O_RDONLY, 0);
++	loff_t pos = 0;
++	ssize_t n;
++
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++	n = kernel_read(f, buf, size - 1, &pos);
++	filp_close(f, NULL);
++	if (n < 0)
++		return n;
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' '))
++		n--;
++	buf[n] = 0;
++	return n;
++}
++
++static long fki_sysfs_int(const char *path, int *out)
++{
++	char buf[24];
++	long n = fki_sysfs_read(path, buf, sizeof(buf));
++
++	if (n < 0)
++		return n;
++	return kstrtoint(buf, 10, out);
++}
++
++static void fki_sensors_find(void)
++{
++	static const struct { const char *prefix; unsigned int first, kind; } kinds[] = {
++		{ "temp", 1, FKI_SENSOR_TEMP },
++		{ "in", 0, FKI_SENSOR_VOLTAGE },
++		{ "curr", 1, FKI_SENSOR_CURRENT },
++	};
++	char path[64], dev[24], label[24];
++	unsigned int h, k, c;
++	int v;
++
++	for (h = 0; h < FKI_HWMON_DEVICES; h++) {
++		snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/name", h);
++		if (fki_sysfs_read(path, dev, sizeof(dev)) < 0)
++			continue;
++		for (k = 0; k < ARRAY_SIZE(kinds); k++)
++			for (c = kinds[k].first; c < kinds[k].first + FKI_HWMON_CHANNELS; c++) {
++				struct fki_sensor_src *s = &fki_sensor_srcs[fki_sensor_count];
++				struct fki_sensor *e = &fki_sensor_cache[fki_sensor_count];
++
++				snprintf(s->path, sizeof(s->path), "/sys/class/hwmon/hwmon%u/%s%u_input", h, kinds[k].prefix, c);
++				if (fki_sysfs_int(s->path, &v) < 0)
++					continue;
++				if (fki_sensor_count == FKI_SENSORS_MAX) {
++					pr_warn("fki: more than %d host sensors: hwmon%u/%s%u and later ones left out\n",
++						FKI_SENSORS_MAX, h, kinds[k].prefix, c);
++					return;
++				}
++				snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/%s%u_label", h, kinds[k].prefix, c);
++				if (fki_sysfs_read(path, label, sizeof(label)) <= 0)
++					snprintf(label, sizeof(label), "%s%u", kinds[k].prefix, c);
++				s->kind = kinds[k].kind;
++				e->kind = kinds[k].kind;
++				e->value = v;
++				snprintf(e->name, sizeof(e->name), "%s %s", dev, label);
++				fki_sensor_count++;
++			}
++	}
++}
++
++static void fki_sensors_work_fn(struct work_struct *work)
++{
++	int values[FKI_SENSORS_MAX];
++	unsigned long flags;
++	unsigned int i;
++
++	(void)work;
++	for (i = 0; i < fki_sensor_count; i++)
++		if (fki_sysfs_int(fki_sensor_srcs[i].path, &values[i]) < 0)
++			values[i] = INT_MIN;	/* gone (the device was unbound): the guest reports no reading */
++	spin_lock_irqsave(&fki_sensor_lock, flags);
++	for (i = 0; i < fki_sensor_count; i++)
++		fki_sensor_cache[i].value = values[i];
++	fki_sensor_jiffies = jiffies;
++	spin_unlock_irqrestore(&fki_sensor_lock, flags);
++}
++
++static DECLARE_WORK(fki_sensors_work, fki_sensors_work_fn);
++
++long fki_sensor_read(unsigned int index, struct fki_sensor *out)
++{
++	unsigned long flags;
++	bool stale;
++
++	if (!out)
++		return -EINVAL;
++	if (index >= fki_sensor_count)
++		return -ENOENT;
++	spin_lock_irqsave(&fki_sensor_lock, flags);
++	*out = fki_sensor_cache[index];
++	stale = time_after(jiffies, fki_sensor_jiffies + HZ);
++	spin_unlock_irqrestore(&fki_sensor_lock, flags);
++	if (stale)
++		schedule_work(&fki_sensors_work);
++	return 0;
++}
++EXPORT_SYMBOL(fki_sensor_read);
++
++int fki_sensors_init(void)
++{
++	unsigned int t = 0, v = 0, c = 0, i;
++
++	fki_sensors_find();
++	fki_sensor_jiffies = jiffies;
++	for (i = 0; i < fki_sensor_count; i++) {
++		t += fki_sensor_cache[i].kind == FKI_SENSOR_TEMP;
++		v += fki_sensor_cache[i].kind == FKI_SENSOR_VOLTAGE;
++		c += fki_sensor_cache[i].kind == FKI_SENSOR_CURRENT;
++	}
++	pr_info("fki: %u host sensors from hwmon (%u temperatures, %u voltages, %u currents)\n", fki_sensor_count, t, v, c);
++	return 0;
++}
++
++void fki_sensors_exit(void)
++{
++	cancel_work_sync(&fki_sensors_work);
++}
+diff --git a/kexts/XnuSensors/XnuSensors.cpp b/kexts/XnuSensors/XnuSensors.cpp
+new file mode 100644
+index 0000000..51fc5bc
+--- /dev/null
++++ b/kexts/XnuSensors/XnuSensors.cpp
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// XnuSensors: the Linux host's hardware-monitoring sensors (hwmon temperatures, voltages and currents, fki_sensors.c)
++// as the HID sensor services an Apple silicon Mac has, so what reads a Mac's sensors reads the host's.
++//
++// On an Apple silicon Mac, AppleSMCKeysEndpoint publishes the SMC's sensors as IOHIDEventServices that hidd lists to
++// IOHIDEventSystemClient: temperatures on the Apple vendor page (0xff00, usage 5, temperature events) and the PMU's
++// currents and voltages on page 0xff08 (usages 2 and 3, power events of power type 1 and 2). Apps find them by those
++// usage pairs; with none at all, IOHIDEventSystemClientCopyServices() returns NULL, which some (3DMark's launcher)
++// do not expect. Each host sensor here is one such service, named after the host's sensor ("nvme Composite"), and
++// answers copyEvent() with its latest reading, read through linux64_sensors_read() at most twice a second.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/hid/IOHIDEvent.h>
++#include <IOKit/hid/IOHIDEventServiceKeys.h>
++#include <IOKit/hidevent/IOHIDEventService.h>
++#include <kern/clock.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSString.h>
++
++namespace {
++
++constexpr uint32_t kSensorTemp = 1, kSensorVoltage = 2, kSensorCurrent = 3;	// linux64_abi.h's LINUX64_SENSOR_*
++constexpr int32_t kSensorNone = INT32_MIN;
++constexpr unsigned kSensorsMax = 24;
++constexpr uint64_t kRefreshNs = 500000000ULL;
++
++constexpr uint32_t kPageAppleVendor = 0xff00, kUsageTemperatureSensor = 5;
++constexpr uint32_t kPagePowerSensor = 0xff08, kUsageCurrentSensor = 2, kUsageVoltageSensor = 3;
++constexpr IOHIDEventType kEventTypeTemperature = 15, kEventTypePower = 25;
++constexpr uint32_t kPowerTypeCurrent = 1, kPowerTypeVoltage = 2;	// what a Mac's PMU sensors' events carry
++
++struct HostSensor {
++  uint32_t kind;
++  int32_t value;
++  char name[40];
++};
++
++struct HostSensors {
++  uint32_t count;
++  uint32_t reserved;
++  HostSensor s[kSensorsMax];
++  int64_t result;
++};
++static_assert(sizeof(HostSensors) == 8 + kSensorsMax * 48 + 8, "struct linux64_sensors_info");
++
++IOFixed milliToFixed(int32_t v) { return static_cast<IOFixed>(static_cast<int64_t>(v) * 65536 / 1000); }
++
++}  // namespace
++
++extern "C" long linux64_sensors_read(HostSensors *out);
++
++class XnuSensors;
++
++class XnuSensorService : public IOHIDEventService {
++  OSDeclareDefaultStructors(XnuSensorService)
++
++  XnuSensors *fOwner = nullptr;
++  unsigned fIndex = 0;
++  uint32_t fKind = 0;
++  OSString *fTransport = nullptr, *fManufacturer = nullptr, *fProduct = nullptr;
++  OSArray *fElements = nullptr;
++
++public:
++  bool initWith(XnuSensors *owner, unsigned index, uint32_t kind, const char *name);
++  void free() override;
++  OSString *getTransport() override { return fTransport; }
++  OSString *getManufacturer() override { return fManufacturer; }
++  OSString *getProduct() override { return fProduct; }
++  UInt32 getVendorID() override { return 0; }
++  UInt32 getProductID() override { return 0; }
++  UInt32 getLocationID() override { return 0x58530000 | fIndex; }	// 'XS' and the host's sensor index
++  UInt32 getPrimaryUsagePage() override { return fKind == kSensorTemp ? kPageAppleVendor : kPagePowerSensor; }
++  UInt32 getPrimaryUsage() override
++  {
++    return fKind == kSensorTemp ? kUsageTemperatureSensor : fKind == kSensorVoltage ? kUsageVoltageSensor
++                                                                                     : kUsageCurrentSensor;
++  }
++  OSArray *getReportElements() override { return fElements; }
++  IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override;
++};
++
++OSDefineMetaClassAndStructors(XnuSensorService, IOHIDEventService)
++
++class XnuSensors : public IOService {
++  OSDeclareDefaultStructors(XnuSensors)
++
++  IOLock *fLock = nullptr;
++  HostSensors fHost = {};
++  uint64_t fReadNs = 0;
++  XnuSensorService *fServices[kSensorsMax] = {};
++  unsigned fCount = 0;
++
++public:
++  bool start(IOService *provider) override;
++  void stop(IOService *provider) override;
++  void free() override;
++  bool reading(unsigned index, int32_t *value);
++};
++
++OSDefineMetaClassAndStructors(XnuSensors, IOService)
++
++bool XnuSensorService::initWith(XnuSensors *owner, unsigned index, uint32_t kind, const char *name)
++{
++  if (!init(nullptr))
++    return false;
++  fOwner = owner;
++  fIndex = index;
++  fKind = kind;
++  fTransport = OSString::withCString("Virtual");
++  fManufacturer = OSString::withCString("xnulinux");
++  fProduct = OSString::withCString(name);
++  fElements = OSArray::withCapacity(1);
++  return fTransport && fManufacturer && fProduct && fElements;
++}
++
++void XnuSensorService::free()
++{
++  OSSafeReleaseNULL(fTransport);
++  OSSafeReleaseNULL(fManufacturer);
++  OSSafeReleaseNULL(fProduct);
++  OSSafeReleaseNULL(fElements);
++  IOHIDEventService::free();
++}
++
++IOHIDEvent *XnuSensorService::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options)
++{
++  (void)matching;
++  int32_t value;
++  if (type != (fKind == kSensorTemp ? kEventTypeTemperature : kEventTypePower) || !fOwner->reading(fIndex, &value))
++    return nullptr;
++  uint64_t now = mach_absolute_time();
++  if (fKind == kSensorTemp)
++    return IOHIDEvent::temperatureEvent(now, milliToFixed(value), options);
++  return IOHIDEvent::powerEvent(now, milliToFixed(value), fKind == kSensorVoltage ? kPowerTypeVoltage : kPowerTypeCurrent,
++                                0, options);
++}
++
++// The host's latest reading of sensor index, read again when older than kRefreshNs: false while it has none.
++bool XnuSensors::reading(unsigned index, int32_t *value)
++{
++  uint64_t now;
++  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++  IOLockLock(fLock);
++  if (now - fReadNs >= kRefreshNs) {
++    long r = linux64_sensors_read(&fHost);
++    if (r != 0) {
++      IOLog("XnuSensors: the host's sensors cannot be read (%ld)\n", r);
++      fHost.count = 0;
++    }
++    fReadNs = now;
++  }
++  bool ok = index < fHost.count && fHost.s[index].value != kSensorNone;
++  if (ok)
++    *value = fHost.s[index].value;
++  IOLockUnlock(fLock);
++  return ok;
++}
++
++bool XnuSensors::start(IOService *provider)
++{
++  if (!IOService::start(provider))
++    return false;
++  fLock = IOLockAlloc();
++  if (!fLock)
++    return false;
++  long r = linux64_sensors_read(&fHost);
++  if (r != 0 || fHost.count == 0) {
++    IOLog("XnuSensors: no host sensors (read %ld, %u sensors): none published\n", r, fHost.count);
++    return false;
++  }
++  absolutetime_to_nanoseconds(mach_absolute_time(), &fReadNs);
++  unsigned t = 0, v = 0, c = 0;
++  for (unsigned i = 0; i < fHost.count && i < kSensorsMax; i++) {
++    const HostSensor &h = fHost.s[i];
++    if (h.kind != kSensorTemp && h.kind != kSensorVoltage && h.kind != kSensorCurrent) {
++      IOLog("XnuSensors: host sensor %u (%s) of unknown kind %u: left out\n", i, h.name, h.kind);
++      continue;
++    }
++    char name[sizeof(h.name)];
++    memcpy(name, h.name, sizeof(name));
++    name[sizeof(name) - 1] = 0;
++    XnuSensorService *s = OSTypeAlloc(XnuSensorService);
++    if (!s || !s->initWith(this, i, h.kind, name) || !s->attach(this)) {
++      IOLog("XnuSensors: cannot make the service of host sensor %u (%s)\n", i, name);
++      OSSafeReleaseNULL(s);
++      continue;
++    }
++    if (!s->start(this)) {
++      IOLog("XnuSensors: cannot start the service of host sensor %u (%s)\n", i, name);
++      s->detach(this);
++      s->release();
++      continue;
++    }
++    fServices[fCount++] = s;
++    t += h.kind == kSensorTemp;
++    v += h.kind == kSensorVoltage;
++    c += h.kind == kSensorCurrent;
++  }
++  registerService();
++  IOLog("XnuSensors: %u host sensors as HID services (%u temperatures, %u voltages, %u currents)\n", fCount, t, v, c);
++  return true;
++}
++
++void XnuSensors::stop(IOService *provider)
++{
++  for (unsigned i = 0; i < fCount; i++) {
++    fServices[i]->terminate();
++    OSSafeReleaseNULL(fServices[i]);
++  }
++  fCount = 0;
++  IOService::stop(provider);
++}
++
++void XnuSensors::free()
++{
++  if (fLock)
++    IOLockFree(fLock);
++  IOService::free();
++}
++
++extern "C" {
++kern_return_t native_kext_start(kmod_info_t *, void *) { return KERN_SUCCESS; }
++kern_return_t native_kext_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
++}
+diff --git a/kexts/XnuSensors/XnuSensors.json b/kexts/XnuSensors/XnuSensors.json
+new file mode 100644
+index 0000000..43f8233
+--- /dev/null
++++ b/kexts/XnuSensors/XnuSensors.json
+@@ -0,0 +1,32 @@
++{
++  "name": "XnuSensors",
++  "bundle": "org.xnulinux.driver.XnuSensors",
++  "version": "1.0.0",
++  "objects": "out/x12377/native-kexts/XnuSensors/objects.json",
++  "start": "_native_kext_start",
++  "stop": "_native_kext_stop",
++  "libraries": {
++    "com.apple.iokit.IOHIDFamily": "2.0.0",
++    "com.apple.kpi.iokit": "18.0.0",
++    "com.apple.kpi.libkern": "18.0.0",
++    "com.apple.kpi.mach": "18.0.0"
++  },
++  "personalities": {
++    "XnuSensors": {
++      "CFBundleIdentifier": "org.xnulinux.driver.XnuSensors",
++      "IOClass": "XnuSensors",
++      "IOProviderClass": "IOResources",
++      "IOResourceMatch": "IOKit",
++      "IOMatchCategory": "XnuSensors"
++    }
++  },
++  "vtable": {
++    "class": "XnuSensorService",
++    "base": "IOHIDEventService",
++    "base_kext": "com.apple.iokit.IOHIDFamily",
++    "slots": 326,
++    "ignore_slots": [
++      16
++    ]
++  }
++}
+diff --git a/kexts/include/IOKit/hid/IOHIDEvent.h b/kexts/include/IOKit/hid/IOHIDEvent.h
+index 34527fa..05c5e61 100644
+--- a/kexts/include/IOKit/hid/IOHIDEvent.h
++++ b/kexts/include/IOKit/hid/IOHIDEvent.h
+@@ -1,9 +1,17 @@
+ // SPDX-License-Identifier: APSL-2.0
+ // IOHIDFamily's IOKit/hid/IOHIDEvent.h is not in the SDK's Kernel.framework, and IOKit/hidevent/IOHIDEventService.h
+-// includes it when KERNEL_PRIVATE is defined. The kexts here only pass events on by pointer: the names are enough.
++// includes it when KERNEL_PRIVATE is defined. The kexts here pass events on by pointer, and XnuSensors makes the two
++// kinds it answers copyEvent() with: IOHIDFamily's exported factories (IOHIDFamily's IOHIDEvent.h, open source),
++// declared here with the same signatures.
+ #ifndef XNULINUX_IOHIDEVENT_STUB_H
+ #define XNULINUX_IOHIDEVENT_STUB_H
++#include <IOKit/IOTypes.h>
+ #include <libkern/c++/OSObject.h>
+-class IOHIDEvent;
+ typedef uint32_t IOHIDEventType;
++class IOHIDEvent : public OSObject {
++public:
++  static IOHIDEvent *temperatureEvent(UInt64 timeStamp, IOFixed temperature, IOOptionBits options = 0);
++  static IOHIDEvent *powerEvent(UInt64 timeStamp, int64_t measurement, uint32_t powerType, uint32_t powerSubType = 0,
++                                IOOptionBits options = 0);
++};
+ #endif
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 39b7ac7..ef3997f 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -150,6 +150,14 @@ void fki_file_close(void *file) {}
+ long fki_net_send(const void *frame, unsigned long len) { return -19; }
+ long fki_net_recv(void *buf, unsigned long len) { return 0; }
+ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
++static unsigned int host_sensor_count;
++static struct fki_sensor host_sensors[FKI_SENSORS_MAX + 2];
++long fki_sensor_read(unsigned int index, struct fki_sensor *out)
++{
++	if (index >= host_sensor_count) return -2;
++	*out = host_sensors[index];
++	return 0;
++}
+ static int host_power_ok;
+ static struct fki_power_info host_power;
+ long fki_power_read(struct fki_power_info *out)
+@@ -1424,6 +1432,39 @@ static int c_power_events(void)
+ 	in_run = power_events_in_run;
+ 	return insmod(0, 0) || run_bad;
+ }
++static void sensors_in_run(void)
++{
++	struct linux64_sensors_info q;
++	int bad = 0;
++
++	memset(&q, 0xa5, sizeof(q));
++	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
++	CK(q.result == 0 && q.count == 3, "sensors read: result %lld count %u", (long long)q.result, q.count);
++	CK(q.s[0].kind == LINUX64_SENSOR_TEMP && q.s[0].value == 41500 && !strcmp(q.s[0].name, "nvme Composite") &&
++	   q.s[1].kind == LINUX64_SENSOR_VOLTAGE && q.s[1].value == 17864 &&
++	   q.s[2].kind == LINUX64_SENSOR_CURRENT && q.s[2].value == LINUX64_SENSOR_NONE,
++	   "sensors: %u %d '%s', %u %d, %u %d", q.s[0].kind, q.s[0].value, q.s[0].name, q.s[1].kind, q.s[1].value,
++	   q.s[2].kind, q.s[2].value);
++	host_sensor_count = FKI_SENSORS_MAX + 2;	/* a host with more than the ABI carries: the first LINUX64_SENSORS_MAX */
++	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
++	CK(q.result == 0 && q.count == LINUX64_SENSORS_MAX, "more sensors than fit: result %lld count %u",
++	   (long long)q.result, q.count);
++	host_sensor_count = 0;
++	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
++	CK(q.result == 0 && q.count == 0, "no sensors: result %lld count %u", (long long)q.result, q.count);
++	run_bad = bad;
++}
++static int c_sensors(void)
++{
++	small();
++	memset(host_sensors, 0, sizeof(host_sensors));
++	host_sensors[0] = (struct fki_sensor){ FKI_SENSOR_TEMP, 41500, "nvme Composite" };
++	host_sensors[1] = (struct fki_sensor){ FKI_SENSOR_VOLTAGE, 17864, "BAT0 in0" };
++	host_sensors[2] = (struct fki_sensor){ FKI_SENSOR_CURRENT, -2147483647 - 1, "ucsi curr1" };
++	host_sensor_count = 3;
++	in_run = sensors_in_run;
++	return insmod(0, 0) || run_bad;
++}
+ static int c_no_events(void)
+ {
+ 	small();
+@@ -1960,6 +2001,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
+ 	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
+ 	{ "device events stay unarmed until their driver calls in; LINUX64_CALL_POWER_READ copies telemetry and arms FKI_EVENT_POWER", c_power_events },
++	{ "LINUX64_CALL_SENSORS_READ copies the host's sensors in order, at most LINUX64_SENSORS_MAX, none on a host without", c_sensors },
+ 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
+ 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
+ 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 7d74fae..af093f2 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -615,6 +615,9 @@ static inline void acct_add(int c, unsigned long call, u64_t ticks)
+ }
+ 
+ _Static_assert(sizeof(struct fki_utcb_regs) == 36 * sizeof(fki_u64), "fki_utcb_regs size");
++_Static_assert(FKI_SENSORS_MAX == LINUX64_SENSORS_MAX && FKI_SENSOR_TEMP == LINUX64_SENSOR_TEMP &&
++	       FKI_SENSOR_VOLTAGE == LINUX64_SENSOR_VOLTAGE && FKI_SENSOR_CURRENT == LINUX64_SENSOR_CURRENT &&
++	       sizeof(((struct fki_sensor *)0)->name) == sizeof(((struct linux64_sensor *)0)->name), "host sensors");
+ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, sp) - __builtin_offsetof(struct linux64_utcb_req, x) ==
+ 	       __builtin_offsetof(struct fki_utcb_regs, sp), "utcb_req sp offset");
+ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, pc) - __builtin_offsetof(struct linux64_utcb_req, x) ==
+@@ -1315,6 +1318,27 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 		}
+ 		return 0;
+ 	}
++	if (call == LINUX64_CALL_SENSORS_READ) {	/* host hwmon sensors: q->count of them, q->result 0 or -errno */
++		struct linux64_sensors_info *q = (struct linux64_sensors_info *)a1;
++		if (q) {
++			unsigned int n = 0;
++			long r = 0;
++			while (n < LINUX64_SENSORS_MAX) {
++				struct fki_sensor s;
++				r = fki_sensor_read(n, &s);
++				if (r)
++					break;
++				q->s[n].kind = s.kind;
++				q->s[n].value = s.value;
++				x_memcpy(q->s[n].name, s.name, sizeof(q->s[n].name));
++				q->s[n].name[sizeof(q->s[n].name) - 1] = 0;
++				n++;
++			}
++			q->count = n;
++			q->result = r == -2 ? 0 : r;	/* -ENOENT: past the host's last sensor */
++		}
++		return 0;
++	}
+ 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
+ 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+ 		if (!q) return 0;
+diff --git a/xnu-patches/0030-linux64-sensors.patch b/xnu-patches/0030-linux64-sensors.patch
+new file mode 100644
+index 0000000..d8610b4
+--- /dev/null
++++ b/xnu-patches/0030-linux64-sensors.patch
+@@ -0,0 +1,26 @@
++Add linux64_sensors_read() hostcall wrapper for the host's hardware-monitoring sensors.
++
++diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
++--- a/bsd/kern/linux64_host.c
+++++ b/bsd/kern/linux64_host.c
++@@ -272,6 +272,20 @@
++ 	out->result = -L64_ENODEV;
++ 	linux64_call(LINUX64_CALL_POWER_READ, out);
++ 	return (long)out->result;
+++}
+++
+++/* Read the host's hwmon temperatures, voltages and currents into out (out->count of them): 0, or a negative Linux errno. */
+++long linux64_sensors_read(struct linux64_sensors_info *out);
+++long
+++linux64_sensors_read(struct linux64_sensors_info *out)
+++{
+++	if (linux64_hook == 0 || out == NULL) {
+++		return -L64_ENODEV;
+++	}
+++	out->count = 0;
+++	out->result = -L64_ENODEV;
+++	linux64_call(LINUX64_CALL_SENSORS_READ, out);
+++	return (long)out->result;
++ }
++ 
++ /*
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index d618da9..10394d2 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -68,6 +68,7 @@ enum linux64_call {
+ 	LINUX64_CALL_DISK_POLL      = 832,	/* a1 = struct linux64_disk_poll_req: drain async disk completions */
+ 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
+ 	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
++	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents */
+ 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
+ 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
+@@ -298,6 +299,26 @@ struct linux64_power_info {
+ 	__INT64_TYPE__ result;
+ };
+ 
++/* The host's hardware-monitoring sensors, in the order the host found them (count of s[] filled) */
++#define LINUX64_SENSOR_TEMP     1	/* value in millidegrees Celsius */
++#define LINUX64_SENSOR_VOLTAGE  2	/* value in millivolts */
++#define LINUX64_SENSOR_CURRENT  3	/* value in milliamperes */
++#define LINUX64_SENSOR_NONE     (-2147483647 - 1)	/* value while the sensor cannot be read */
++#define LINUX64_SENSORS_MAX     24
++
++struct linux64_sensor {
++	__UINT32_TYPE__ kind;
++	__INT32_TYPE__ value;
++	char name[40];
++};
++
++struct linux64_sensors_info {
++	__UINT32_TYPE__ count;
++	__UINT32_TYPE__ reserved;
++	struct linux64_sensor s[LINUX64_SENSORS_MAX];
++	__INT64_TYPE__ result;
++};
++
+ struct linux64_cursor_req {
+ 	__UINT32_TYPE__ width, height;
+ 	__INT32_TYPE__ hot_x, hot_y;

@@ -1,0 +1,1859 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 12 Dec 2026 19:20:00 -0800
+Subject: [PATCH 22/85] display: /dev/xnu-fb maps the surfaces XnuDisplay names
+
+XnuDisplay already names the pages of each surface WindowServer swaps
+in its control words (FramebufferControl, before the framebuffer)
+while a host program counts present_beat there, instead of copying the
+frame. /dev/xnu-fb now serves those surfaces to viewers that are not
+root, without /dev/xnu-hostcall:
+
+- xnu.ko hands fki the control words (fki_fb_export_ctl), and
+  XnuDisplay calls linux64_fb_notify() after it names a surface.
+- fki_fb_notify() reads the frame there: a surface it has not seen is
+  mapped into a slot (refcounted fki_foreign_page() arrays, the slot
+  least recently shown out first, four like XnuDisplay keeps), one it
+  has flips active_slot; frame_id 0 is the framebuffer, whose mode
+  becomes the legacy geometry (fb_gen moves on a mode change).
+- ioctl(FKI_FB_BEAT) counts present_beat while no other file maps the
+  framebuffer (a reader of the copy) and the last surface could be
+  mapped; otherwise XnuDisplay goes on copying. A surface that cannot
+  be mapped turns the beat off for 5 s.
+- fki_fb_info grows to 88 bytes with active_slot, active_offset and
+  active_gen; slots are mapped at (slot + 1) * 64 MiB.
+
+Slot user mappings are faulted in lazily and zapped
+(unmap_mapping_range) when a slot is replaced or cleared, before its
+pages are released; a fault after that maps a zero page, so a viewer
+never reads freed memory or gets SIGBUS. Registration snapshots its
+arguments and copies the ranges with IRQs and preemption off, and
+enables both around kvcalloc, mutex_lock and kvfree.
+
+xnu-sdl-viewer and xnu-vnc count the beat (the viewer's fb watcher
+every wakeup and at least every 200 ms) and map the active slot on
+demand. A slot is WindowServer's own surface, which it may draw into
+again about a frame after the swap, so the viewer's watcher copies each
+new frame whole into one of two private snapshot buffers as soon as
+/dev/xnu-fb wakes it, and the main thread draws from the snapshot.
+XNU_FB_ZEROCOPY=0 keeps the legacy mapping (no beat), for A/B runs.
+xnu-vnc maps the slot's whole size and counts the offset in its bounds
+check (fb_mmap refuses a mapping longer than the slot).
+
+Every 10 s while frames arrive (always with XNU_VIEWER_STATS=1) the
+viewer logs guest frames, snapshots (missed, replaced before drawn,
+surfaces rewritten right after the copy), copy and wake-to-snapshot
+time, frames drawn and peak per second, and scan+upload and present
+times.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fki-ko/fki.h                    |  23 +-
+ fki-ko/fki_fb.c                 | 755 +++++++++++++++++++++++++++++++-
+ kexts/XnuDisplay/XnuDisplay.cpp |   1 +
+ tools/hosted/xnu-sdl-viewer.c   | 360 ++++++++++++++-
+ tools/hosted/xnu-vnc/xnu-vnc.c  | 147 ++++++-
+ xnu-ko/test/test.c              |   1 +
+ xnu-ko/xnu_main.c               |   4 +
+ 7 files changed, 1247 insertions(+), 44 deletions(-)
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index 4fa2f0e..80dd020 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -271,14 +271,24 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+ #define FKI_FB_MAGIC 0x62664b46u	/* "FKfb" */
+ #define FKI_FB_BGRA8888 1		/* 4 bytes a pixel: blue, green, red, alpha (or unused) */
+ #define FKI_FB_CURSOR_MAX 128
++#define FKI_FB_SLOTS 8
++#define FKI_FB_SLOT_STRIDE (64UL << 20)	/* mmap offset for zero-copy slot s is (s + 1) * FKI_FB_SLOT_STRIDE */
++#define FKI_FB_MAX_EXTENTS 16376	/* what XnuDisplay's control words hold */
++#define FKI_FB_BEAT_IOCTL 2		/* _IO('F', 2): a host program shows the surfaces themselves (see fki_fb_export_ctl) */
+ struct fki_fb_info {
+ 	unsigned int magic, width, height, stride, format, reserved;
+ 	unsigned long long size;
+ 	unsigned long long seq;		/* incremented each time XnuDisplay completes a frame */
+ 	unsigned long long cursor_seq;	/* incremented each time the guest cursor image changes */
+ 	unsigned long long cursor_pos_seq;	/* incremented each time the guest cursor moves or toggles visibility */
+-	int cursor_x, cursor_y;		/* guest cursor hotspot in framebuffer pixels */
++	int cursor_x, cursor_y;		/* guest cursor top-left in framebuffer pixels */
+ 	unsigned int cursor_visible, cursor_pad;
++	int active_slot;		/* -1: legacy linear FB only; 0..FKI_FB_SLOTS-1: zero-copy IOSurface slot */
++	unsigned int active_offset;	/* byte offset of plane 0 within active_slot's mmap */
++	unsigned long long active_gen;	/* generation of active_slot (re-mmap slot when changed) */
++};
++struct fki_fb_extent {		/* XnuDisplay's FramebufferControl ranges[] */
++	unsigned long long pa, len;
+ };
+ struct fki_fb_cursor_req {
+ 	unsigned int width, height;
+@@ -288,9 +298,20 @@ struct fki_fb_cursor_req {
+ 	unsigned long long pixels_ptr;	/* user pointer to receive width*height*4 BGRA bytes */
+ };
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride);
++/*
++ * XnuDisplay's control words (struct fb_ctl in xnu.ko, FramebufferControl in XnuDisplay), at ctl in Linux's mapping of
++ * the foreign kernel's memory, before the pixels: fki_fb_notify() takes the mode and the surface it names from there.
++ * ioctl(FKI_FB_BEAT) counts its present_beat: while that moves, XnuDisplay names WindowServer's surfaces instead of
++ * copying them into the framebuffer.
++ */
++void fki_fb_export_ctl(void *ctl, unsigned long size);
+ void fki_fb_unexport(void);
+ void fki_fb_notify(void);
+ void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int hot_y, int visible, const void *bgra);
++long fki_fb_surface_register(unsigned int slot, unsigned int width, unsigned int height, unsigned int stride,
++			     unsigned int base_offset, const struct fki_fb_extent *extents, unsigned int nextents);
++long fki_fb_surface_unregister(unsigned int slot);
++long fki_fb_surface_present(unsigned int slot);
+ /* In-memory input queue (/dev/xnu-input): evdev 8-byte records from host viewers, event-driven. */
+ long fki_input_read(void *buf, unsigned long len);
+ #define FKI_CHANNELS 2
+diff --git a/fki-ko/fki_fb.c b/fki-ko/fki_fb.c
+index 039f811..882d3be 100644
+--- a/fki-ko/fki_fb.c
++++ b/fki-ko/fki_fb.c
+@@ -2,16 +2,22 @@
+ /*
+  * The foreign kernel's framebuffer for Linux user processes (fki.h): /dev/xnu-fb.
+  *
+- * The foreign kernel says where its framebuffer is (fki_fb_export: physical memory outside Linux's, in the region of
+- * fki_contig_alloc) and a process maps it read-only and shared, cacheable like the foreign kernel's own mapping, so a
+- * viewer reads the pixels where they are drawn: no copy, no file. read() gives the geometry and sequence numbers
+- * (struct fki_fb_info; older readers that ask for the first 32 bytes still get them); poll() sleeps until a new frame
+- * (fki_fb_notify) or cursor (fki_fb_set_cursor) arrives; ioctl(FKI_FB_GET_CURSOR) copies out the current cursor image.
++ * Supports both:
++ *  - Legacy contiguous boot framebuffer mapped at offset 0 (for boot console, xnu-vnc, fb2png.py).
++ *  - Zero-copy IOSurface slots 0..FKI_FB_SLOTS-1 mapped at offset (slot + 1) * FKI_FB_SLOT_STRIDE: while a host
++ *    program counts present_beat in XnuDisplay's control words (ioctl FKI_FB_BEAT), XnuDisplay names the pages of
++ *    each surface WindowServer swaps there instead of copying it (FramebufferControl in XnuDisplay.cpp), and
++ *    fki_fb_notify() maps a surface into a slot the first time it is named and flips active_slot after that.
++ *
++ * read() returns struct fki_fb_info (backward-compatible with 32/48/72/88-byte readers);
++ * poll() wakes on new frames, cursor image/position changes, or slot/framebuffer invalidation (EPOLLHUP);
++ * ioctl(FKI_FB_GET_CURSOR) copies out the current cursor BGRA bitmap.
+  */
+ #include "fki.h"
+ #include "fki_internal.h"
+ #include <linux/atomic.h>
+ #include <linux/fs.h>
++#include <linux/highmem.h>
+ #include <linux/ioctl.h>
+ #include <linux/irqflags.h>
+ #include <linux/miscdevice.h>
+@@ -22,17 +28,36 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/uaccess.h>
++#include <linux/vmalloc.h>
+ #include <linux/wait.h>
+ 
+ #define FKI_FB_GET_CURSOR _IOWR('F', 1, struct fki_fb_cursor_req)
++#define FKI_FB_BEAT _IO('F', FKI_FB_BEAT_IOCTL)
++
++/* The start of XnuDisplay's FramebufferControl (xnu.ko's struct fb_ctl); ranges[] at 128 */
++struct fb_ctl {
++	u32 magic, max_width, max_height, want_width, want_height, want_density, width, height;
++	u32 present_beat;
++	u32 frame_seq, frame_id, frame_width, frame_height, frame_row_bytes;	/* frame_id 0: the framebuffer */
++	u64 frame_offset;
++	u32 frame_ranges, frame_submits, frame_serial, reserved[13];
++	struct fki_fb_extent ranges[];
++};
++#define FB_CTL_MAGIC 0x4d424658u	/* "XFBM" */
++/* XnuDisplay keeps the last four surfaces it named (kPublished), least recently named out first: so do the slots */
++#define FB_NAMED_SLOTS 4
+ 
+ struct fb_client {
++	struct list_head node;	/* on fb_clients, under fb_lock */
++	struct file *file;
+ 	u64 seen_seq;
+ 	u64 seen_cursor_seq;
+ 	u64 seen_pos_seq;
+ 	u64 seen_gen;
+ 	u64 mapped_gen;
++	u64 mapped_slot_gen[FKI_FB_SLOTS];
+ 	bool tracks_pos;
++	int legacy_vmas;	/* this file's offset-0 mappings (fb_legacy_vmas counts all) */
+ };
+ 
+ struct fb_cursor_store {
+@@ -45,17 +70,48 @@ struct fb_cursor_store {
+ 	u8 pixels[FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4];
+ };
+ 
++struct fb_slot {
++	bool valid;
++	u32 width, height, stride, base_offset;
++	u64 size;
++	u64 gen;
++	unsigned long npages;
++	struct page **pages;
++};
++
+ static DEFINE_MUTEX(fb_lock);
+ static struct fki_fb_info fb_info;	/* size 0: nothing exported */
+ static unsigned long fb_pa;
+ static atomic64_t fb_seq;
+ static atomic64_t fb_gen;
++static atomic64_t fb_slot_gen_seq;
+ static atomic_t fb_live;
++static atomic_t fb_legacy_vmas;
+ static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
+ 
+ static DEFINE_SPINLOCK(fb_cur_lock);
+ static struct fb_cursor_store fb_cur;
+ 
++static DEFINE_SPINLOCK(fb_slot_lock);
++static struct fb_slot fb_slots[FKI_FB_SLOTS];
++static int fb_active_slot = -1;
++/* under fb_slot_lock: the framebuffer's current mode, and which surface (XnuDisplay's frame ID) each slot holds */
++static u32 fb_mode_width, fb_mode_height, fb_mode_stride;
++static u32 fb_slot_id[FKI_FB_SLOTS];
++static u64 fb_slot_used[FKI_FB_SLOTS], fb_used_clock;
++/* XnuDisplay's control words, while the foreign kernel's memory is there (cleared under fb_lock) */
++static struct fb_ctl *fb_ctl;
++static unsigned long fb_ctl_size;
++static unsigned long fb_beat_off_until;	/* jiffies: a surface could not be mapped, let XnuDisplay copy for a while */
++
++/*
++ * Open files of /dev/xnu-fb, under fb_lock. A mapping holds its file, so every live slot VMA is linked into the
++ * f_mapping of a file on this list; all opens through one device node share that inode's mapping, but another node
++ * (mknod elsewhere, a container's /dev) has its own inode, hence a list rather than one address_space.
++ */
++static LIST_HEAD(fb_clients);
++static struct page *fb_zero_page;	/* what a slot mapping shows once its slot is gone */
++
+ static void fb_wake_body(void *p)
+ {
+ 	(void)p;
+@@ -72,13 +128,78 @@ static void fb_wake(void)
+ 		fb_wake_body(NULL);
+ }
+ 
++static void fb_slot_free_pages(struct page **pages, unsigned long npages)
++{
++	unsigned long i;
++
++	if (!pages)
++		return;
++	for (i = 0; i < npages; i++) {
++		if (pages[i])
++			put_page(pages[i]);
++	}
++	kvfree(pages);
++}
++
++/*
++ * Take a slot's pages out of every user mapping, before the slot's page references go and the foreign kernel reuses
++ * the memory. fb_lock held, sleeping allowed. The slot must already be invalid or carry a new generation:
++ * fb_slot_vm_fault() then maps fb_zero_page on the next access, never the old pages, and never raises SIGBUS (the
++ * viewer may still be copying from the mapping until it sees EPOLLHUP and maps again).
++ */
++static void fb_slot_zap_locked(unsigned int slot)
++{
++	struct fb_client *cli;
++
++	lockdep_assert_held(&fb_lock);
++	might_sleep();
++	list_for_each_entry(cli, &fb_clients, node)
++		unmap_mapping_range(cli->file->f_mapping, (loff_t)(slot + 1) * FKI_FB_SLOT_STRIDE,
++				    FKI_FB_SLOT_STRIDE, 1);
++}
++
++static void fb_slots_clear_all_locked(void)
++{
++	struct page **old_pages[FKI_FB_SLOTS] = { NULL };
++	unsigned long old_npages[FKI_FB_SLOTS] = { 0 };
++	unsigned long flags;
++	unsigned int s;
++
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	fb_active_slot = -1;
++	for (s = 0; s < FKI_FB_SLOTS; s++) {
++		fb_slot_id[s] = 0;
++		fb_slot_used[s] = 0;
++		old_pages[s] = fb_slots[s].pages;
++		old_npages[s] = fb_slots[s].npages;
++		fb_slots[s].valid = false;
++		fb_slots[s].pages = NULL;
++		fb_slots[s].npages = 0;
++		fb_slots[s].size = 0;
++		fb_slots[s].gen = (u64)atomic64_inc_return(&fb_slot_gen_seq);
++	}
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++
++	for (s = 0; s < FKI_FB_SLOTS; s++) {
++		if (old_pages[s])
++			fb_slot_zap_locked(s);
++		fb_slot_free_pages(old_pages[s], old_npages[s]);
++	}
++}
++
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride)
+ {
+ 	mutex_lock(&fb_lock);
++	fb_slots_clear_all_locked();
+ 	fb_pa = pa;
+ 	fb_info = (struct fki_fb_info){ .magic = FKI_FB_MAGIC, .width = width, .height = height, .stride = stride,
+-					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size) };
+-	atomic64_set(&fb_seq, 0);	/* stays 0 until the guest actually calls fki_fb_notify() */
++					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size), .active_slot = -1 };
++	spin_lock_irq(&fb_slot_lock);
++	fb_mode_width = width;
++	fb_mode_height = height;
++	fb_mode_stride = stride;
++	spin_unlock_irq(&fb_slot_lock);
++	atomic64_set(&fb_seq, 0);	/* stays 0 until the guest actually calls fki_fb_notify() or present() */
+ 	atomic64_inc(&fb_gen);
+ 	atomic_set(&fb_live, 1);
+ 	mutex_unlock(&fb_lock);
+@@ -86,11 +207,29 @@ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, uns
+ }
+ EXPORT_SYMBOL(fki_fb_export);
+ 
++void fki_fb_export_ctl(void *ctl, unsigned long size)
++{
++	struct fb_ctl *c = ctl;
++
++	mutex_lock(&fb_lock);
++	fb_ctl = NULL;
++	fb_ctl_size = 0;
++	if (c && size >= sizeof(*c) && READ_ONCE(c->magic) == FB_CTL_MAGIC) {
++		fb_ctl = c;
++		fb_ctl_size = size;
++	}
++	mutex_unlock(&fb_lock);
++}
++EXPORT_SYMBOL(fki_fb_export_ctl);
++
+ void fki_fb_unexport(void)
+ {
+ 	mutex_lock(&fb_lock);
++	fb_slots_clear_all_locked();
+ 	fb_info.size = 0;
+ 	fb_pa = 0;
++	fb_ctl = NULL;
++	fb_ctl_size = 0;
+ 	atomic64_inc(&fb_gen);
+ 	atomic_set(&fb_live, 0);
+ 	mutex_unlock(&fb_lock);
+@@ -98,8 +237,96 @@ void fki_fb_unexport(void)
+ }
+ EXPORT_SYMBOL(fki_fb_unexport);
+ 
++/* The framebuffer is the frame (XnuDisplay copied into it): its mode is the frame's. */
++static void fb_take_framebuffer(u32 width, u32 height, u32 stride)
++{
++	unsigned long flags;
++	bool changed = false;
++
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	fb_active_slot = -1;
++	if (width && height && stride >= width * 4 && (u64)stride * height <= fb_info.size &&
++	    (width != fb_mode_width || height != fb_mode_height || stride != fb_mode_stride)) {
++		fb_mode_width = width;
++		fb_mode_height = height;
++		fb_mode_stride = stride;
++		changed = true;
++	}
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (changed)
++		atomic64_inc(&fb_gen);	/* a reader maps it again for the new mode */
++}
++
++/* A surface is the frame: the slot that holds it, mapped into one (the least recently shown) when it is new. */
++static void fb_take_surface(struct fb_ctl *c, u32 id, u32 width, u32 height, u32 stride, u64 offset, u32 count)
++{
++	unsigned long flags;
++	unsigned int s, slot = 0;
++	bool found = false;
++	long err;
++
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	for (s = 0; s < FB_NAMED_SLOTS; s++) {
++		if (fb_slot_id[s] == id && fb_slots[s].valid) {
++			slot = s;
++			found = true;
++			break;
++		}
++		if (fb_slot_used[s] < fb_slot_used[slot])
++			slot = s;
++	}
++	if (found) {
++		fb_slot_used[slot] = ++fb_used_clock;
++		fb_active_slot = (int)slot;
++	}
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (found)
++		return;
++	/* the ranges are read where XnuDisplay wrote them: it names no other frame before this call returns */
++	err = offset > U32_MAX ? -EINVAL : fki_fb_surface_register(slot, width, height, stride, (u32)offset, c->ranges, count);
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	fb_slot_id[slot] = err ? 0 : id;
++	fb_slot_used[slot] = err ? 0 : ++fb_used_clock;
++	fb_active_slot = err ? -1 : (int)slot;
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (err) {
++		WRITE_ONCE(fb_beat_off_until, jiffies + 5 * HZ);
++		pr_warn_ratelimited("fki: surface %u (%ux%u, %u ranges) not mapped (%ld): frames are copied for 5 s\n",
++				    id, width, height, count, err);
++	}
++}
++
++/*
++ * XnuDisplay has a new frame: copied into the framebuffer (frame_id 0, while it copies or after), or a surface of its
++ * own that it named. Called by the foreign kernel only, while its memory is there.
++ */
+ void fki_fb_notify(void)
+ {
++	struct fb_ctl *c = READ_ONCE(fb_ctl);
++
++	if (c) {
++		u32 seq = READ_ONCE(c->frame_seq), id, width, height, stride, count;
++		u64 offset;
++
++		smp_rmb();
++		id = READ_ONCE(c->frame_id);
++		width = READ_ONCE(c->frame_width);
++		height = READ_ONCE(c->frame_height);
++		stride = READ_ONCE(c->frame_row_bytes);
++		offset = READ_ONCE(c->frame_offset);
++		count = READ_ONCE(c->frame_ranges);
++		smp_rmb();
++		if (!id)
++			fb_take_framebuffer(width, height, stride);
++		else if (!(seq & 1) && READ_ONCE(c->frame_seq) == seq && count <= (fb_ctl_size - sizeof(*c)) / sizeof(c->ranges[0]))
++			fb_take_surface(c, id, width, height, stride, offset, count);
++	} else {
++		unsigned long flags;
++
++		spin_lock_irqsave(&fb_slot_lock, flags);
++		fb_active_slot = -1;
++		spin_unlock_irqrestore(&fb_slot_lock, flags);
++	}
+ 	atomic64_inc(&fb_seq);
+ 	fb_wake();
+ }
+@@ -124,7 +351,7 @@ void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int h
+ 		memcpy(fb_cur.pixels, bgra, (size_t)width * (size_t)height * 4u);
+ 		fb_cur.seq++;
+ 	} else if (visible & 2) {
+-		/* Position-only update: hot_x/hot_y carry guest hotspot coordinates in framebuffer pixels. */
++		/* Position-only update: hot_x/hot_y carry guest cursor top-left coordinates in framebuffer pixels. */
+ 		fb_cur.pos_x = hot_x;
+ 		fb_cur.pos_y = hot_y;
+ 		fb_cur.pos_seq++;
+@@ -137,19 +364,335 @@ void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int h
+ }
+ EXPORT_SYMBOL(fki_fb_set_cursor);
+ 
++struct fb_reg_args {
++	unsigned int slot, width, height, stride, base_offset, nextents;
++	const struct fki_fb_extent *extents;
++	bool from_foreign;
++	long ret;
++};
++
++static void fb_surface_register_body(void *p)
++{
++	struct fb_reg_args *a = p;
++	/* When called from foreign context via fki_linux_runs_ext(), both *a (on the foreign stack)
++	 * and a->extents (in the foreign kernel's VA space) must only be accessed with IRQs and
++	 * preemption off, while sleeping allocations/locks must run with them on. */
++	unsigned int slot = a->slot;
++	unsigned int width = a->width;
++	unsigned int height = a->height;
++	unsigned int stride = a->stride;
++	unsigned int base_offset = a->base_offset;
++	unsigned int nextents = a->nextents;
++	const struct fki_fb_extent *foreign_extents = a->extents;
++	bool from_foreign = a->from_foreign;
++	struct fki_fb_extent *extents = NULL;
++	struct page **pages = NULL;
++	struct page **old_pages = NULL;
++	unsigned long old_npages = 0;
++	unsigned long total_bytes = 0, npages, idx = 0;
++	unsigned long flags;
++	unsigned int i;
++	long ret = 0;
++
++	if (slot >= FKI_FB_SLOTS || !width || !height || !stride ||
++	    width > 16384 || height > 16384 || stride < width * 4u ||
++	    !foreign_extents || !nextents || nextents > FKI_FB_MAX_EXTENTS) {
++		a->ret = -EINVAL;
++		return;
++	}
++
++	if (from_foreign) {
++		local_irq_enable();
++		preempt_enable();
++	}
++
++	extents = kvcalloc(nextents, sizeof(*extents), GFP_KERNEL);
++	if (!extents) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	if (from_foreign) {
++		preempt_disable();
++		local_irq_disable();
++		memcpy(extents, foreign_extents, (size_t)nextents * sizeof(*extents));
++		local_irq_enable();
++		preempt_enable();
++	} else {
++		memcpy(extents, foreign_extents, (size_t)nextents * sizeof(*extents));
++	}
++
++	for (i = 0; i < nextents; i++) {
++		u64 pa = extents[i].pa;
++		u64 len = extents[i].len;
++
++		if (!pa || !len || ((pa | len) & ~PAGE_MASK) || len > FKI_FB_SLOT_STRIDE - total_bytes) {
++			ret = -EINVAL;
++			goto out;
++		}
++		total_bytes += len;
++	}
++	if ((u64)base_offset + (u64)stride * (u64)height > total_bytes) {
++		ret = -EINVAL;
++		goto out;
++	}
++	npages = total_bytes >> PAGE_SHIFT;
++	if (!npages) {
++		ret = -EINVAL;
++		goto out;
++	}
++	pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
++	if (!pages) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	for (i = 0; i < nextents; i++) {
++		u64 pa = extents[i].pa;
++		u64 len = extents[i].len;
++		u64 off;
++
++		for (off = 0; off < len; off += PAGE_SIZE) {
++			struct page *pg = fki_foreign_page(pa + off);
++
++			if (!pg) {
++				fb_slot_free_pages(pages, idx);
++				ret = -EFAULT;
++				goto out;
++			}
++			pages[idx++] = pg;
++		}
++	}
++
++	mutex_lock(&fb_lock);
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	old_pages = fb_slots[slot].pages;
++	old_npages = fb_slots[slot].npages;
++	fb_slots[slot].valid = true;
++	fb_slots[slot].width = width;
++	fb_slots[slot].height = height;
++	fb_slots[slot].stride = stride;
++	fb_slots[slot].base_offset = base_offset;
++	fb_slots[slot].size = total_bytes;
++	fb_slots[slot].npages = npages;
++	fb_slots[slot].pages = pages;
++	fb_slots[slot].gen = (u64)atomic64_inc_return(&fb_slot_gen_seq);
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (old_pages)
++		fb_slot_zap_locked(slot);
++	mutex_unlock(&fb_lock);
++
++	fb_slot_free_pages(old_pages, old_npages);
++	if (old_pages)
++		wake_up_interruptible(&fb_wait);
++
++out:
++	kvfree(extents);
++	if (from_foreign) {
++		preempt_disable();
++		local_irq_disable();
++	}
++	a->ret = ret;
++}
++
++long fki_fb_surface_register(unsigned int slot, unsigned int width, unsigned int height, unsigned int stride,
++			     unsigned int base_offset, const struct fki_fb_extent *extents, unsigned int nextents)
++{
++	bool foreign = irqs_disabled();
++	struct fb_reg_args a = {
++		.slot = slot, .width = width, .height = height, .stride = stride,
++		.base_offset = base_offset, .nextents = nextents, .extents = extents,
++		.from_foreign = foreign, .ret = -EINVAL,
++	};
++
++	if (foreign)
++		fki_linux_runs_ext(fb_surface_register_body, &a);
++	else
++		fb_surface_register_body(&a);
++	return a.ret;
++}
++EXPORT_SYMBOL(fki_fb_surface_register);
++
++struct fb_unreg_args {
++	unsigned int slot;
++	bool from_foreign;
++	long ret;
++};
++
++static void fb_surface_unregister_body(void *p)
++{
++	struct fb_unreg_args *a = p;
++	unsigned int slot = a->slot;
++	bool from_foreign = a->from_foreign;
++	struct page **old_pages = NULL;
++	unsigned long old_npages = 0;
++	unsigned long flags;
++
++	if (slot >= FKI_FB_SLOTS) {
++		a->ret = -EINVAL;
++		return;
++	}
++	if (from_foreign) {
++		local_irq_enable();
++		preempt_enable();
++	}
++
++	mutex_lock(&fb_lock);
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	old_pages = fb_slots[slot].pages;
++	old_npages = fb_slots[slot].npages;
++	fb_slots[slot].valid = false;
++	fb_slots[slot].pages = NULL;
++	fb_slots[slot].npages = 0;
++	fb_slots[slot].size = 0;
++	fb_slots[slot].gen = (u64)atomic64_inc_return(&fb_slot_gen_seq);
++	if (fb_active_slot == (int)slot)
++		fb_active_slot = -1;
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (old_pages)
++		fb_slot_zap_locked(slot);
++	mutex_unlock(&fb_lock);
++
++	fb_slot_free_pages(old_pages, old_npages);
++	wake_up_interruptible(&fb_wait);
++
++	if (from_foreign) {
++		preempt_disable();
++		local_irq_disable();
++	}
++	a->ret = 0;
++}
++
++long fki_fb_surface_unregister(unsigned int slot)
++{
++	bool foreign = irqs_disabled();
++	struct fb_unreg_args a = { .slot = slot, .from_foreign = foreign, .ret = -EINVAL };
++
++	if (foreign)
++		fki_linux_runs_ext(fb_surface_unregister_body, &a);
++	else
++		fb_surface_unregister_body(&a);
++	return a.ret;
++}
++EXPORT_SYMBOL(fki_fb_surface_unregister);
++
++/* Shows a registered slot (its frames come with fki_fb_notify() or from the caller): 0, or -ENOENT. */
++long fki_fb_surface_present(unsigned int slot)
++{
++	unsigned long flags;
++	bool ok;
++
++	if (slot >= FKI_FB_SLOTS)
++		return -EINVAL;
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	ok = fb_slots[slot].valid;
++	if (ok)
++		fb_active_slot = (int)slot;
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++	if (!ok)
++		return -ENOENT;
++	atomic64_inc(&fb_seq);
++	fb_wake();
++	return 0;
++}
++EXPORT_SYMBOL(fki_fb_surface_present);
++
++/* Copy the currently active zero-copy slot into legacy linear FB so one-shot legacy readers (e.g. fb2png.py) see the latest frame. */
++static void fb_sync_active_to_legacy_locked(void)
++{
++	struct fb_slot *s;
++	unsigned long copy_bytes, done = 0;
++	unsigned long flags;
++	struct page **src_pages = NULL;
++	unsigned long src_npages = 0;
++	u32 base_off = 0, src_stride = 0, src_h = 0;
++
++	if (!fb_info.size || !fb_pa)
++		return;
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	if (fb_active_slot >= 0 && fb_active_slot < FKI_FB_SLOTS && fb_slots[fb_active_slot].valid) {
++		s = &fb_slots[fb_active_slot];
++		if (s->width == fb_mode_width && s->height == fb_mode_height &&
++		    s->stride == fb_mode_stride && s->base_offset == 0) {
++			src_pages = s->pages;
++			src_npages = s->npages;
++			base_off = s->base_offset;
++			src_stride = s->stride;
++			src_h = s->height;
++		}
++	}
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++
++	if (!src_pages || !src_npages || base_off)
++		return;
++	copy_bytes = min_t(unsigned long, (unsigned long)src_stride * src_h, (unsigned long)fb_info.size);
++	copy_bytes = min_t(unsigned long, copy_bytes, src_npages << PAGE_SHIFT);
++	while (done < copy_bytes) {
++		unsigned long pidx = done >> PAGE_SHIFT;
++		struct page *dst_pg = fki_foreign_page(fb_pa + done);
++		struct page *src_pg = src_pages[pidx];
++		size_t chunk = min_t(size_t, PAGE_SIZE, copy_bytes - done);
++
++		if (!dst_pg)
++			break;
++		if (!is_zone_device_page(dst_pg) && !is_zone_device_page(src_pg)) {
++			void *dst = kmap_local_page(dst_pg);
++			void *src = kmap_local_page(src_pg);
++
++			memcpy(dst, src, chunk);
++			kunmap_local(src);
++			kunmap_local(dst);
++		}
++		put_page(dst_pg);
++		done += chunk;
++	}
++}
++
++static void fb_legacy_vm_open(struct vm_area_struct *vma)
++{
++	struct fb_client *cli = vma->vm_file->private_data;
++
++	atomic_inc(&fb_legacy_vmas);
++	if (cli)
++		WRITE_ONCE(cli->legacy_vmas, cli->legacy_vmas + 1);
++}
++
++static void fb_legacy_vm_close(struct vm_area_struct *vma)
++{
++	struct fb_client *cli = vma->vm_file->private_data;
++
++	atomic_dec(&fb_legacy_vmas);
++	if (cli)
++		WRITE_ONCE(cli->legacy_vmas, cli->legacy_vmas - 1);
++}
++
++static const struct vm_operations_struct fb_legacy_vm_ops = {
++	.open = fb_legacy_vm_open,
++	.close = fb_legacy_vm_close,
++};
++
+ static int fb_open(struct inode *inode, struct file *f)
+ {
+ 	struct fb_client *cli = kzalloc(sizeof(*cli), GFP_KERNEL);
+ 
+ 	if (!cli)
+ 		return -ENOMEM;
++	cli->file = f;
+ 	f->private_data = cli;
++	mutex_lock(&fb_lock);
++	list_add(&cli->node, &fb_clients);
++	mutex_unlock(&fb_lock);
+ 	return 0;
+ }
+ 
+ static int fb_release(struct inode *inode, struct file *f)
+ {
+-	kfree(f->private_data);
++	struct fb_client *cli = f->private_data;
++
++	if (cli) {
++		mutex_lock(&fb_lock);
++		list_del(&cli->node);
++		mutex_unlock(&fb_lock);
++	}
++	kfree(cli);
+ 	f->private_data = NULL;
+ 	return 0;
+ }
+@@ -173,9 +716,32 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 			cli->seen_seq = seq;
+ 			cli->seen_gen = gen;
+ 			cli->mapped_gen = 0;
++			memset(cli->mapped_slot_gen, 0, sizeof(cli->mapped_slot_gen));
+ 		}
+ 		return -ENODEV;
+ 	}
++
++	spin_lock_irqsave(&fb_slot_lock, flags);
++	if (fb_active_slot >= 0 && fb_active_slot < FKI_FB_SLOTS && fb_slots[fb_active_slot].valid) {
++		struct fb_slot *s = &fb_slots[fb_active_slot];
++
++		info.width = s->width;
++		info.height = s->height;
++		info.stride = s->stride;
++		info.size = s->size;
++		info.active_slot = fb_active_slot;
++		info.active_offset = s->base_offset;
++		info.active_gen = s->gen;
++	} else {
++		info.width = fb_mode_width;
++		info.height = fb_mode_height;
++		info.stride = fb_mode_stride;
++		info.active_slot = -1;
++		info.active_offset = 0;
++		info.active_gen = 0;
++	}
++	spin_unlock_irqrestore(&fb_slot_lock, flags);
++
+ 	spin_lock_irqsave(&fb_cur_lock, flags);
+ 	cseq = fb_cur.seq;
+ 	pseq = fb_cur.pos_seq;
+@@ -197,6 +763,17 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 	if (copy_to_user(buf, (char *)&info + *pos, len))
+ 		return -EFAULT;
+ 	if (cli && *pos == 0) {
++		unsigned int s;
++
++		if (cli->mapped_gen && cli->mapped_gen != gen)
++			cli->mapped_gen = 0;
++		spin_lock_irqsave(&fb_slot_lock, flags);
++		for (s = 0; s < FKI_FB_SLOTS; s++) {
++			if (cli->mapped_slot_gen[s] &&
++			    (!fb_slots[s].valid || fb_slots[s].gen != cli->mapped_slot_gen[s]))
++				cli->mapped_slot_gen[s] = 0;
++		}
++		spin_unlock_irqrestore(&fb_slot_lock, flags);
+ 		cli->seen_gen = gen;
+ 		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
+ 			cli->seen_seq = seq;
+@@ -216,12 +793,28 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
+ 	struct fb_client *cli = f->private_data;
+ 	unsigned long flags;
+ 	u64 seq, cseq, pseq, gen;
++	bool hup = false;
+ 
+ 	poll_wait(f, &fb_wait, pt);
+ 	gen = (u64)atomic64_read(&fb_gen);
+ 	if (cli && cli->mapped_gen &&
+ 	    (!atomic_read(&fb_live) || cli->mapped_gen != gen))
+ 		return EPOLLHUP | EPOLLIN | EPOLLRDNORM;
++	if (cli) {
++		unsigned int s;
++
++		spin_lock_irqsave(&fb_slot_lock, flags);
++		for (s = 0; s < FKI_FB_SLOTS; s++) {
++			if (cli->mapped_slot_gen[s] &&
++			    (!atomic_read(&fb_live) || !fb_slots[s].valid || fb_slots[s].gen != cli->mapped_slot_gen[s])) {
++				hup = true;
++				break;
++			}
++		}
++		spin_unlock_irqrestore(&fb_slot_lock, flags);
++		if (hup)
++			return EPOLLHUP | EPOLLIN | EPOLLRDNORM;
++	}
+ 	seq = (u64)atomic64_read(&fb_seq);
+ 	spin_lock_irqsave(&fb_cur_lock, flags);
+ 	cseq = fb_cur.seq;
+@@ -241,6 +834,25 @@ static long fb_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 	unsigned long flags;
+ 	size_t bytes = 0;
+ 
++	if (cmd == FKI_FB_BEAT) {
++		long ret = -ENODEV;
++
++		/*
++		 * Counted while no other file maps the framebuffer (a reader of the copy) and surfaces could be mapped:
++		 * 1, or 0 when XnuDisplay is left copying. Under fb_lock: the words go with the foreign kernel's memory.
++		 */
++		mutex_lock(&fb_lock);
++		if (fb_ctl) {
++			ret = 0;
++			if (atomic_read(&fb_legacy_vmas) == (cli ? READ_ONCE(cli->legacy_vmas) : 0) &&
++			    !time_before(jiffies, READ_ONCE(fb_beat_off_until))) {
++				WRITE_ONCE(fb_ctl->present_beat, READ_ONCE(fb_ctl->present_beat) + 1);
++				ret = 1;
++			}
++		}
++		mutex_unlock(&fb_lock);
++		return ret;
++	}
+ 	if (cmd != FKI_FB_GET_CURSOR)
+ 		return -ENOTTY;
+ 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+@@ -276,6 +888,68 @@ static long fb_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 	return 0;
+ }
+ 
++#define FB_FAULT_AROUND 512UL	/* pages inserted per fault: a 4K-page 2 MiB window */
++
++static vm_fault_t fb_slot_insert(struct vm_area_struct *vma, unsigned long addr, struct page *pg)
++{
++	if (vma->vm_flags & VM_PFNMAP)
++		return vmf_insert_pfn(vma, addr, page_to_pfn(pg));
++	return vmf_insert_page(vma, addr, pg);
++}
++
++/*
++ * Slot mappings fill on fault. While the slot still has the generation the VMA was made for, its pages appear
++ * (a window around the faulting address); once the slot is gone or replaced (fb_slot_zap_locked() took the old pages
++ * out), every access maps fb_zero_page: a read-only, all-zero page, so a viewer that has not remapped yet reads
++ * black instead of unrelated foreign memory, and is not killed by SIGBUS.
++ */
++static vm_fault_t fb_slot_vm_fault(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	u64 gen = (u64)(uintptr_t)vma->vm_private_data;
++	unsigned long off = vmf->pgoff << PAGE_SHIFT;
++	unsigned long slot = off / FKI_FB_SLOT_STRIDE - 1;
++	unsigned long idx = (off % FKI_FB_SLOT_STRIDE) >> PAGE_SHIFT;
++	unsigned long fault_va = vmf->address & PAGE_MASK;
++	unsigned long vpage = (fault_va - vma->vm_start) >> PAGE_SHIFT;	/* page of the VMA; idx >= vpage */
++	unsigned long first, last, j;
++	struct fb_slot *s;
++	vm_fault_t ret;
++
++	mutex_lock(&fb_lock);
++	if (slot >= FKI_FB_SLOTS || !fb_slots[slot].valid || fb_slots[slot].gen != gen ||
++	    idx >= fb_slots[slot].npages) {
++		ret = fb_slot_insert(vma, fault_va, fb_zero_page);
++		mutex_unlock(&fb_lock);
++		return ret;
++	}
++	s = &fb_slots[slot];
++	ret = fb_slot_insert(vma, fault_va, s->pages[idx]);
++	if (ret & VM_FAULT_ERROR) {
++		mutex_unlock(&fb_lock);
++		return ret;
++	}
++	/* fault-around, so a frame copy does not fault once per page; PTEs already present are left alone */
++	first = vpage & ~(FB_FAULT_AROUND - 1);
++	last = min(first + FB_FAULT_AROUND, vma_pages(vma));
++	for (j = first; j < last; j++) {
++		unsigned long i = idx - vpage + j;
++
++		if (j == vpage)
++			continue;
++		if (i >= s->npages)
++			break;
++		if (fb_slot_insert(vma, vma->vm_start + (j << PAGE_SHIFT), s->pages[i]) & VM_FAULT_ERROR)
++			break;
++	}
++	mutex_unlock(&fb_lock);
++	return VM_FAULT_NOPAGE;
++}
++
++static const struct vm_operations_struct fb_slot_vm_ops = {
++	.fault = fb_slot_vm_fault,
++};
++
+ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ {
+ 	struct fb_client *cli = f->private_data;
+@@ -285,19 +959,46 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 	if (vma->vm_flags & (VM_WRITE | VM_EXEC))
+ 		return -EPERM;
+ 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
++
+ 	mutex_lock(&fb_lock);
++	if (off >= FKI_FB_SLOT_STRIDE) {
++		unsigned long slot = (off / FKI_FB_SLOT_STRIDE) - 1;
++		unsigned long soff = off % FKI_FB_SLOT_STRIDE;
++
++		if (slot < FKI_FB_SLOTS && fb_slots[slot].valid) {
++			struct fb_slot *s = &fb_slots[slot];
++
++			err = -EINVAL;
++			if (soff <= s->size && len <= s->size - soff) {
++				/*
++				 * Populated on fault (fb_slot_vm_fault), not here: the VMA joins f_mapping's i_mmap only after
++				 * ->mmap returns, so pages inserted here could escape an fb_slot_zap_locked() that runs in
++				 * between. A fault comes after the link and takes fb_lock.
++				 */
++				if (is_zone_device_page(s->pages[soff >> PAGE_SHIFT]))
++					vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
++				else
++					vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
++				vma->vm_ops = &fb_slot_vm_ops;
++				vma->vm_private_data = (void *)(uintptr_t)s->gen;
++				err = 0;
++				if (cli)
++					cli->mapped_slot_gen[slot] = s->gen;
++			}
++		}
++		mutex_unlock(&fb_lock);
++		return err;
++	}
++
+ 	if (fb_info.size) {
+ 		err = -EINVAL;
+ 		if (off <= fb_info.size && len <= fb_info.size - off) {
+ 			unsigned long n = len >> PAGE_SHIFT, i;
+ 			struct page *pg0 = fki_foreign_page(fb_pa + off);
+ 
++			fb_sync_active_to_legacy_locked();
++
+ 			if (pg0 && !is_zone_device_page(pg0)) {
+-				/*
+-				 * Refcounted normal-cacheable mapping so dynamically allocated guest DRAM
+-				 * (ZONE_MOVABLE / CMA / alloc_contig) cannot be recycled while mapped.
+-				 * Static carve-out (ZONE_DEVICE) falls through to remap_pfn_range().
+-				 */
+ 				put_page(pg0);
+ 				vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
+ 				err = 0;
+@@ -316,11 +1017,16 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 			} else {
+ 				if (pg0)
+ 					put_page(pg0);
+-				/* Normal cacheable mapping for static carve-out (ZONE_DEVICE) or untracked regions */
+ 				err = remap_pfn_range(vma, vma->vm_start, (fb_pa + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
+ 			}
+-			if (!err && cli)
+-				cli->mapped_gen = (u64)atomic64_read(&fb_gen);
++			if (!err) {
++				vma->vm_ops = &fb_legacy_vm_ops;
++				atomic_inc(&fb_legacy_vmas);
++				if (cli)
++					cli->legacy_vmas++;
++				if (cli)
++					cli->mapped_gen = (u64)atomic64_read(&fb_gen);
++			}
+ 		}
+ 	}
+ 	mutex_unlock(&fb_lock);
+@@ -347,10 +1053,17 @@ static struct miscdevice fb_dev = {
+ 
+ int fki_fb_init(void)
+ {
+-	int err = misc_register(&fb_dev);
++	int err;
+ 
+-	if (err)
++	fb_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!fb_zero_page)
++		return -ENOMEM;
++	err = misc_register(&fb_dev);
++	if (err) {
+ 		fb_dev.this_device = NULL;
++		__free_page(fb_zero_page);
++		fb_zero_page = NULL;
++	}
+ 	return err;
+ }
+ 
+@@ -359,4 +1072,8 @@ void fki_fb_exit(void)
+ 	if (fb_dev.this_device)
+ 		misc_deregister(&fb_dev);
+ 	fb_dev.this_device = NULL;
++	/* a mapping holds its file and the file this module, so no slot VMA can still reach the page here */
++	if (fb_zero_page)
++		__free_page(fb_zero_page);
++	fb_zero_page = NULL;
+ }
+diff --git a/kexts/XnuDisplay/XnuDisplay.cpp b/kexts/XnuDisplay/XnuDisplay.cpp
+index d9c2816..d89a551 100644
+--- a/kexts/XnuDisplay/XnuDisplay.cpp
++++ b/kexts/XnuDisplay/XnuDisplay.cpp
+@@ -813,6 +813,7 @@ bool XnuDisplay::publish(IOSurface *surface)
+     __sync_synchronize();
+     fControl->frameSeq = (fControl->frameSeq | 1) + 1;
+     fPublishes++;
++    linux64_fb_notify();   // xnulinux: /dev/xnu-fb takes the frame from the control words now
+     return true;
+ }
+ 
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index 886a94f..02add8a 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -27,12 +27,18 @@
+ #include <unistd.h>
+ 
+ /* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info (32 bytes legacy, 48 bytes with seq/cursor_seq,
+- * or 72 bytes with live guest cursor position); poll() sleeps until a new frame or cursor arrives. */
++ * 72 bytes with live guest cursor position, or 88 bytes with zero-copy IOSurface slot info); poll() sleeps until a new
++ * frame, cursor change, or slot invalidation arrives. */
++#define FKI_FB_SLOTS 8
++#define FKI_FB_SLOT_STRIDE (64UL << 20)
+ struct xnu_fb_info {
+ 	uint32_t width, height, stride, flags;
+ 	uint64_t size, seq, cursor_seq, cursor_pos_seq;
+ 	int32_t cursor_x, cursor_y;
+ 	uint32_t cursor_visible, has_cursor_pos;
++	int32_t active_slot;
++	uint32_t active_offset;
++	uint64_t active_gen;
+ };
+ struct fki_fb_info {
+ 	uint32_t magic, width, height, stride, format, reserved;
+@@ -42,6 +48,9 @@ struct fki_fb_info {
+ 	uint64_t cursor_pos_seq;
+ 	int32_t cursor_x, cursor_y;
+ 	uint32_t cursor_visible, cursor_pad;
++	int32_t active_slot;
++	uint32_t active_offset;
++	uint64_t active_gen;
+ };
+ #define FKI_FB_MAGIC 0x62664b46u
+ #define FKI_FB_CURSOR_MAX 128
+@@ -53,6 +62,9 @@ struct fki_fb_cursor_req {
+ 	uint64_t pixels_ptr;
+ };
+ #define FKI_FB_GET_CURSOR _IOWR('F', 1, struct fki_fb_cursor_req)
++/* this program shows WindowServer's surfaces itself: counted at least every 200 ms, XnuDisplay names them instead of
++ * copying each frame into the framebuffer (fki_fb_export_ctl in fki-ko/fki.h) */
++#define FKI_FB_BEAT _IO('F', 2)
+ 
+ static int fb_get_info(int fd, struct xnu_fb_info *info)
+ {
+@@ -73,10 +85,25 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
+ 		.cursor_y = n >= 64 ? fi.cursor_y : 0,
+ 		.cursor_visible = n >= 68 ? fi.cursor_visible : 1u,
+ 		.has_cursor_pos = n >= 68 ? 1u : 0u,
++		.active_slot = n >= 88 ? fi.active_slot : -1,
++		.active_offset = n >= 88 ? fi.active_offset : 0u,
++		.active_gen = n >= 88 ? fi.active_gen : 0u,
+ 	};
+ 	return 0;
+ }
+ 
++static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS], uint64_t gens[FKI_FB_SLOTS])
++{
++	for (int s = 0; s < FKI_FB_SLOTS; s++) {
++		if (maps[s]) {
++			munmap(maps[s], sizes[s]);
++			maps[s] = NULL;
++		}
++		sizes[s] = 0;
++		gens[s] = 0;
++	}
++}
++
+ /* SDL2 ABI constants (from SDL2 2.x headers, stable across 2.0..2.30). */
+ #define SDL_INIT_VIDEO                0x00000020u
+ #define SDL_WINDOWPOS_UNDEFINED       0x1fff0000
+@@ -1475,33 +1502,217 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
+ 	return 0;
+ }
+ 
++/*
++ * Zero-copy frames (fki_fb.c slots) are WindowServer's own IOSurfaces. XnuDisplay completes a swap before its pixels are
++ * drawn, so WindowServer may draw a later frame into a presented surface about one frame period after it is shown: a
++ * viewer that reads it late (waiting for its frame slot, a vsync'd present, three passes over 16 MB and the texture
++ * upload) shows a torn mix of two frames. The watcher thread therefore copies each new frame whole into a private
++ * snapshot the moment /dev/xnu-fb wakes it (one memcpy, about a millisecond), and the main thread draws from that.
++ * Two snapshot buffers: the main thread holds one (busy) while the watcher fills the other.
++ */
++struct fb_snapshots {
++	pthread_mutex_t lock;
++	uint8_t *buf[2];
++	size_t cap[2];
++	uint32_t width[2], height[2], stride[2];
++	uint64_t seq[2];
++	int ready;	/* the newest complete snapshot not yet taken by the main thread, or -1 */
++	int busy;	/* the snapshot the main thread is drawing from, or -1 */
++	/* statistics since the last report (fb_stats_report), under lock */
++	uint64_t guest_frames;		/* fki_fb_info.seq advanced by */
++	uint64_t taken;			/* snapshots made */
++	uint64_t missed;		/* guest frames never snapshotted (seq jumped by more than one) */
++	uint64_t replaced;		/* snapshots overwritten before the main thread drew them */
++	uint64_t rewritten;		/* surfaces already changing again right after the copy: a late read would tear */
++	uint64_t copy_ns, copy_max_ns;
++	uint64_t wake_ns, wake_max_ns;	/* from poll() waking to the snapshot being ready */
++	uint64_t last_seq;
++};
++
+ struct fb_watcher_ctx {
+ 	int fb_fd;
+ 	int (*push_event)(union sdl_event *);
+ 	volatile sig_atomic_t remap_needed;
+ 	volatile sig_atomic_t stop_watcher;
++	int zerocopy;		/* snapshot zero-copy slots (0: XNU_FB_ZEROCOPY=0, the viewer reads the legacy copy) */
++	struct fb_snapshots *snaps;
++	void *maps[FKI_FB_SLOTS];	/* the watcher's own slot mappings */
++	size_t map_sizes[FKI_FB_SLOTS];
++	uint64_t map_gens[FKI_FB_SLOTS];
+ };
+ 
++/* Copy the active slot's frame into a snapshot buffer. Returns 1 if a snapshot was published. */
++static int fb_snapshot_frame(struct fb_watcher_ctx *ctx, const struct xnu_fb_info *info, uint64_t woke_ns)
++{
++	struct fb_snapshots *sn = ctx->snaps;
++	int s = info->active_slot;
++	if (s < 0 || s >= FKI_FB_SLOTS || !info->size || !info->width || !info->height)
++		return 0;
++	uint32_t stride = info->stride ? info->stride : info->width * 4u;
++	size_t need = (size_t)stride * info->height;
++	if (!ctx->maps[s] || ctx->map_gens[s] != info->active_gen || ctx->map_sizes[s] != (size_t)info->size) {
++		if (ctx->maps[s])
++			munmap(ctx->maps[s], ctx->map_sizes[s]);
++		ctx->maps[s] = mmap(NULL, (size_t)info->size, PROT_READ, MAP_SHARED, ctx->fb_fd,
++				    (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
++		if (ctx->maps[s] == MAP_FAILED) {
++			ctx->maps[s] = NULL;
++			ctx->map_sizes[s] = 0;
++			ctx->map_gens[s] = 0;
++			return 0;
++		}
++		ctx->map_sizes[s] = (size_t)info->size;
++		ctx->map_gens[s] = info->active_gen;
++	}
++	if ((size_t)info->active_offset + need > ctx->map_sizes[s])
++		return 0;
++	const uint8_t *src = (const uint8_t *)ctx->maps[s] + info->active_offset;
++
++	pthread_mutex_lock(&sn->lock);
++	int w = sn->busy == 0 ? 1 : sn->busy == 1 ? 0 : (sn->ready == 0 ? 1 : 0);
++	if (sn->ready == w) {
++		sn->ready = -1;
++		sn->replaced++;
++	}
++	pthread_mutex_unlock(&sn->lock);
++	if (sn->cap[w] < need) {
++		uint8_t *nb = realloc(sn->buf[w], need);
++		if (!nb)
++			return 0;
++		sn->buf[w] = nb;
++		sn->cap[w] = need;
++	}
++	uint64_t t0 = monotonic_ns();
++	memcpy(sn->buf[w], src, need);
++	uint64_t t1 = monotonic_ns();
++	/* Did WindowServer start drawing into the surface while we copied? Sample 32 rows, 256 bytes each. */
++	int changed = 0;
++	for (uint32_t k = 0; k < 32 && !changed; k++) {
++		uint32_t y = (uint32_t)(((uint64_t)k * info->height) / 32u);
++		size_t off = (size_t)y * stride + (size_t)((k * 997u) % (stride > 256 ? stride - 256 : 1)) / 4u * 4u;
++		if (memcmp(sn->buf[w] + off, src + off, 256) != 0)
++			changed = 1;
++	}
++
++	pthread_mutex_lock(&sn->lock);
++	sn->width[w] = info->width;
++	sn->height[w] = info->height;
++	sn->stride[w] = stride;
++	sn->seq[w] = info->seq;
++	sn->ready = w;
++	sn->taken++;
++	if (sn->last_seq && info->seq > sn->last_seq) {
++		sn->guest_frames += info->seq - sn->last_seq;
++		sn->missed += info->seq - sn->last_seq - 1;
++	}
++	sn->last_seq = info->seq;
++	sn->rewritten += (uint64_t)changed;
++	sn->copy_ns += t1 - t0;
++	if (t1 - t0 > sn->copy_max_ns)
++		sn->copy_max_ns = t1 - t0;
++	sn->wake_ns += t1 - woke_ns;
++	if (t1 - woke_ns > sn->wake_max_ns)
++		sn->wake_max_ns = t1 - woke_ns;
++	pthread_mutex_unlock(&sn->lock);
++	return 1;
++}
++
++static void fb_watcher_unmap(struct fb_watcher_ctx *ctx)
++{
++	for (int s = 0; s < FKI_FB_SLOTS; s++) {
++		if (ctx->maps[s])
++			munmap(ctx->maps[s], ctx->map_sizes[s]);
++		ctx->maps[s] = NULL;
++		ctx->map_sizes[s] = 0;
++		ctx->map_gens[s] = 0;
++	}
++}
++
+ static void *fb_watcher_thread(void *arg)
+ {
+ 	struct fb_watcher_ctx *ctx = (struct fb_watcher_ctx *)arg;
+ 	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
++	uint64_t last_seq = 0;
+ 	while (!g_stop && !ctx->stop_watcher) {
+ 		int r = poll(&pfd, 1, 200);
++		if (ctx->zerocopy)
++			ioctl(ctx->fb_fd, FKI_FB_BEAT);
+ 		if (r > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+-			if (pfd.revents & POLLHUP)
++			uint64_t woke = monotonic_ns();
++			if (pfd.revents & POLLHUP) {
+ 				ctx->remap_needed = 1;
++				fb_watcher_unmap(ctx);
++			}
++			/* Reading the info clears the poll state for this file (fb_read), so no pause is needed before the
++			 * next poll() as long as the read works. */
++			struct xnu_fb_info info;
++			int read_ok = ctx->snaps && fb_get_info(ctx->fb_fd, &info) == 0;
++			if (read_ok && ctx->zerocopy && info.seq != last_seq && info.active_slot >= 0) {
++				if (fb_snapshot_frame(ctx, &info, woke))
++					last_seq = info.seq;
++			} else if (read_ok && info.active_slot < 0) {
++				last_seq = 0;
++			}
+ 			union sdl_event uev = {0};
+ 			uev.type = SDL_USEREVENT;
+ 			ctx->push_event(&uev);
+-			/* Wait briefly so the main thread's pread() clears the poll state before we re-poll. */
+-			struct timespec ts = { 0, 2000000 }; /* 2 ms */
+-			nanosleep(&ts, NULL);
++			if (!read_ok) {
++				struct timespec ts = { 0, 2000000 }; /* 2 ms: let the main thread's read clear the poll state */
++				nanosleep(&ts, NULL);
++			}
+ 		}
+ 	}
++	fb_watcher_unmap(ctx);
+ 	return NULL;
+ }
+ 
++/* Display statistics, logged every 10 s while frames arrive (or always with XNU_VIEWER_STATS=1). */
++struct fb_render_stats {
++	uint64_t presents, frames_drawn, upload_ns, upload_max_ns, present_ns, present_max_ns;
++	uint64_t second_start_ns, second_frames, peak_fps;
++	uint64_t report_ns;
++};
++
++static void fb_stats_report(struct fb_snapshots *sn, struct fb_render_stats *rs, uint64_t now, int always, int zerocopy)
++{
++	if (!rs->report_ns) {
++		rs->report_ns = now;
++		return;
++	}
++	if (now - rs->report_ns < 10000000000ULL)
++		return;
++	double secs = (double)(now - rs->report_ns) / 1e9;
++	rs->report_ns = now;
++	uint64_t taken = 0, missed = 0, replaced = 0, rewritten = 0, gframes = 0, cns = 0, cmax = 0, wns = 0, wmax = 0;
++	if (sn) {
++		pthread_mutex_lock(&sn->lock);
++		taken = sn->taken; missed = sn->missed; replaced = sn->replaced; rewritten = sn->rewritten;
++		gframes = sn->guest_frames; cns = sn->copy_ns; cmax = sn->copy_max_ns; wns = sn->wake_ns; wmax = sn->wake_max_ns;
++		sn->taken = sn->missed = sn->replaced = sn->rewritten = sn->guest_frames = 0;
++		sn->copy_ns = sn->copy_max_ns = sn->wake_ns = sn->wake_max_ns = 0;
++		pthread_mutex_unlock(&sn->lock);
++	}
++	if (rs->frames_drawn || taken || always)
++		fprintf(stderr,
++			"xnu-sdl-viewer: stats %.0fs (%s): guest frames %llu, snapshots %llu (missed %llu, replaced %llu, "
++			"surface rewritten right after copy %llu), copy mean %llu us max %llu us, wake-to-snapshot mean %llu us "
++			"max %llu us; drawn %llu (%.1f/s, peak %llu/s), presents %llu, scan+upload mean %llu us max %llu us, "
++			"present mean %llu us max %llu us\n",
++			secs, zerocopy ? "zero-copy snapshots" : "legacy copy",
++			(unsigned long long)gframes, (unsigned long long)taken, (unsigned long long)missed,
++			(unsigned long long)replaced, (unsigned long long)rewritten,
++			(unsigned long long)(taken ? cns / taken / 1000 : 0), (unsigned long long)(cmax / 1000),
++			(unsigned long long)(taken ? wns / taken / 1000 : 0), (unsigned long long)(wmax / 1000),
++			(unsigned long long)rs->frames_drawn, (double)rs->frames_drawn / secs, (unsigned long long)rs->peak_fps,
++			(unsigned long long)rs->presents,
++			(unsigned long long)(rs->frames_drawn ? rs->upload_ns / rs->frames_drawn / 1000 : 0),
++			(unsigned long long)(rs->upload_max_ns / 1000),
++			(unsigned long long)(rs->presents ? rs->present_ns / rs->presents / 1000 : 0),
++			(unsigned long long)(rs->present_max_ns / 1000));
++	rs->presents = rs->frames_drawn = rs->upload_ns = rs->upload_max_ns = rs->present_ns = rs->present_max_ns = 0;
++	rs->peak_fps = 0;
++}
++
+ /*
+  * Watchdog: when the compositor dies (KWin crashed and was restarted), NVIDIA's EGL can leave the main thread in
+  * SDL_RenderPresent waiting on a DRM syncobj that is never signalled. The viewer then lived on with no window, still
+@@ -1738,10 +1949,13 @@ int main(int argc, char **argv)
+ 
+ 	int fb_fd = -1;
+ 	int is_dev_fb = 0;
+-	struct xnu_fb_info fb_info = {0};
++	struct xnu_fb_info fb_info = { .active_slot = -1 };
+ 	size_t fb_map_bytes = 0;
+ 	uint32_t fb_stride = 0;
+ 	void *fb_map = NULL;
++	void *slot_maps[FKI_FB_SLOTS] = {0};
++	size_t slot_sizes[FKI_FB_SLOTS] = {0};
++	uint64_t slot_gens[FKI_FB_SLOTS] = {0};
+ 
+ 	if (!user_fb) {
+ 		if (probe_dev_fb("/dev/xnu-fb", &fb_fd, &fb_info) == 0) {
+@@ -1782,7 +1996,7 @@ int main(int argc, char **argv)
+ 			height = (int)fb_info.height;
+ 		fb_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
+ 		fb_map_bytes = (size_t)fb_info.size;
+-		if (fb_map_bytes > 0) {
++		if (fb_map_bytes > 0 && fb_info.active_slot < 0) {
+ 			fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
+ 			if (fb_map == MAP_FAILED) {
+ 				fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
+@@ -1958,7 +2172,13 @@ int main(int argc, char **argv)
+ 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
+ 	pthread_t watcher_tid;
+ 	int watcher_started = 0;
+-	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
++	const char *env_zc = getenv("XNU_FB_ZEROCOPY");
++	int fb_zerocopy = !(env_zc && env_zc[0] == '0');	/* 0: read the guest's legacy copy (A/B, or if snapshots tear) */
++	int stats_always = env_truthy("XNU_VIEWER_STATS");
++	static struct fb_snapshots snaps = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = -1, .busy = -1 };
++	struct fb_render_stats rstats = {0};
++	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent, .zerocopy = fb_zerocopy,
++					      .snaps = &snaps };
+ 	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
+ 	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
+ 		watcher_started = 1;
+@@ -2067,6 +2287,11 @@ int main(int argc, char **argv)
+ 				watcher_started = 0;
+ 				watcher_ctx.stop_watcher = 0;
+ 			}
++			pthread_mutex_lock(&snaps.lock);
++			snaps.ready = -1;
++			snaps.last_seq = 0;
++			pthread_mutex_unlock(&snaps.lock);
++			unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
+ 			if (fb_map) {
+ 				munmap(fb_map, fb_map_bytes);
+ 				fb_map = NULL;
+@@ -2139,6 +2364,7 @@ int main(int argc, char **argv)
+ 			if (is_dev_fb && fb_fd >= 0) {
+ 				if (watcher_ctx.remap_needed) {
+ 					watcher_ctx.remap_needed = 0;
++					unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
+ 					if (fb_map) {
+ 						munmap(fb_map, fb_map_bytes);
+ 						fb_map = NULL;
+@@ -2177,6 +2403,7 @@ int main(int argc, char **argv)
+ 					fb_stride = new_stride;
+ 					if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
+ 					    ((int)fb_info.width != width || (int)fb_info.height != height)) {
++						int old_scale_div = width >= 2000 ? 2 : 1;
+ 						width = (int)fb_info.width;
+ 						height = (int)fb_info.height;
+ 						void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+@@ -2188,27 +2415,102 @@ int main(int argc, char **argv)
+ 							need_coord_refresh = 1;
+ 							force_full = 1;
+ 						}
++						if (cursor_buf && fb_info.cursor_seq && (width >= 2000 ? 2 : 1) != old_scale_div) {
++							update_guest_cursor(&sdl, ren, fb_fd, &guest_cursor, &cur_ov, cursor_buf,
++									    width >= 2000 ? 2 : 1, tp_grabbed);
++							cursor_overlay_dirty = 1;
++						}
+ 					}
+ 				} else {
+ 					/* Guest stopped / unexported: release refcounted framebuffer pages immediately. */
++					unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
+ 					if (fb_map) {
+ 						munmap(fb_map, fb_map_bytes);
+ 						fb_map = NULL;
+ 					}
+ 					fb_map_bytes = 0;
++					fb_info.active_slot = -1;
+ 					use_fb_events = 0;
+ 					last_seq = 0;
+ 					force_full = 1;
+ 				}
+ 			}
+ 
+-			refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
+-			if (fb_map && fb_map_bytes >= (size_t)height * (size_t)fb_stride) {
+-				if (shadow_bytes != fb_map_bytes) {
+-					uint8_t *ns = realloc(shadow, fb_map_bytes);
++			const uint8_t *src = NULL;
++			size_t src_bytes = 0;
++			int snap_idx = -1;
++			int zc_active = is_dev_fb && fb_fd >= 0 && fb_zerocopy && fb_info.active_slot >= 0 &&
++					fb_info.active_slot < FKI_FB_SLOTS && fb_info.size > 0;
++			if (zc_active && watcher_started) {
++				/* Draw from the watcher's snapshot (see struct fb_snapshots); with no new one, from the shadow,
++				 * which holds what the texture shows. */
++				if (fb_map) {
++					munmap(fb_map, fb_map_bytes);
++					fb_map = NULL;
++				}
++				unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
++				pthread_mutex_lock(&snaps.lock);
++				if (snaps.ready >= 0) {
++					int r = snaps.ready;
++					snaps.ready = -1;
++					if (snaps.width[r] == (uint32_t)width && snaps.height[r] == (uint32_t)height &&
++					    snaps.stride[r] == fb_stride) {
++						snaps.busy = r;
++						snap_idx = r;
++					}
++				}
++				pthread_mutex_unlock(&snaps.lock);
++				if (snap_idx >= 0) {
++					src = snaps.buf[snap_idx];
++					src_bytes = (size_t)fb_stride * (size_t)height;
++					seq_changed = 1;
++				} else if (shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height) {
++					src = shadow;
++					src_bytes = shadow_bytes;
++					seq_changed = 0;
++				}
++			} else if (zc_active) {
++				/* Zero-copy IOSurface slot active: release legacy offset-0 mapping so guest skips copySurface(). */
++				if (fb_map) {
++					munmap(fb_map, fb_map_bytes);
++					fb_map = NULL;
++				}
++				int s = fb_info.active_slot;
++				if (!slot_maps[s] || slot_gens[s] != fb_info.active_gen || slot_sizes[s] != (size_t)fb_info.size) {
++					if (slot_maps[s]) {
++						munmap(slot_maps[s], slot_sizes[s]);
++						slot_maps[s] = NULL;
++					}
++					void *m = mmap(NULL, (size_t)fb_info.size, PROT_READ, MAP_SHARED, fb_fd,
++						       (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
++					if (m != MAP_FAILED) {
++						slot_maps[s] = m;
++						slot_sizes[s] = (size_t)fb_info.size;
++						slot_gens[s] = fb_info.active_gen;
++					} else {
++						slot_sizes[s] = 0;
++						slot_gens[s] = 0;
++					}
++				}
++				if (slot_maps[s] && fb_info.active_offset < slot_sizes[s]) {
++					src = (const uint8_t *)slot_maps[s] + fb_info.active_offset;
++					src_bytes = slot_sizes[s] - fb_info.active_offset;
++				}
++			} else {
++				refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
++				if (fb_map) {
++					src = (const uint8_t *)fb_map;
++					src_bytes = fb_map_bytes;
++				}
++			}
++
++			size_t frame_need = (size_t)height * (size_t)fb_stride;
++			if (src && src_bytes >= frame_need) {
++				if (shadow_bytes != frame_need) {
++					uint8_t *ns = realloc(shadow, frame_need);
+ 					if (ns) {
+ 						shadow = ns;
+-						shadow_bytes = fb_map_bytes;
++						shadow_bytes = frame_need;
+ 					} else {
+ 						free(shadow);
+ 						shadow = NULL;
+@@ -2217,7 +2519,6 @@ int main(int argc, char **argv)
+ 					force_full = 1;
+ 				}
+ 
+-				const uint8_t *src = (const uint8_t *)fb_map;
+ 				struct dirty_band bands[MAX_DIRTY_BANDS];
+ 				int nbands = 0;
+ 
+@@ -2247,6 +2548,7 @@ int main(int argc, char **argv)
+ 				}
+ 
+ 				if (nbands > 0 || cursor_overlay_dirty) {
++					uint64_t up0 = monotonic_ns();
+ 					for (int bi = 0; bi < nbands; bi++) {
+ 						int y0 = bands[bi].y0;
+ 						int y1 = bands[bi].y1;
+@@ -2254,7 +2556,7 @@ int main(int argc, char **argv)
+ 						int x1 = bands[bi].x1;
+ 						size_t span_bytes = (size_t)(x1 - x0) * 4u;
+ 						size_t x_byte = (size_t)x0 * 4u;
+-						if (shadow) {
++						if (shadow && src != shadow) {
+ 							for (int y = y0; y <= y1; y++) {
+ 								size_t off = (size_t)y * (size_t)fb_stride + x_byte;
+ 								memcpy(shadow + off, src + off, span_bytes);
+@@ -2265,6 +2567,20 @@ int main(int argc, char **argv)
+ 								  src + (size_t)y0 * (size_t)fb_stride + x_byte,
+ 								  (int)fb_stride);
+ 					}
++					uint64_t up1 = monotonic_ns();
++					if (nbands > 0) {
++						rstats.frames_drawn++;
++						rstats.upload_ns += up1 - up0;
++						if (up1 - up0 > rstats.upload_max_ns)
++							rstats.upload_max_ns = up1 - up0;
++						if (up1 - rstats.second_start_ns >= 1000000000ULL) {
++							if (rstats.second_frames > rstats.peak_fps)
++								rstats.peak_fps = rstats.second_frames;
++							rstats.second_start_ns = up1;
++							rstats.second_frames = 0;
++						}
++						rstats.second_frames++;
++					}
+ 					if (force_full)
+ 						sdl.RenderClear(ren);
+ 					sdl.RenderCopy(ren, tex, NULL, NULL);
+@@ -2277,11 +2593,24 @@ int main(int argc, char **argv)
+ 						};
+ 						sdl.RenderCopy(ren, cur_ov.tex, NULL, &cdst);
+ 					}
++					uint64_t pr0 = monotonic_ns();
+ 					sdl.RenderPresent(ren);
++					uint64_t pr1 = monotonic_ns();
++					rstats.presents++;
++					rstats.present_ns += pr1 - pr0;
++					if (pr1 - pr0 > rstats.present_max_ns)
++						rstats.present_max_ns = pr1 - pr0;
+ 					if (nbands > 0)
+ 						force_full = 0;
+ 				}
+ 			}
++			if (snap_idx >= 0) {
++				pthread_mutex_lock(&snaps.lock);
++				snaps.busy = -1;
++				pthread_mutex_unlock(&snaps.lock);
++			}
++			fb_stats_report(watcher_started && zc_active ? &snaps : NULL, &rstats, monotonic_ns(), stats_always,
++					zc_active);
+ 		}
+ 
+ 		now = monotonic_ns();
+@@ -2330,6 +2659,7 @@ int main(int argc, char **argv)
+ 	release_held_mods(&vi);
+ 	free(shadow);
+ 
++	unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
+ 	if (fb_map)
+ 		munmap(fb_map, fb_map_bytes);
+ 	if (fb_fd >= 0)
+diff --git a/tools/hosted/xnu-vnc/xnu-vnc.c b/tools/hosted/xnu-vnc/xnu-vnc.c
+index b21a39e..66967b7 100644
+--- a/tools/hosted/xnu-vnc/xnu-vnc.c
++++ b/tools/hosted/xnu-vnc/xnu-vnc.c
+@@ -22,6 +22,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -29,9 +30,109 @@
+ struct fki_fb_info {	/* fki-ko/fki.h */
+ 	uint32_t magic, width, height, stride, format, reserved;
+ 	uint64_t size;
++	uint64_t seq;
++	uint64_t cursor_seq;
++	uint64_t cursor_pos_seq;
++	int32_t  cursor_x;
++	int32_t  cursor_y;
++	uint32_t cursor_visible;
++	uint32_t cursor_pad;
++	int32_t  active_slot;
++	uint32_t active_offset;
++	uint64_t active_gen;
+ };
+ #define FKI_FB_MAGIC 0x62664b46u
+ #define FKI_FB_BGRA8888 1
++#define FKI_FB_SLOTS 8
++#define FKI_FB_SLOT_STRIDE (64ULL * 1024 * 1024)
++#define FKI_FB_BEAT _IO('F', 2)	/* fki-ko/fki.h: XnuDisplay names its surfaces while this is counted */
++
++struct fb_state {
++	int fd;
++	const uint8_t *legacy;
++	size_t legacy_size;
++	const uint8_t *slot[FKI_FB_SLOTS];
++	size_t slot_size[FKI_FB_SLOTS];
++	uint64_t slot_gen[FKI_FB_SLOTS];
++};
++
++static int fb_read_info(int fd, struct fki_fb_info *info)
++{
++	memset(info, 0, sizeof(*info));
++	info->active_slot = -1;
++	ssize_t n = pread(fd, info, sizeof(*info), 0);
++	if (n < 32)
++		return -1;
++	return 0;
++}
++
++static void fb_unmap_legacy(struct fb_state *st)
++{
++	if (st->legacy) {
++		munmap((void *)st->legacy, st->legacy_size);
++		st->legacy = NULL;
++		st->legacy_size = 0;
++	}
++}
++
++static void fb_unmap_all(struct fb_state *st)
++{
++	fb_unmap_legacy(st);
++	for (int i = 0; i < FKI_FB_SLOTS; i++) {
++		if (st->slot[i]) {
++			munmap((void *)st->slot[i], st->slot_size[i]);
++			st->slot[i] = NULL;
++			st->slot_size[i] = 0;
++			st->slot_gen[i] = 0;
++		}
++	}
++}
++
++/*
++ * Return a pointer to the current frame's pixels for the given fki_fb_info.
++ * Prefers the active zero-copy slot so fb_legacy_vmas stays 0 and XnuDisplay
++ * skips its 16 MB per-frame memcpy. Falls back to offset 0 only when no slot
++ * is active yet.
++ */
++static const uint8_t *fb_map_current(struct fb_state *st, const struct fki_fb_info *info)
++{
++	if (info->active_slot >= 0 && info->active_slot < FKI_FB_SLOTS && info->active_gen) {
++		int s = info->active_slot;
++		/* info->size is the slot's whole mapping, plane 0's offset included (fki_fb.c: fb_read, fb_mmap). */
++		size_t need = (size_t)info->size;
++
++		if (info->active_offset >= need)
++			return NULL;
++
++		fb_unmap_legacy(st);
++		if (!st->slot[s] || st->slot_gen[s] != info->active_gen || st->slot_size[s] < need) {
++			if (st->slot[s]) {
++				munmap((void *)st->slot[s], st->slot_size[s]);
++				st->slot[s] = NULL;
++				st->slot_size[s] = 0;
++				st->slot_gen[s] = 0;
++			}
++			void *p = mmap(NULL, need, PROT_READ, MAP_SHARED, st->fd,
++				       (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
++			if (p != MAP_FAILED) {
++				st->slot[s] = p;
++				st->slot_size[s] = need;
++				st->slot_gen[s] = info->active_gen;
++			}
++		}
++		if (st->slot[s])
++			return st->slot[s] + info->active_offset;
++	}
++	if (!st->legacy || st->legacy_size < info->size) {
++		fb_unmap_legacy(st);
++		void *p = mmap(NULL, info->size, PROT_READ, MAP_SHARED, st->fd, 0);
++		if (p == MAP_FAILED)
++			return NULL;
++		st->legacy = p;
++		st->legacy_size = info->size;
++	}
++	return st->legacy;
++}
+ 
+ #define TILE 64
+ #define EV_SYN 0
+@@ -243,7 +344,7 @@ int main(int argc, char **argv)
+ 
+ 	int fd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
+ 	struct fki_fb_info info;
+-	if (fd < 0 || read(fd, &info, sizeof(info)) != sizeof(info)) {
++	if (fd < 0 || fb_read_info(fd, &info) < 0) {
+ 		fprintf(stderr, "xnu-vnc: /dev/xnu-fb: %s (is the hosted system running, with fki.ko and xnu.ko that export it?)\n",
+ 			strerror(errno));
+ 		return 1;
+@@ -254,11 +355,7 @@ int main(int argc, char **argv)
+ 			info.stride, info.format);
+ 		return 1;
+ 	}
+-	const uint8_t *fb = mmap(NULL, info.size, PROT_READ, MAP_SHARED, fd, 0);
+-	if (fb == MAP_FAILED) {
+-		perror("xnu-vnc: mmap /dev/xnu-fb");
+-		return 1;
+-	}
++	struct fb_state fb_st = { .fd = fd };
+ 	fb_w = (int)info.width;
+ 	fb_h = (int)info.height;
+ 	if (input_path) {
+@@ -313,11 +410,20 @@ int main(int argc, char **argv)
+ 	s->ptrAddEvent = pointer_event;
+ 	s->newClientHook = new_client;
+ 	s->cursor = arrow();
+-	for (int y = 0; y < fb_h; y++)
+-		memcpy(s->frameBuffer + (size_t)y * fb_w * 4, fb + (size_t)y * info.stride, (size_t)fb_w * 4);
++	memset(s->frameBuffer, 0, (size_t)fb_w * fb_h * 4);
++	if (info.active_slot >= 0) {
++		const uint8_t *fb = fb_map_current(&fb_st, &info);
++		if (fb) {
++			for (int y = 0; y < fb_h; y++)
++				memcpy(s->frameBuffer + (size_t)y * fb_w * 4, fb + (size_t)y * info.stride,
++				       (size_t)fb_w * 4);
++		}
++		fb_unmap_all(&fb_st);
++	}
+ 	rfbInitServer(s);
+ 	if (s->listenSock < 0) {
+ 		fprintf(stderr, "xnu-vnc: cannot listen on %s:%d\n", listen_addr, port);
++		fb_unmap_all(&fb_st);
+ 		return 1;
+ 	}
+ 	fprintf(stderr, "xnu-vnc: %dx%d on %s:%d%s\n", fb_w, fb_h, listen_addr, port, passwords[0] ? ", password" : "");
+@@ -327,6 +433,7 @@ int main(int argc, char **argv)
+ 	const uint64_t period = 1000000 / fps;
+ 	const int tiles_x = (fb_w + TILE - 1) / TILE, tiles_y = (fb_h + TILE - 1) / TILE;
+ 	uint8_t *dirty = malloc(tiles_x);
++	uint64_t last_seq = 0;
+ 	uint64_t next = now_us();
+ 	while (!stop && rfbIsActive(s)) {
+ 		uint64_t t = now_us();
+@@ -336,8 +443,29 @@ int main(int argc, char **argv)
+ 		next += period;
+ 		if (next < now_us())
+ 			next = now_us() + period;
+-		if (!s->clientHead)
++		if (!s->clientHead) {
++			fb_unmap_all(&fb_st);
++			last_seq = 0;
++			continue;
++		}
++		ioctl(fd, FKI_FB_BEAT);	/* the surfaces themselves, not a copy into the framebuffer */
++		if (fb_read_info(fd, &info) < 0) {
++			if (errno == ENODEV) {
++				fb_unmap_all(&fb_st);
++				break;
++			}
++			continue;
++		}
++		if (info.width != (uint32_t)fb_w || info.height != (uint32_t)fb_h ||
++		    info.stride < info.width * 4 || (info.active_slot >= 0 ? (uint64_t)info.active_offset : 0) +
++		    (uint64_t)info.stride * info.height > info.size)
++			continue;
++		if (last_seq && info.seq == last_seq)
++			continue;
++		const uint8_t *fb = fb_map_current(&fb_st, &info);
++		if (!fb)
+ 			continue;
++		last_seq = info.seq;
+ 		/*
+ 		 * Whole rows first (one memcmp a row: most of a still screen is skipped at memory speed), then, in a row
+ 		 * that differs, which tiles; a changed tile is copied from that row to the band's end and marked.
+@@ -369,6 +497,7 @@ int main(int argc, char **argv)
+ 			}
+ 		}
+ 	}
++	fb_unmap_all(&fb_st);
+ 	rfbShutdownServer(s, TRUE);
+ 	return 0;
+ }
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 5afa183..821bf65 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -261,6 +261,7 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
+ void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int w, unsigned int h, unsigned int s)
+ { (void)pa; (void)size; (void)w; (void)h; (void)s; }
++void fki_fb_export_ctl(void *ctl, unsigned long size) { (void)ctl; (void)size; }
+ void fki_fb_unexport(void) {}
+ void fki_fb_notify(void) {}
+ void fki_fb_set_cursor(unsigned int w, unsigned int h, int hx, int hy, int v, const void *b)
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 8956105..9fcb858 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -2673,7 +2673,11 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+ 		if (xnu_dbg && monitor_cpu >= 0)
+ 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
+ 		if (fb_off && fb_phys && FB_SIZE)	/* viewers map the pixels themselves: no copy, unlike fb_dump */
++		{
+ 			fki_fb_export((unsigned long)(img.region.pa + fb_off), (unsigned long)FB_SIZE, fb_width, fb_height, fb_width * 4);
++			/* XnuDisplay's struct fb_ctl: /dev/xnu-fb follows the mode and the surfaces it names from there */
++			fki_fb_export_ctl((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE, FB_CTL_SIZE);
++		}
+ 		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
+ 			fb_file = fki_file_open(fb_dump, 1, 0);
+ 			if (!fb_file)

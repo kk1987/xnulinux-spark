@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Fri, 4 Dec 2026 20:47:28 -0800
-Subject: [PATCH 02/79] Local: /dev/xnu-fb and xnu-vnc, a host-side VNC server
+Subject: [PATCH 02/85] Local: /dev/xnu-fb and xnu-vnc, a host-side VNC server
 
 fki gets /dev/xnu-fb: the foreign kernel's framebuffer, mapped
 read-only and cacheable where XnuDisplay copies each frame, with its
@@ -42,10 +42,10 @@ index 4edb8f3..d000eb2 100644
 +fki-y := fki_common.o fki_hostcall.o fki_chan.o fki_fb.o
  fki-$(CONFIG_ARM64) += fki_arm64.o
 diff --git a/fki-ko/fki.h b/fki-ko/fki.h
-index 8c5d0b3..be9ef15 100644
+index 92ed5ca..0c0a3e1 100644
 --- a/fki-ko/fki.h
 +++ b/fki-ko/fki.h
-@@ -237,6 +237,19 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+@@ -239,6 +239,19 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
   * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
   * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
   */
@@ -598,10 +598,10 @@ index 0000000..ca96f84
 +	return 0;
 +}
 diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
-index 1ae569a..fbbbad3 100644
+index 1c5fdaa..e640ced 100644
 --- a/xnu-ko/xnu_main.c
 +++ b/xnu-ko/xnu_main.c
-@@ -174,6 +174,7 @@ module_param(fb_dump, charp, 0444);
+@@ -178,6 +178,7 @@ module_param(fb_dump, charp, 0444);
  static int fb_dump_ms = 1000;
  module_param(fb_dump_ms, int, 0444);
  static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
@@ -609,7 +609,7 @@ index 1ae569a..fbbbad3 100644
  #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)FB_MAX_WIDTH * FB_MAX_HEIGHT * 4 : 0)
  #define FB_ROOM (FB_SIZE ? FB_CTL_SIZE + ((FB_SIZE + 0x3fff) & ~0x3fffULL) : 0)
  #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + FB_ROOM)
-@@ -2395,6 +2396,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2420,6 +2421,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			monitor_cpu = host_cpu;
  		if (xnu_dbg && monitor_cpu >= 0)
  			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
@@ -618,7 +618,7 @@ index 1ae569a..fbbbad3 100644
  		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
  			fb_file = fki_file_open(fb_dump, 1, 0);
  			if (!fb_file)
-@@ -2429,6 +2432,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2454,6 +2457,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
  			fki_thread_stop(monitor); monitor = 0;
  			fki_thread_stop(fb_thread); fb_thread = 0;
@@ -626,7 +626,7 @@ index 1ae569a..fbbbad3 100644
  			return ferr;
  		}
  		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
-@@ -2490,6 +2494,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
+@@ -2515,6 +2519,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
  	monitor = 0;
  	fki_thread_stop(fb_thread);
  	fb_thread = 0;
@@ -634,7 +634,7 @@ index 1ae569a..fbbbad3 100644
  	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
  	return 0;
  }
-@@ -2558,6 +2563,7 @@ static int run_m2b(void)
+@@ -2583,6 +2588,7 @@ static int run_m2b(void)
  	err = macho_copy(&img, base + image_off);
  	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
  	img.slide = 0;

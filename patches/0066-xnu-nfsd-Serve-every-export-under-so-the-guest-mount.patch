@@ -1,0 +1,543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 15 Dec 2026 21:04:02 -0800
+Subject: [PATCH 66/85] xnu-nfsd: Serve every export under / so the guest
+ mounts once
+
+Finder puts an eject button on the root of every mounted volume,
+nobrowse or not, so mounting each export at ~/<name> gave ~/code,
+~/Documents and their sidebar entries one each. / now holds every
+export as a subdirectory (unionFS): the guest mounts it once out of
+Finder's sight and links ~/<name> into it. Per-export mounts still
+work. A rename between exports renames the host files.
+
+vm-net-up: NAT on any interface but xnu0. At boot the Wi-Fi uplink
+can come up after this runs; with no default route the MASQUERADE
+rule was skipped and the guest's traffic left un-NATed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7VR5aGTQ4gECGoL27W
+---
+ scripts/vm-net-up.sh                  |   8 +-
+ tools/hosted/xnu-nfsd/exports.go      |  33 +--
+ tools/hosted/xnu-nfsd/handles.go      |   8 +-
+ tools/hosted/xnu-nfsd/main.go         |   7 +-
+ tools/hosted/xnu-nfsd/unionfs.go      | 295 ++++++++++++++++++++++++++
+ tools/hosted/xnu-nfsd/unionfs_test.go |  78 +++++++
+ 6 files changed, 385 insertions(+), 44 deletions(-)
+ create mode 100644 tools/hosted/xnu-nfsd/unionfs.go
+ create mode 100644 tools/hosted/xnu-nfsd/unionfs_test.go
+
+diff --git a/scripts/vm-net-up.sh b/scripts/vm-net-up.sh
+index 3350cc1..0fac786 100755
+--- a/scripts/vm-net-up.sh
++++ b/scripts/vm-net-up.sh
+@@ -11,10 +11,10 @@ sudo sysctl -q -w net.ipv4.ip_forward=1
+ # the default route's interface: the word after "dev", wherever it is ("default dev wg0 scope link" has no gateway before
+ # it, and a multipath route names its interfaces on the next-hop lines)
+ up=$(ip route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+-if [ -n "$up" ]; then
+-  sudo iptables -t nat -C POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE 2>/dev/null ||
+-    sudo iptables -t nat -A POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE
+-fi
++# NAT on whatever interface the traffic leaves by, not on $up: at boot the uplink (Wi-Fi) can come up after this runs,
++# and then a rule tied to it would never be added; the uplink can also change while the hosted system runs (a dock).
++sudo iptables -t nat -C POSTROUTING -s 192.168.77.0/24 ! -o xnu0 -j MASQUERADE 2>/dev/null ||
++  sudo iptables -t nat -A POSTROUTING -s 192.168.77.0/24 ! -o xnu0 -j MASQUERADE
+ sudo iptables -C FORWARD -i xnu0 -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD -i xnu0 -j ACCEPT
+ sudo iptables -C FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
+   sudo iptables -I FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+diff --git a/tools/hosted/xnu-nfsd/exports.go b/tools/hosted/xnu-nfsd/exports.go
+index eba8955..52ff0d8 100644
+--- a/tools/hosted/xnu-nfsd/exports.go
++++ b/tools/hosted/xnu-nfsd/exports.go
+@@ -9,14 +9,11 @@ import (
+ 	"path/filepath"
+ 	"regexp"
+ 	"strings"
+-
+-	"github.com/go-git/go-billy/v5"
+-	"github.com/go-git/go-billy/v5/memfs"
+ )
+ 
+ // An export is one host directory shared under a name. The guest mounts
+-// 192.168.77.1:/<name>; mounting / gives a read-only directory with one
+-// empty subdirectory per name, which is how the guest learns the list.
++// 192.168.77.1:/, which has each export as a subdirectory (unionFS), or
++// one export alone from 192.168.77.1:/<name>.
+ type export struct {
+ 	name   string
+ 	dir    string
+@@ -85,29 +82,3 @@ func readExports(path, home string) ([]export, error) {
+ 	}
+ 	return list, nil
+ }
+-
+-// indexFS is the export list as directories, refusing every change.
+-type indexFS struct{ billy.Filesystem }
+-
+-func newIndexFS(list []export) (billy.Filesystem, error) {
+-	fs := memfs.New()
+-	for _, e := range list {
+-		if err := fs.MkdirAll(e.name, 0o755); err != nil {
+-			return nil, err
+-		}
+-	}
+-	return indexFS{fs}, nil
+-}
+-
+-func (indexFS) Create(string) (billy.File, error) { return nil, os.ErrPermission }
+-func (fs indexFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
+-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
+-		return nil, os.ErrPermission
+-	}
+-	return fs.Filesystem.OpenFile(name, flag, perm)
+-}
+-func (indexFS) Rename(string, string) error                 { return os.ErrPermission }
+-func (indexFS) Remove(string) error                         { return os.ErrPermission }
+-func (indexFS) MkdirAll(string, os.FileMode) error          { return os.ErrPermission }
+-func (indexFS) Symlink(string, string) error                { return os.ErrPermission }
+-func (indexFS) TempFile(string, string) (billy.File, error) { return nil, os.ErrPermission }
+diff --git a/tools/hosted/xnu-nfsd/handles.go b/tools/hosted/xnu-nfsd/handles.go
+index 4667841..4495767 100644
+--- a/tools/hosted/xnu-nfsd/handles.go
++++ b/tools/hosted/xnu-nfsd/handles.go
+@@ -21,7 +21,7 @@ import (
+ )
+ 
+ // handleHandler is the server's nfs.Handler. It mounts each export by name
+-// (and the export list at /), and replaces go-nfs's CachingHandler. That
++// and all of them at / (unionFS), and replaces go-nfs's CachingHandler. That
+ // one hands out random handles from a 4096-entry LRU, so a git status over
+ // a tree with more files than that evicts the handles the guest still holds
+ // (.git, .git/objects/pack), and a restart of the server loses all of them:
+@@ -29,8 +29,8 @@ import (
+ //
+ // Here a handle is the first 16 bytes of SHA-256 of "export:path", kept in
+ // a map that is never evicted, and every such key is appended to a file
+-// that is read back at start, so handles stay valid across restarts. The
+-// export list's own key has an empty export name.
++// that is read back at start, so handles stay valid across restarts. Keys
++// of the union at / have an empty export name.
+ type handleHandler struct {
+ 	exports map[string]billy.Filesystem
+ 	index   billy.Filesystem
+@@ -155,7 +155,7 @@ func newHandleHandler(exports map[string]billy.Filesystem, index billy.Filesyste
+ 	return c, nil
+ }
+ 
+-// Mount gives / (the export list) or /<name> (an export).
++// Mount gives / (every export, as subdirectories) or /<name> (one export).
+ func (c *handleHandler) Mount(_ context.Context, _ net.Conn, req nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
+ 	name := strings.Trim(string(req.Dirpath), "/")
+ 	if name == "" {
+diff --git a/tools/hosted/xnu-nfsd/main.go b/tools/hosted/xnu-nfsd/main.go
+index 7fd938c..a6d38cc 100644
+--- a/tools/hosted/xnu-nfsd/main.go
++++ b/tools/hosted/xnu-nfsd/main.go
+@@ -3,7 +3,7 @@
+ // xnu-nfsd is a user-space NFSv3 server that shares host directories with
+ // the hosted macOS. It runs as the host user, without root and without the
+ // kernel's NFS server, and listens on the host's end of the guest network
+-// (xnu0, 192.168.77.1) only. The guest mounts each export with mount_nfs
++// (xnu0, 192.168.77.1) only. The guest mounts / (all exports) or one export with mount_nfs
+ // (README.md). xnulinux-upgrade and xnulinux-mkimage also start a private
+ // one to serve an IPSW's disk images to the guest (scripts/xnulinux_host.py).
+ package main
+@@ -50,10 +50,7 @@ func main() {
+ 		fss[e.name] = f
+ 		log.Printf("xnu-nfsd: export /%s = %s (nocase %v)", e.name, e.dir, e.nocase)
+ 	}
+-	index, err := newIndexFS(list)
+-	if err != nil {
+-		log.Fatalf("xnu-nfsd: %v", err)
+-	}
++	index := newUnionFS(fss)
+ 	handler, err := newHandleHandler(fss, index, *handles)
+ 	if err != nil {
+ 		log.Fatalf("xnu-nfsd: handles: %v", err)
+diff --git a/tools/hosted/xnu-nfsd/unionfs.go b/tools/hosted/xnu-nfsd/unionfs.go
+new file mode 100644
+index 0000000..9b2a293
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/unionfs.go
+@@ -0,0 +1,295 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"errors"
++	"os"
++	"path"
++	"path/filepath"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/go-git/go-billy/v5"
++)
++
++// unionFS is what the guest gets when it mounts /: every export as a
++// subdirectory of one tree. The guest mounts that once, somewhere Finder
++// does not look, and links ~/<name> to its subdirectories. Finder shows an
++// eject button on the root of every mounted volume, nobrowse or not, so a
++// mount per export puts one on ~/code, ~/Documents and their sidebar
++// entries; a subdirectory of a hidden mount has none.
++//
++// The root is read-only and lists the exports; a path below /<name> goes to
++// that export's filesystem, so nocase and the owner mapping still apply per
++// export. Since all of it is one filesystem to go-nfs, a rename from one
++// export to another reaches Rename here, which renames the host files.
++type unionFS struct {
++	names []string
++	fss   map[string]billy.Filesystem
++}
++
++func newUnionFS(fss map[string]billy.Filesystem) *unionFS {
++	u := &unionFS{fss: fss}
++	for n := range fss {
++		u.names = append(u.names, n)
++	}
++	sort.Strings(u.names)
++	return u
++}
++
++// split gives the export and the path inside it of a union path; ok is
++// false for the root and for a name that is not an export.
++func (u *unionFS) split(name string) (billy.Filesystem, string, string, bool) {
++	clean := path.Clean("/" + filepath.ToSlash(name))
++	if clean == "/" {
++		return nil, "", "", false
++	}
++	first, rest, _ := strings.Cut(clean[1:], "/")
++	f, ok := u.fss[first]
++	if rest == "" {
++		rest = "."
++	}
++	return f, first, rest, ok
++}
++
++func isRoot(name string) bool { return path.Clean("/"+filepath.ToSlash(name)) == "/" }
++
++func (u *unionFS) route(name string) (billy.Filesystem, string, error) {
++	f, _, rest, ok := u.split(name)
++	if !ok {
++		if isRoot(name) {
++			return nil, "", os.ErrPermission
++		}
++		return nil, "", os.ErrNotExist
++	}
++	return f, rest, nil
++}
++
++// routeChild is route for calls that create, remove or rename an entry:
++// the root's entries, the exports, can't change.
++func (u *unionFS) routeChild(name string) (billy.Filesystem, string, error) {
++	f, _, rest, ok := u.split(name)
++	if !ok || rest == "." {
++		if isRoot(name) || !strings.Contains(strings.Trim(filepath.ToSlash(name), "/"), "/") {
++			return nil, "", os.ErrPermission
++		}
++		return nil, "", os.ErrNotExist
++	}
++	return f, rest, nil
++}
++
++// rootInfo is the root of the union: a read-only directory.
++type rootInfo struct{}
++
++func (rootInfo) Name() string       { return "/" }
++func (rootInfo) Size() int64        { return 0 }
++func (rootInfo) Mode() os.FileMode  { return os.ModeDir | 0o555 }
++func (rootInfo) ModTime() time.Time { return time.Unix(0, 0) }
++func (rootInfo) IsDir() bool        { return true }
++func (rootInfo) Sys() any           { return nil }
++
++// namedInfo is an export's root shown under the export's name.
++type namedInfo struct {
++	os.FileInfo
++	name string
++}
++
++func (i namedInfo) Name() string { return i.name }
++
++func (u *unionFS) Lstat(name string) (os.FileInfo, error) {
++	if isRoot(name) {
++		return rootInfo{}, nil
++	}
++	f, first, rest, ok := u.split(name)
++	if !ok {
++		return nil, os.ErrNotExist
++	}
++	fi, err := f.Lstat(rest)
++	if err != nil || rest != "." {
++		return fi, err
++	}
++	return namedInfo{fi, first}, nil
++}
++
++func (u *unionFS) Stat(name string) (os.FileInfo, error) { return u.Lstat(name) }
++
++func (u *unionFS) ReadDir(name string) ([]os.FileInfo, error) {
++	if !isRoot(name) {
++		f, rest, err := u.route(name)
++		if err != nil {
++			return nil, err
++		}
++		return f.ReadDir(rest)
++	}
++	var list []os.FileInfo
++	for _, n := range u.names {
++		if fi, err := u.Lstat(n); err == nil {
++			list = append(list, fi)
++		}
++	}
++	return list, nil
++}
++
++func (u *unionFS) Create(name string) (billy.File, error) {
++	return u.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
++}
++
++func (u *unionFS) Open(name string) (billy.File, error) { return u.OpenFile(name, os.O_RDONLY, 0) }
++
++func (u *unionFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
++	route := u.route
++	if flag&os.O_CREATE != 0 {
++		route = u.routeChild
++	}
++	f, rest, err := route(name)
++	if err != nil {
++		return nil, err
++	}
++	return f.OpenFile(rest, flag, perm)
++}
++
++func (u *unionFS) Remove(name string) error {
++	f, rest, err := u.routeChild(name)
++	if err != nil {
++		return err
++	}
++	return f.Remove(rest)
++}
++
++func (u *unionFS) Rename(from, to string) error {
++	ff, fname, frest, fok := u.split(from)
++	tf, tname, trest, tok := u.split(to)
++	if !fok || !tok || frest == "." || trest == "." {
++		return os.ErrPermission
++	}
++	if fname == tname {
++		return ff.Rename(frest, trest)
++	}
++	fp, err := hostPathOf(ff, frest)
++	if err != nil {
++		return err
++	}
++	tp, err := hostPathOf(tf, trest)
++	if err != nil {
++		return err
++	}
++	return os.Rename(fp, tp)
++}
++
++func (u *unionFS) MkdirAll(name string, perm os.FileMode) error {
++	f, rest, err := u.routeChild(name)
++	if err != nil {
++		return err
++	}
++	return f.MkdirAll(rest, perm)
++}
++
++func (u *unionFS) Symlink(target, link string) error {
++	f, rest, err := u.routeChild(link)
++	if err != nil {
++		return err
++	}
++	return f.Symlink(target, rest)
++}
++
++func (u *unionFS) Readlink(name string) (string, error) {
++	f, rest, err := u.route(name)
++	if err != nil {
++		return "", err
++	}
++	return f.Readlink(rest)
++}
++
++func (u *unionFS) TempFile(dir, prefix string) (billy.File, error) {
++	f, rest, err := u.route(dir)
++	if err != nil {
++		return nil, err
++	}
++	return f.TempFile(rest, prefix)
++}
++
++func (u *unionFS) Join(elem ...string) string { return path.Join(elem...) }
++func (u *unionFS) Root() string               { return "/" }
++
++func (u *unionFS) Chroot(string) (billy.Filesystem, error) {
++	return nil, errors.New("xnu-nfsd: no chroot in the union of exports")
++}
++
++// canonPath keys handles by the name on disk, as foldFS does for one
++// export.
++func (u *unionFS) canonPath(p string) string {
++	f, first, rest, ok := u.split(p)
++	if !ok || rest == "." {
++		return p
++	}
++	if cf, ok := f.(interface{ canonPath(string) string }); ok {
++		rest = cf.canonPath(rest)
++	}
++	return first + "/" + rest
++}
++
++func (u *unionFS) change(name string) (billy.Change, string, error) {
++	f, rest, err := u.route(name)
++	if err != nil {
++		return nil, "", err
++	}
++	ch, ok := f.(billy.Change)
++	if !ok {
++		return nil, "", os.ErrPermission
++	}
++	return ch, rest, nil
++}
++
++func (u *unionFS) Chmod(name string, mode os.FileMode) error {
++	ch, rest, err := u.change(name)
++	if err != nil {
++		return err
++	}
++	return ch.Chmod(rest, mode)
++}
++
++func (u *unionFS) Lchown(name string, uid, gid int) error {
++	ch, rest, err := u.change(name)
++	if err != nil {
++		return err
++	}
++	return ch.Lchown(rest, uid, gid)
++}
++
++func (u *unionFS) Chown(name string, uid, gid int) error {
++	ch, rest, err := u.change(name)
++	if err != nil {
++		return err
++	}
++	return ch.Chown(rest, uid, gid)
++}
++
++func (u *unionFS) Chtimes(name string, atime, mtime time.Time) error {
++	ch, rest, err := u.change(name)
++	if err != nil {
++		return err
++	}
++	return ch.Chtimes(rest, atime, mtime)
++}
++
++// hostPathOf gives the host path of name in an export's filesystem,
++// resolving it as that filesystem would (case folding included), without
++// following a symlink in the last component.
++func hostPathOf(f billy.Filesystem, name string) (string, error) {
++	switch f := f.(type) {
++	case *foldFS:
++		clean := path.Clean("/" + filepath.ToSlash(name))
++		dir := f.canon(path.Dir(clean))
++		return hostPathOf(f.Filesystem, path.Join(dir, path.Base(clean)))
++	case *mappedFS:
++		return f.resolveNoFollow(name)
++	}
++	return "", errors.New("xnu-nfsd: no host path for this filesystem")
++}
++
++var (
++	_ billy.Filesystem = (*unionFS)(nil)
++	_ billy.Change     = (*unionFS)(nil)
++)
+diff --git a/tools/hosted/xnu-nfsd/unionfs_test.go b/tools/hosted/xnu-nfsd/unionfs_test.go
+new file mode 100644
+index 0000000..fd00159
+--- /dev/null
++++ b/tools/hosted/xnu-nfsd/unionfs_test.go
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: MIT
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/go-git/go-billy/v5"
++	"github.com/go-git/go-billy/v5/osfs"
++)
++
++func TestUnionFS(t *testing.T) {
++	code, docs := t.TempDir(), t.TempDir()
++	ids := idMap{hostUID: uint32(os.Getuid()), hostGID: uint32(os.Getgid()), guestUID: 501, guestGID: 20}
++	u := newUnionFS(map[string]billy.Filesystem{
++		"code":      newMappedFS(osfs.New(code), code, ids),
++		"Documents": newFoldFS(newMappedFS(osfs.New(docs), docs, ids), docs),
++	})
++	if err := os.MkdirAll(filepath.Join(docs, "Results"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(code, "a.txt"), []byte("abc"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	ents, err := u.ReadDir("")
++	if err != nil || len(ents) != 2 || ents[0].Name() != "Documents" || ents[1].Name() != "code" || !ents[1].IsDir() {
++		t.Fatalf("ReadDir root: %v %v", ents, err)
++	}
++	if fi, err := u.Lstat("code/a.txt"); err != nil || fi.Size() != 3 {
++		t.Fatalf("Lstat code/a.txt: %v", err)
++	}
++	if _, err := u.Lstat("Documents/results"); err != nil {
++		t.Fatalf("nocase export lost case folding: %v", err)
++	}
++	if got := u.canonPath("Documents/results/x"); got != "Documents/Results/x" {
++		t.Fatalf("canonPath = %q", got)
++	}
++	if _, err := u.Lstat("nope"); !os.IsNotExist(err) {
++		t.Fatalf("Lstat of a name that is no export: %v", err)
++	}
++
++	// The root and the exports' roots can't change.
++	if _, err := u.Create("new"); !os.IsPermission(err) {
++		t.Fatalf("Create at root: %v", err)
++	}
++	if err := u.Remove("code"); !os.IsPermission(err) {
++		t.Fatalf("Remove of an export: %v", err)
++	}
++	if err := u.Rename("code", "code2"); !os.IsPermission(err) {
++		t.Fatalf("Rename of an export: %v", err)
++	}
++
++	// A rename from one export to another moves the host file.
++	if err := u.Rename("code/a.txt", "Documents/results/a.txt"); err != nil {
++		t.Fatalf("Rename across exports: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(docs, "Results", "a.txt")); err != nil {
++		t.Fatalf("file did not move: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(code, "a.txt")); !os.IsNotExist(err) {
++		t.Fatalf("source still there: %v", err)
++	}
++
++	f, err := u.Create("code/b.txt")
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.Close()
++	if err := u.Chmod("code/b.txt", 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if fi, _ := os.Stat(filepath.Join(code, "b.txt")); fi.Mode().Perm() != 0o600 {
++		t.Fatalf("Chmod: mode %v", fi.Mode())
++	}
++}

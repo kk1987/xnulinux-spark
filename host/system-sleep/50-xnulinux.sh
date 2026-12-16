@@ -4,7 +4,7 @@
 #   notifier parks all XNU CPUs in freezable Linux sleep before
 #   freeze_processes() and resumes them seamlessly on PM_POST_SUSPEND. The
 #   parked threads drop their migrate_disable() pin so deep suspend can take
-#   their CPUs offline (patch 0069). Here we only re-enable deep cpuidle
+#   their CPUs offline (patch 0067). Here we only re-enable deep cpuidle
 #   states during suspend for battery savings and disable them again on wake
 #   so XNU Mach wakeups stay at ~10 us.
 # - hibernate / hybrid-sleep / suspend-then-hibernate: stop xnulinux.service
