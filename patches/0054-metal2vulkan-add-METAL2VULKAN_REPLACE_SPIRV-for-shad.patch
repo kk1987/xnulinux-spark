@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 18:25:16 -0800
-Subject: [PATCH 54/74] metal2vulkan: add METAL2VULKAN_REPLACE_SPIRV for shader
+Subject: [PATCH 54/78] metal2vulkan: add METAL2VULKAN_REPLACE_SPIRV for shader
  experiments
 
 Patch 0010: with METAL2VULKAN_REPLACE_SPIRV=<dir>, a module whose

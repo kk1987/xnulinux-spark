@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 10:24:27 -0800
-Subject: [PATCH 62/74] XnuDisk: Add a second disk, disk2=
+Subject: [PATCH 62/78] XnuDisk: Add a second disk, disk2=
 
 xnulinux-mkimage needs a disk to make a new macOS disk on while the
 guest runs from its own. xnu.ko takes disk2= (xnulinux-boot.sh

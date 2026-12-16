@@ -1,0 +1,4 @@
+# Grant the active local desktop session user (uaccess) access to the built-in ELAN touchscreen,
+# so xnu-sdl-viewer can grab its multi-touch frames (EVIOCGRAB) while macOS is fullscreen and focused:
+# KWin then sees no touches, and three- and four-finger swipes go to macOS instead of KWin's gestures.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="04f3", ATTRS{id/product}=="4664", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"

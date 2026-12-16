@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 11:55:03 -0800
-Subject: [PATCH 45/74] Local: Drop Shift 1% brightness fine-tuning in
+Subject: [PATCH 45/78] Local: Drop Shift 1% brightness fine-tuning in
  xnu-sdl-viewer
 
 HP OmniBook X 14 keyboard firmware implements Smart Fn: holding any

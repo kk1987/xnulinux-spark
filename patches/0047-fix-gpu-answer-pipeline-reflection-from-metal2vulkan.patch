@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 14:03:47 -0800
-Subject: [PATCH 47/74] fix(gpu): answer pipeline reflection from metal2vulkan
+Subject: [PATCH 47/78] fix(gpu): answer pipeline reflection from metal2vulkan
 
 Engines that compile MSL at run time look up each argument's buffer
 and texture index in the pipeline's reflection. The plugin always

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 11:55:03 -0800
-Subject: [PATCH 46/74] XnuDisplay/XnuInput: Expose HID Monitor Control
+Subject: [PATCH 46/78] XnuDisplay/XnuInput: Expose HID Monitor Control
  backlight for CoreBrightness
 
 Publish DisplayContainerID on AppleParavirtDisplay (matching IOMFBUUID)

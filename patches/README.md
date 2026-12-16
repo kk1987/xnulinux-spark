@@ -71,6 +71,8 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0070 | Battery: AC state comes from the mains supply when the host has one. The laptop's USB-C port stayed online at 20 V after the charger was pulled, so macOS kept showing AC power. |
 | 0071, 0072, 0074 | CPU Metal plug-in fixes for Core Image, Photo Booth and FaceTime: `MTLCompileOptions`' private compiler arguments are passed on (CIKL kernels compile again), an IOSurface's seed moves when the GPU writes it in place (camera previews no longer freeze on their first frame), function signatures are reflected from the metallib and drawables are marked. |
 | 0073 | `tools/hosted/xnu-camera`: the host's webcam in macOS. `xnu-camera-source` streams the V4L2 camera over TCP only while the guest captures, and a CoreMediaIO camera extension offers it as "xnulinux Camera". The extension needs a development signature; its README covers building and signing. |
+| 0075, 0076, 0077 | The laptop's touchscreen in macOS as a built-in direct-touch screen (BackBoard's main display digitizer): taps, scrolling, pinch, the Dock and Mission Control, mapped onto the desktop in any display mode. Opt-in with `XNU_TOUCHSCREEN=1`; in fullscreen the viewer grabs the touchscreen so KWin's touch gestures leave the swipes to macOS. |
+| 0078 | `vm-xnu-rebuild.sh` stops when a kext fails to build, instead of making a kernel collection without it (one without XnuDisplay boots with no screen). `KEXT_LENIENT=1` keeps the old behavior. |
 
 ## Credits
 

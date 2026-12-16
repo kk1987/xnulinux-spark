@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 08:22:46 -0800
-Subject: [PATCH 42/74] fix(gpu): implement the remaining pipeline-state entry
+Subject: [PATCH 42/78] fix(gpu): implement the remaining pipeline-state entry
  points
 
 _MTLDevice provides newComputePipelineStateWithDescriptor:error: and
