@@ -1,5 +1,5 @@
 # xnu-nfsd's exports: copy to ~/.config/xnu-nfsd/exports. One "name dir" per line, or just "dir" to
-# name it after its last component; a leading ~ is your home. The guest mounts each at ~/name
+# name it after its last component; a leading ~ is your home. The guest links ~/name to each
 # (guest/bin/xnu-mount-host-shares). After a change: systemctl --user restart xnu-nfsd, then in the
 # guest: sudo xnu-mount-host-shares
 # "nocase" after "name dir" looks names up ignoring case, as a Mac volume does (some Mac apps rely

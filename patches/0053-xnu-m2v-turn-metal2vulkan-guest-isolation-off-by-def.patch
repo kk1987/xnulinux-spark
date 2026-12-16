@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 18:25:16 -0800
-Subject: [PATCH 53/67] xnu-m2v: turn metal2vulkan guest isolation off by
+Subject: [PATCH 53/68] xnu-m2v: turn metal2vulkan guest isolation off by
  default
 
 Under GuestIsolation::On every access through a pointer loaded from

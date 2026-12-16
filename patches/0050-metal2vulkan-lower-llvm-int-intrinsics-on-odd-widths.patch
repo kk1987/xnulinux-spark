@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 19:10:11 -0800
-Subject: [PATCH 50/67] metal2vulkan: lower llvm int intrinsics on odd widths
+Subject: [PATCH 50/68] metal2vulkan: lower llvm int intrinsics on odd widths
  (Wild Life)
 
 3DMark Wild Life Extreme failed to start: its deferred lighting shader

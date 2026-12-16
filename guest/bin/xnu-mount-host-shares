@@ -1,32 +1,44 @@
 #!/bin/sh
-# Mount every directory the host's xnu-nfsd exports (192.168.77.1:12049) at /Users/$U/<name>
-# (BASE overrides /Users/$U, PORT the server port).
-# The host's exports file decides what is shared: mounting the server's / shows one directory per
-# export, and each export is mounted from /<name>. Run at boot by guest/LaunchDaemons/local.xnulinux.host-shares-mount.plist;
-# run it again (as root) after adding an export on the host.
+# Mount the host's xnu-nfsd (192.168.77.1:12049) once, at $MNT, and link /Users/$U/<name> to each
+# export in it (BASE overrides /Users/$U, PORT the server port).
+# The server's / holds every export as a subdirectory, so the guest has one NFS volume, mounted
+# nobrowse where Finder doesn't look; ~/code and the others are symlinks into it. Finder puts an eject
+# button on the root of every mounted volume, nobrowse or not, so a mount per export got one on
+# each of them, in the home folder and in the sidebar. Run at boot by
+# guest/LaunchDaemons/local.xnulinux.host-shares-mount.plist; run it again (as root) after adding an
+# export on the host.
 U=${U:-CHANGE_ME}    # your macOS user
 BASE=${BASE:-/Users/$U}
 PORT=${PORT:-12049}
 H=192.168.77.1
-O=vers=3,tcp,port=$PORT,mountport=$PORT,nolocks,noresvport,soft,intr
-IDX=/var/run/xnu-host-shares
-mkdir -p "$IDX"
-names=
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if mount_nfs -o "$O,rdonly" "$H:/" "$IDX" 2>/dev/null; then
-        names=$(ls "$IDX")
-        umount "$IDX"
-        break
-    fi
-    sleep 2
-done
-[ -n "$names" ] || { echo "xnu-mount-host-shares: no exports from $H" >&2; exit 0; }
-for n in $names; do
+MNT=/private/var/xnu-host-shares
+O=vers=3,tcp,port=$PORT,mountport=$PORT,nolocks,noresvport,soft,intr,nobrowse
+
+mkdir -p "$MNT"
+if ! mount | grep -q " on $MNT ("; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        mount_nfs -o "$O" "$H:/" "$MNT" 2>/dev/null && break
+        sleep 2
+    done
+fi
+mount | grep -q " on $MNT (" || { echo "xnu-mount-host-shares: can't mount $H:/" >&2; exit 0; }
+
+for n in $(ls "$MNT"); do
     d=$BASE/$n
-    mkdir -p "$d"
-    d=$(cd "$d" && pwd -P)    # mount(8) shows the resolved path
-    mount | grep -q " on $d (" && continue
-    chown "$U:staff" "$d"
-    mount_nfs -o "$O" "$H:/$n" "$d" || echo "xnu-mount-host-shares: $H:/$n on $d failed" >&2
+    [ "$(readlink "$d")" = "$MNT/$n" ] && continue
+    if [ -d "$d" ] && [ ! -L "$d" ]; then
+        # The old layout mounted each export here: unmount it; an empty directory (but for
+        # Finder's .localized and .DS_Store) makes way for the link, anything else is kept.
+        r=$(cd "$d" && pwd -P)
+        mount | grep -q " on $r (" && umount "$r"
+        rm -f "$d/.localized" "$d/.DS_Store"
+        rmdir "$d" 2>/dev/null || { echo "xnu-mount-host-shares: $d is not empty, not linking it" >&2; continue; }
+    elif [ -L "$d" ]; then
+        rm "$d"
+    elif [ -e "$d" ]; then
+        echo "xnu-mount-host-shares: $d is in the way, not linking it" >&2
+        continue
+    fi
+    ln -s "$MNT/$n" "$d" && chown -h "$U:staff" "$d"
 done
 exit 0

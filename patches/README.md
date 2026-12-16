@@ -66,6 +66,7 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0064, 0066 | `scripts/xnulinux-upgrade` installs another macOS build into the inactive slot from the running guest, fetching only the parts of the IPSW it needs and keeping setuid bits (0066); `scripts/xnulinux-mkimage` makes a new disk from an IPSW without a Mac. |
 | 0065 | `scripts/xnulinux-powerwash` resets the install to a clean one of the same version; `scripts/xnulinux-export` packs an install for another host. |
 | 0067 | XnuDisplay on macOS 27.3, whose framebuffer object's layout moved: the field offsets of 27.2 and 27.3 are a table chosen at start, and an unknown layout is refused. |
+| 0068 | `xnu-nfsd` serves every export under its `/`, so the guest mounts once and links `~/<name>` into that mount, and Finder shows no eject buttons on the shares. `vm-net-up.sh` NATs on any interface but `xnu0`: at boot the Wi-Fi uplink can come up after it runs, and then the guest had no NAT at all. |
 
 ## Credits
 
