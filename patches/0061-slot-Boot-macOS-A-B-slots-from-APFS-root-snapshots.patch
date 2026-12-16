@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 10:23:21 -0800
-Subject: [PATCH 61/68] slot: Boot macOS A/B slots from APFS root snapshots
+Subject: [PATCH 61/74] slot: Boot macOS A/B slots from APFS root snapshots
 
 A disk now holds two macOS slots. Each is a snapshot of the System
 volume (com.apple.os.update-xnulinux-<SLOT>-<BUILD>), an APFS volume

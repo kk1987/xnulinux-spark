@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 21:02:17 -0800
-Subject: [PATCH 52/68] metal2vulkan: probe handle tables at the id before
+Subject: [PATCH 52/74] metal2vulkan: probe handle tables at the id before
  searching
 
 Patch 0012. The runtime's handle tables put resource ID i at entry i

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 19:28:37 -0800
-Subject: [PATCH 51/68] xnu-sdl-viewer: Prevent touchpad grab while KWin
+Subject: [PATCH 51/74] xnu-sdl-viewer: Prevent touchpad grab while KWin
  Overview is active
 
 Switching to the viewer's virtual desktop from KWin's Overview bar

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 19:10:16 -0800
-Subject: [PATCH 56/68] metal2vulkan: renumber the REPLACE_SPIRV patch after
+Subject: [PATCH 56/74] metal2vulkan: renumber the REPLACE_SPIRV patch after
  0010
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

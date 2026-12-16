@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 02:06:03 -0800
-Subject: [PATCH 10/68] Local: support Aff2 multi-core (>10 CPUs)
+Subject: [PATCH 10/74] Local: support Aff2 multi-core (>10 CPUs)
 
 Fold MPIDR Aff2[0] into bit 3 of the 256-slot CPU table (keeping the
 slot count unchanged for k27 segaddrs) and preserve Aff2 in xnu_main.c

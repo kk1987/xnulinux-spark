@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 10:19:57 -0800
-Subject: [PATCH 58/68] kclink: Rebind a kept kext's pointers by symbol name
+Subject: [PATCH 58/74] kclink: Rebind a kept kext's pointers by symbol name
 
 --rebind took only ADDRESS=SYMBOL, and rebind.txt named AMFI's GOT
 slot for PAGE_SHIFT_CONST by its address in macOS 27.2's

@@ -19,6 +19,7 @@ Words: the **host** is Linux, the **guest** is the macOS running inside `xnu.ko`
 | `movablecore=48G` | Room in `ZONE_MOVABLE` that guest DRAM is allocated from on demand (patch 0013). Linux keeps all its memory while macOS is stopped and gets it back when macOS stops. Make it at least `RAM_MB`, plus some slack. |
 | `nokaslr` | Keeps the Linux kernel image from landing in the middle of `ZONE_MOVABLE` and splitting it. |
 | `log_buf_len=128M` | The guest's kernel log is loud. |
+| `mem_sleep_default=deep` | Optional. On my laptop s2idle never gets the SoC into its low-power state and draws 12-18 W; deep suspend draws about 1 W. macOS keeps running through either (patches 0018, 0069). |
 
 Secure Boot is off and lockdown is `none` on my machine: `fki.ko` is unsigned, and it finds `kallsyms_lookup_name` through a kprobe.
 
@@ -63,7 +64,7 @@ Start from [`host/etc/xnulinux.conf.example`](../host/etc/xnulinux.conf.example)
 | `host/etc/udev/rules.d/70-xnu-fb.rules` | `/etc/udev/rules.d/` | Lets the user at the seat open `/dev/xnu-fb` and `/dev/xnu-input`, so the viewer doesn't need root. |
 | `host/etc/udev/rules.d/70-xnulinux-touchpad.rules` | `/etc/udev/rules.d/` | Optional: lets the viewer grab the built-in touchpad for the Magic Trackpad passthrough. The vendor and product IDs are this laptop's Synaptics clickpad (`06cb:cfc5`); check yours with `libinput list-devices`. |
 | `host/etc/NetworkManager/conf.d/99-xnulinux.conf` | `/etc/NetworkManager/conf.d/` | Keeps NetworkManager off `xnu0`. |
-| `host/system-sleep/50-xnulinux.sh` | `/usr/lib/systemd/system-sleep/` | Suspend (s2idle): the guest stays running (patch 0018), and deep cpuidle states are allowed only while asleep. Hibernate: the guest is stopped first, so its memory goes back to Linux, and started again afterwards. |
+| `host/system-sleep/50-xnulinux.sh` | `/usr/lib/systemd/system-sleep/` | Suspend (s2idle or deep): the guest stays running (patches 0018, 0069), and deep cpuidle states are allowed only while asleep. Hibernate: the guest is stopped first, so its memory goes back to Linux, and started again afterwards. |
 
 The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the guest is set to 192.168.77.77. Several files assume those addresses.
 
@@ -99,7 +100,7 @@ guest: usbci-host -> libsingusbip.dylib (sing-usbip client) -> AppleUSBUserHCI -
 2. In the guest, build `guest/usb/usbci-host.c`, sign it ad hoc with `guest/usb/entitlements.plist`, and install it as `/usr/local/libexec/usbci-host`, with `guest/usb/local.xnulinux.usbci-host.plist` in `/Library/LaunchDaemons/`.
 3. Add `usbci-host`'s cdhash (`codesign -dvvv`) to `/etc/xnulinux/local-cdhashes.txt` and to the booted slot's trust cache with `scripts/add-trustcache.py` (on a disk without slots: a trust cache of your own, set as `TRUSTCACHE=`), and restart the guest. The USB host-controller entitlement is only honoured for platform code. That's why `usbci-host` is a tiny fixed binary that loads the client with `dlopen`: the client can be rebuilt without another trust cache.
 
-While `xnu-usbip.service` runs, the devices it lists with `-d VID:PID` are taken away from Linux as soon as they're plugged in. Charging still works. As shipped it lists Apple's iPhone and iPad IDs (normal, recovery and DFU mode). The passthrough itself isn't Apple-specific: add a `-d` for another device and the guest imports it too. Whether it then works depends on macOS having a driver for it. Of the in-kernel USB drivers, the kernel collection keeps only the host stack, Apple's iOS-device driver and the CDC network drivers (patch 0003); DriverKit drivers can load too. I tried the laptop's UVC camera: it attaches with all six interfaces and its HID interface gets a DriverKit driver, but nothing takes the camera interface, and I haven't looked into why.
+While `xnu-usbip.service` runs, the devices it lists with `-d VID:PID` are taken away from Linux as soon as they're plugged in. Charging still works. As shipped it lists Apple's iPhone and iPad IDs (normal, recovery and DFU mode). The passthrough itself isn't Apple-specific: add a `-d` for another device and the guest imports it too. Whether it then works depends on macOS having a driver for it. Of the in-kernel USB drivers, the kernel collection keeps only the host stack, Apple's iOS-device driver and the CDC network drivers (patch 0003); DriverKit drivers can load too. I tried the laptop's UVC camera: it attaches with all six interfaces and its HID interface gets a DriverKit driver, but nothing takes the camera interface, and I haven't looked into why. For the camera, use `tools/hosted/xnu-camera` (patch 0073) instead: it streams the host's V4L2 camera to a macOS camera extension and leaves the device with Linux.
 
 ## 8. macOS updates, new disks, factory reset
 

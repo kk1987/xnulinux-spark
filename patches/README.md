@@ -34,7 +34,7 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0011 | Disk: QD32 async zero-copy scatter-gather I/O with UNMAP/TRIM. Network: batched event-driven RX/TX, MTU up to 9000. GPU bridge: 8 concurrent host-call slots, multi-threaded `xnudrmd`. NVRAM persisted to a host file. |
 | 0012, 0016 | Apple Account / iCloud: keep FairPlayIOKit (kclink relocates its pointers with addends) and a Wi-Fi MAC in `/chosen` so Absinthe signs. |
 | 0013, 0017 | Guest DRAM allocated on demand from `ZONE_MOVABLE` and returned to Linux on stop; the framebuffer is remapped when the guest restarts at a new address. |
-| 0018, 0019 | Host s2idle suspend and resume without stopping XNU (`fki.ko` PM notifier, all XNU CPUs parked in freezable sleep); a test of the `fki.ko` reload that waits for the viewer. |
+| 0018, 0019 | Host suspend and resume (s2idle; deep with 0069) without stopping XNU (`fki.ko` PM notifier, all XNU CPUs parked in freezable sleep); a test of the `fki.ko` reload that waits for the viewer. |
 | 0021, 0028 | The laptop's touchpad passed through to macOS as a Magic Trackpad 2 (multi-finger gestures, inertia), opt-in; KDE's view of the touchpad resynced after the viewer lets it go. |
 | 0022, 0030 | `fki.ko`: host calls stay on the CPU they entered on, debug and SError exceptions are unmasked only on a Linux stack, a nested call runs in place; KVM tests for these and for the framebuffer slots (`fki-ko/test/vm/`). |
 | 0023 | Zero-copy display on upstream's display control words (#212): while a viewer counts `present_beat` (a `/dev/xnu-fb` ioctl, no root needed), XnuDisplay names WindowServer's surfaces and `/dev/xnu-fb` maps them, so no frame is copied. It falls back to copying while another program maps the framebuffer. |
@@ -67,6 +67,10 @@ The subjects say what each patch does; the commit messages explain why. In group
 | 0065 | `scripts/xnulinux-powerwash` resets the install to a clean one of the same version; `scripts/xnulinux-export` packs an install for another host. |
 | 0067 | XnuDisplay on macOS 27.3, whose framebuffer object's layout moved: the field offsets of 27.2 and 27.3 are a table chosen at start, and an unknown layout is refused. |
 | 0068 | `xnu-nfsd` serves every export under its `/`, so the guest mounts once and links `~/<name>` into that mount, and Finder shows no eject buttons on the shares. `vm-net-up.sh` NATs on any interface but `xnu0`: at boot the Wi-Fi uplink can come up after it runs, and then the guest had no NAT at all. |
+| 0069 | Deep suspend (`mem_sleep=deep`, PSCI `SYSTEM_SUSPEND`) with macOS running: the parked XNU threads drop their `migrate_disable()` pin while asleep, so Linux can take their CPUs down instead of hanging on the first one. The system counter keeps running through deep, so macOS's clock stays right. |
+| 0070 | Battery: AC state comes from the mains supply when the host has one. The laptop's USB-C port stayed online at 20 V after the charger was pulled, so macOS kept showing AC power. |
+| 0071, 0072, 0074 | CPU Metal plug-in fixes for Core Image, Photo Booth and FaceTime: `MTLCompileOptions`' private compiler arguments are passed on (CIKL kernels compile again), an IOSurface's seed moves when the GPU writes it in place (camera previews no longer freeze on their first frame), function signatures are reflected from the metallib and drawables are marked. |
+| 0073 | `tools/hosted/xnu-camera`: the host's webcam in macOS. `xnu-camera-source` streams the V4L2 camera over TCP only while the guest captures, and a CoreMediaIO camera extension offers it as "xnulinux Camera". The extension needs a development signature; its README covers building and signing. |
 
 ## Credits
 
