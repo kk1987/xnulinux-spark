@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Wed, 16 Dec 2026 02:10:10 -0800
-Subject: [PATCH 75/78] XnuDisplay: Publish the desktop's size next to the
+Subject: [PATCH 75/79] XnuDisplay: Publish the desktop's size next to the
  native format
 
 WindowServer's direct touch maps a touchscreen onto the display's

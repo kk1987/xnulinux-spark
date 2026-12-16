@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sun, 13 Dec 2026 08:59:58 -0800
-Subject: [PATCH 31/78] XnuDisplay: publish larger HiDPI timings, switched in
+Subject: [PATCH 31/79] XnuDisplay: publish larger HiDPI timings, switched in
  place
 
 A mode of 2000 x 1200 or more also publishes the larger timings of its

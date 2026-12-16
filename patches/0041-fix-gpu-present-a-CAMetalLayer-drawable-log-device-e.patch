@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 01:34:15 -0800
-Subject: [PATCH 41/78] fix(gpu): present a CAMetalLayer drawable; log device
+Subject: [PATCH 41/79] fix(gpu): present a CAMetalLayer drawable; log device
  errors to os_log
 
 presentDrawable: and its atTime:/afterMinimumDuration: forms fell to

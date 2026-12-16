@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 02:16:07 -0800
-Subject: [PATCH 15/78] Local: xnu-sdl-viewer keeps the host's scroll
+Subject: [PATCH 15/79] Local: xnu-sdl-viewer keeps the host's scroll
  direction; cursor scale
 
 Pass SDL's wheel values on as they are instead of undoing

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 18:25:22 -0800
-Subject: [PATCH 55/78] XnuCpuMetal: XCM_DUMP_METALLIB keeps the libraries a
+Subject: [PATCH 55/79] XnuCpuMetal: XCM_DUMP_METALLIB keeps the libraries a
  process makes
 
 With XCM_DUMP_METALLIB=<dir>, every library the plugin makes from

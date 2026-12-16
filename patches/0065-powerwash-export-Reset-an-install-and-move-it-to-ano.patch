@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 10:45:15 -0800
-Subject: [PATCH 65/78] powerwash, export: Reset an install and move it to
+Subject: [PATCH 65/79] powerwash, export: Reset an install and move it to
  another host
 
 xnulinux-powerwash puts a clean install of the same macOS version in

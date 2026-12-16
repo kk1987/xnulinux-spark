@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 21:04:02 -0800
-Subject: [PATCH 68/78] xnu-nfsd: Serve every export under / so the guest
+Subject: [PATCH 68/79] xnu-nfsd: Serve every export under / so the guest
  mounts once
 
 Finder puts an eject button on the root of every mounted volume,

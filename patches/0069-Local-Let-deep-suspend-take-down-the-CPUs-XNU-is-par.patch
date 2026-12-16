@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 21:15:20 -0800
-Subject: [PATCH 69/78] Local: Let deep suspend take down the CPUs XNU is
+Subject: [PATCH 69/79] Local: Let deep suspend take down the CPUs XNU is
  parked on
 
 fki_arch_linux_runs() holds migrate_disable() around the park, and

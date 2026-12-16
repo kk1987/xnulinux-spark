@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Wed, 16 Dec 2026 02:10:10 -0800
-Subject: [PATCH 77/78] xnu-sdl-viewer: Pass touchscreen contacts to the guest
+Subject: [PATCH 77/79] xnu-sdl-viewer: Pass touchscreen contacts to the guest
 
 With XNU_TOUCHSCREEN=1 the viewer sends SDL's finger events to
 XnuInput's touchscreen instead of the mouse events SDL makes of them.

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Sat, 12 Dec 2026 01:07:14 -0800
-Subject: [PATCH 12/78] Local: keep FairPlayIOKit and add
+Subject: [PATCH 12/79] Local: keep FairPlayIOKit and add
  /chosen/mac-address-wifi0 for Absinthe
 
 Keep com.apple.driver.FairPlayIOKit in the kernel collection so

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Tue, 15 Dec 2026 23:18:10 -0800
-Subject: [PATCH 71/78] XnuCpuMetal: Pass MTLCompileOptions'
+Subject: [PATCH 71/79] XnuCpuMetal: Pass MTLCompileOptions'
  additionalCompilerArguments
 
 Core Image compiles CIKL kernels as Metal source with its headers

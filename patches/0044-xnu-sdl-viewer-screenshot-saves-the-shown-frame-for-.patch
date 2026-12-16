@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
 Date: Mon, 14 Dec 2026 11:33:13 -0800
-Subject: [PATCH 44/78] xnu-sdl-viewer: --screenshot saves the shown frame for
+Subject: [PATCH 44/79] xnu-sdl-viewer: --screenshot saves the shown frame for
  tests
 
 Automated display tests had to switch the host to the viewer's desktop

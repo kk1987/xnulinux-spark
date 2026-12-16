@@ -10,7 +10,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 - **Apple Account.** App Store and iCloud sign-in work.
 - **Sound.** Speakers and microphone go through PipeWire, and volume and mute stay in sync with Linux.
 - **Native touchpad.** The laptop's touchpad shows up in macOS as a Magic Trackpad 2, with multi-finger gestures, inertia, pinch and palm rejection. Opt-in.
-- **Touchscreen.** The laptop's touchscreen works in macOS as a built-in touch screen: tap, scroll, pinch, the Dock and Mission Control. Opt-in.
+- **Native touchscreen.** The laptop's touchscreen is macOS's own touchscreen: tap, scroll, pinch, the Dock, Mission Control and swiping between desktops all work by touch.
 - **Brightness.** macOS's brightness sliders (Control Center, System Settings) and KDE's move the laptop's backlight and follow each other.
 - **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Ctrl+Alt+arrows still reach KWin's Overview and desktop switching in fullscreen. Four-finger swipes do Mission Control and Spaces.
 - **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts. The host's temperature and power sensors show up as Apple silicon's HID sensors, which some apps (3DMark's launcher) refuse to start without.
