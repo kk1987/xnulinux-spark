@@ -13,7 +13,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 - **Brightness.** macOS's brightness sliders (Control Center, System Settings) and KDE's move the laptop's backlight and follow each other.
 - **Keys.** The whole function-key row works (brightness, volume, mic mute, media, screenshot). F12 flips between macOS and the Linux desktop. Ctrl+Alt+arrows still reach KWin's Overview and desktop switching in fullscreen. Four-finger swipes do Mission Control and Spaces.
 - **Battery.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts. The host's temperature and power sensors show up as Apple silicon's HID sensors, which some apps (3DMark's launcher) refuse to start without.
-- **iPhone and iPad over USB.** Passed through over USB/IP, so Xcode can talk to the device.
+- **USB passthrough.** USB devices plugged into the laptop are passed through over USB/IP to a user-mode USB host controller in macOS. The service as shipped takes iPhones and iPads, so Xcode can talk to the device. Other devices need their IDs added and a macOS driver that the kernel collection has or that runs in user space: the built-in camera shows up on macOS's USB bus, but nothing picks it up as a camera.
 - **macOS updates without a Mac.** Two macOS installs on one disk (A/B slots): a new macOS build goes into the inactive slot from the running guest and boots on trial, with automatic rollback. New disks, factory reset and moving an install to another host work from Linux too. I run macOS 27.3; 27.2.1 still works.
 - **Clipboard and files.** Text and images copy both ways, and host directories you list are shared into macOS.
 - **More and lighter.** More than 10 CPUs (I run 14). Linux gives up RAM only while macOS runs. Disk, network and GPU are faster. The laptop can sleep with macOS running. Sign-ins and settings survive restarts.
@@ -32,7 +32,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 | [`patches/`](patches/README.md) | 67 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing exports, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper. |
-| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 4 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the iPhone passthrough. |
+| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 4 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
 
 There are no Apple binaries here. You need your own macOS IPSW, kernel collection and system disk, built with upstream's scripts.
 

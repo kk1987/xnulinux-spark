@@ -87,7 +87,7 @@ The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the gues
 - **Scroll direction**: if the host already applies natural scrolling, `defaults write -g com.apple.swipescrolldirection -bool false` in the guest stops it being reversed twice. Patch 0015 deals with this in the viewer.
 - **Locale**: the disk skips Setup Assistant and ends up with `en_001`. Fix it with `defaults write -g AppleLanguages -array en-US` and `defaults write -g AppleLocale -string en_US`.
 
-## 7. USB passthrough (iPhone, Xcode)
+## 7. USB passthrough
 
 ```
 iPhone --USB--> host: usbip-host <- sing-usbip server (xnu-usbip.service, 192.168.77.1:3240)
@@ -99,7 +99,7 @@ guest: usbci-host -> libsingusbip.dylib (sing-usbip client) -> AppleUSBUserHCI -
 2. In the guest, build `guest/usb/usbci-host.c`, sign it ad hoc with `guest/usb/entitlements.plist`, and install it as `/usr/local/libexec/usbci-host`, with `guest/usb/local.xnulinux.usbci-host.plist` in `/Library/LaunchDaemons/`.
 3. Add `usbci-host`'s cdhash (`codesign -dvvv`) to `/etc/xnulinux/local-cdhashes.txt` and to the booted slot's trust cache with `scripts/add-trustcache.py` (on a disk without slots: a trust cache of your own, set as `TRUSTCACHE=`), and restart the guest. The USB host-controller entitlement is only honoured for platform code. That's why `usbci-host` is a tiny fixed binary that loads the client with `dlopen`: the client can be rebuilt without another trust cache.
 
-While `xnu-usbip.service` runs, Apple devices plugged into the host (iPhone, iPad, recovery mode, DFU) are taken away from Linux. Charging still works.
+While `xnu-usbip.service` runs, the devices it lists with `-d VID:PID` are taken away from Linux as soon as they're plugged in. Charging still works. As shipped it lists Apple's iPhone and iPad IDs (normal, recovery and DFU mode). The passthrough itself isn't Apple-specific: add a `-d` for another device and the guest imports it too. Whether it then works depends on macOS having a driver for it. Of the in-kernel USB drivers, the kernel collection keeps only the host stack, Apple's iOS-device driver and the CDC network drivers (patch 0003); DriverKit drivers can load too. I tried the laptop's UVC camera: it attaches with all six interfaces and its HID interface gets a DriverKit driver, but nothing takes the camera interface, and I haven't looked into why.
 
 ## 8. macOS updates, new disks, factory reset
 
