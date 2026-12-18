@@ -1,5 +1,9 @@
 # xnulinux-spark
 
+> **TL;DR** 这是我自用的一套 macOS，和 Linux 共存，跑在 RTX Spark 笔记本上：声音、休眠、文件和剪贴板共享、原生触屏、原生触摸板等都已调通。想试试？这个时代已经不需要写给人看的指南了，把仓库地址扔给你的 AI 就行。
+>
+> **TL;DR** My own macOS, running alongside Linux on an RTX Spark laptop, with sound, sleep, file and clipboard sharing, a native touchscreen and a native touchpad all working. Want to try it? Guides written for humans aren't needed anymore: just hand this repo's URL to your AI.
+
 macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https://github.com/AFK-surf/xnulinux) (macOS's XNU kernel running as a Linux kernel module). This repository is my patch set for xnulinux plus the Linux and macOS setup around it.
 
 **There is no support.** I'm sharing it as-is. I won't answer questions, review issues or take pull requests. If it breaks your machine, your disk image or your Apple Account, that's on you.
