@@ -1,0 +1,53 @@
+From d12296f422cb4795847a2bec33fc65537a73c541 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 17 Dec 2026 11:40:36 -0800
+Subject: [PATCH 39/41] fix(xnu-patches): apply 0026 after the local fb-cursor
+ patch
+
+Upstream's shared-memory patch puts linux64_shm_publish() right after
+linux64_hostcall(), where the local 0025 fb-cursor patch already put
+linux64_fb_notify(): its trailing context no longer matched and
+vm-xnu-rebuild.sh stopped at it. Same code, context taken from the
+tree with the local 0025 applied; the whole series applies again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TTxuTGScrDnqMuzPX
+---
+ ...inux64-shared-memory-for-host-processes.patch | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch b/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
+index ab6948c..747ada5 100644
+--- a/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
++++ b/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
+@@ -16,12 +16,10 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+   */
+  #include <sys/param.h>
+  #include <sys/systm.h>
+-@@ -149,6 +150,23 @@
+- 	}
+- 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
++@@ -151,6 +152,23 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+  	return q.result;
+-+}
+-+
++ }
++ 
+ +/*
+ + * Shared memory (linux64/linux64_abi.h): len bytes at physical address pa, wired and in one run, for processes of the
+ + * host's to map until the system stops. Once, and the memory is never freed. 0 or a negative errno of the host's.
+@@ -37,6 +35,8 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+ +	}
+ +	linux64_call(LINUX64_CALL_SHM, &q);
+ +	return (long)q.result;
+- }
+- 
+- /*
+++}
+++
++ /* Notify the host that XnuDisplay has finished writing a frame to the boot framebuffer. */
++ void linux64_fb_notify(void);
++ void
+-- 
+2.56.1
+

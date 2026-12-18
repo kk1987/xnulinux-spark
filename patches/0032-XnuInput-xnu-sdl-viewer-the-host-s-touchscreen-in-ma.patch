@@ -1,0 +1,810 @@
+From 4594912ae6576e244282dca4186a653ed7fafeaa Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 16 Dec 2026 02:10:10 -0800
+Subject: [PATCH 32/41] XnuInput, xnu-sdl-viewer: the host's touchscreen in
+ macOS
+
+* XnuInput: Add the host's touchscreen as a direct-touch digitizer (was e3eda7c)
+
+macOS 27 takes a built-in touchscreen as direct touch: a HID
+Digitizer/Touch Screen service whose event driver names the display
+it covers (displayUUID) becomes BackBoard's main display digitizer.
+XnuInput now adds one, fed by ABS_MT_* under event type 0x1e from
+/dev/xnu-input:
+
+- The generic IOHIDEventDriver handles it with
+  DigitizerCollectionDispatch, so each report is one collection event
+  (without it every contact slot is a separate absolute pointer and
+  the left button sticks).
+- Contact ids are the slot plus one: BackBoard indexes paths by the
+  id and drops ids from 30 on.
+- Each contact sets Confidence, and XnuTouchscreenDriver marks the
+  collection a hand: Dock (and so Mission Control) decodes only a
+  hand of fingers, and IOHIDEventDriver otherwise makes both hands.
+- After the last finger lifts an empty report follows.
+- Contacts are scaled by the desktop's share of the native format
+  (XnuDisplay's "XnuDesktopGeometry"), where WindowServer maps them.
+
+* xnu-sdl-viewer: Pass touchscreen contacts to the guest (was db4ab3a)
+
+With XNU_TOUCHSCREEN=1 the viewer sends SDL's finger events to
+XnuInput's touchscreen instead of the mouse events SDL makes of them.
+In fullscreen and focused it grabs the touchscreen's evdev device and
+forwards its frames itself, so KWin's three- and four-finger touch
+gestures leave the swipes to macOS; the grab changes only with no
+finger down, and every guest contact is lifted at each change (a
+touch that came through SDL gets no up once KWin cancels it). The
+device needs a uaccess rule like the touchpad's. XNU_TS_DEBUG=1 logs
+each finger down.
+
+* xnu-sdl-viewer: Pass the touchscreen through by default (was 913ef74)
+
+The touchscreen passthrough is how macOS gets direct touch, and a
+host without a touchscreen sends no finger events and has no device
+for the grab thread to find, so there is nothing to opt in to.
+XNU_TOUCHSCREEN=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7UqJ5USHqZtuY63fnM
+Claude-Session: https://claude.ai/code/session_017ure7U1QWhEzCZ6ciLG4Aj
+---
+ kexts/XnuInput/XnuInput.cpp          | 226 +++++++++++++++++++++-
+ kexts/XnuInput/XnuInput.json         |  12 ++
+ kexts/include/IOKit/hid/IOHIDEvent.h |   6 +-
+ tools/hosted/xnu-sdl-viewer.c        | 275 +++++++++++++++++++++++++++
+ 4 files changed, 516 insertions(+), 3 deletions(-)
+
+diff --git a/kexts/XnuInput/XnuInput.cpp b/kexts/XnuInput/XnuInput.cpp
+index bc4a65d..b275f29 100644
+--- a/kexts/XnuInput/XnuInput.cpp
++++ b/kexts/XnuInput/XnuInput.cpp
+@@ -17,6 +17,8 @@
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <IOKit/hid/IOHIDEventServiceKeys.h>
+ #include <IOKit/hidevent/IOHIDEventService.h>
++#include <IOKit/hidevent/IOHIDEventDriver.h>
++#include <IOKit/hid/IOHIDEvent.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ 
+@@ -26,6 +28,9 @@ extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(v
+ namespace {
+ 
+ enum : uint16_t { evSyn = 0, evKey = 1, evRel = 2, evAbs = 3, synReport = 0 };
++// The host's touchscreen: ABS_MT_* codes under a type Linux does not use (EV_MAX is 0x1f), so its contacts stay
++// apart from the trackpad's.
++constexpr uint16_t evTouchscreen = 0x1e;
+ enum : uint16_t {
+   absX = 0x00, absY = 0x01,
+   absMtSlot = 0x2f, absMtTouchMajor = 0x30, absMtTouchMinor = 0x31,
+@@ -35,7 +40,7 @@ enum : uint16_t {
+   btnTrackpad = 0x100,   // BTN_0: physical clickpad button (distinct from tablet BTN_LEFT)
+   btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112, btnTouch = 0x14a,
+ };
+-enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator, consumer, backlight };
++enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator, consumer, backlight, touchscreen };
+ constexpr char kDisplayContainerUUID[] = "44726F69-6456-4D00-0000-000000000001";
+ constexpr uint32_t kBacklightMinNits = 400;      // 4.00 nits (unit exponent -2)
+ constexpr uint32_t kBacklightMaxNits = 50000;    // 500.00 nits
+@@ -141,6 +146,49 @@ const uint8_t trackpadDescriptor[] = {
+   0x81, 0x22, 0xc0, 0x06, 0x00, 0xff, 0x09, 0x0c, 0xa1, 0x01, 0x06, 0x00, 0xff, 0x09, 0x0c, 0x15,
+   0x00, 0x26, 0xff, 0x00, 0x85, 0x44, 0x75, 0x08, 0x96, 0x6b, 0x05, 0x81, 0x00, 0xc0,
+ };
++// The host's touchscreen as a standard HID multi-touch digitizer (Digitizer / Touch Screen). The generic
++// IOHIDEventDriver turns its reports into digitizer events (XnuTouchscreenDriver below; its personality,
++// XnuInput.json's XnuTouchscreenEventDriver, also names the display it covers for WindowServer's direct touch).
++// Report 1 carries kTsMaxContacts contacts of {tip switch, in range, confidence, contact id, x, y} and the contact
++// count; feature report 2 the contact count maximum.
++constexpr unsigned kTsMaxContacts = 10;
++constexpr unsigned kTsPhysW = 3016;   // 301.6 mm x 188.5 mm: the HP OmniBook X 14's 14" 16:10 panel
++constexpr unsigned kTsPhysH = 1885;
++#define XNU_TS_FINGER \
++  0x09, 0x22, 0xa1, 0x02,                         /* Finger, Collection (Logical) */ \
++  0x35, 0x00, 0x45, 0x00, 0x55, 0x00, 0x65, 0x00, /* no physical range or unit */ \
++  0x09, 0x42, 0x09, 0x32, 0x09, 0x47, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, \
++                                                  /* Tip Switch, In Range, Confidence */ \
++  0x75, 0x05, 0x95, 0x01, 0x81, 0x03,             /* padding */ \
++  0x09, 0x51, 0x26, 0xff, 0x00, 0x75, 0x08, 0x81, 0x02, /* Contact Identifier */ \
++  0x05, 0x01, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x55, 0x0e, 0x65, 0x11, /* X, Y: 0..32767, 0.1 mm */ \
++  0x46, kTsPhysW & 0xff, kTsPhysW >> 8, 0x09, 0x30, 0x81, 0x02, \
++  0x46, kTsPhysH & 0xff, kTsPhysH >> 8, 0x09, 0x31, 0x81, 0x02, \
++  0x05, 0x0d, 0xc0,
++const uint8_t touchscreenDescriptor[] = {
++  0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x01,
++  XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER
++  XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER XNU_TS_FINGER
++  0x35, 0x00, 0x45, 0x00, 0x55, 0x00, 0x65, 0x00,
++  0x09, 0x54, 0x25, kTsMaxContacts, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,   // Contact Count
++  0x85, 0x02, 0x09, 0x55, 0xb1, 0x02,                                       // Contact Count Maximum
++  0xc0,
++};
++#undef XNU_TS_FINGER
++struct __attribute__((packed)) TsContact {
++  // bit 0 tip switch, bit 1 in range, bit 2 confidence: IOHIDEventDriver makes a contact a finger only when its
++  // Confidence (Touch Valid) is 1, a hand otherwise, and Dock takes only fingers
++  uint8_t flags;
++  uint8_t id;
++  uint16_t x, y;
++};
++struct __attribute__((packed)) TsReport {
++  uint8_t reportId;
++  TsContact contacts[kTsMaxContacts];
++  uint8_t count;
++};
++static_assert(sizeof(TsReport) == 2 + 6 * kTsMaxContacts, "touchscreen report size");
++
+ // Paired Apple Actuator HID report descriptor (Vendor 0xFF00 / 0x0D).
+ const uint8_t actuatorDescriptor[] = {
+   0x06, 0x00, 0xff, 0x09, 0x0d, 0xa1, 0x01, 0x06, 0x00, 0xff, 0x09, 0x0d, 0x15, 0x00, 0x26, 0xff,
+@@ -236,6 +284,7 @@ public:
+       case Kind::actuator:  return OSString::withCString("Magic Trackpad 2");
+       case Kind::consumer:  return OSString::withCString("xnulinux Media");
+       case Kind::backlight: return OSString::withCString("xnulinux Display Backlight");
++      case Kind::touchscreen: return OSString::withCString("xnulinux Touchscreen");
+     }
+     return OSString::withCString("xnulinux");
+   }
+@@ -245,6 +294,8 @@ public:
+       return OSString::withCString("xnulinux-trackpad");
+     if (fKind == Kind::actuator)
+       return OSString::withCString("xnulinux-actuator");
++    if (fKind == Kind::touchscreen)
++      return OSString::withCString("xnulinux-touchscreen");
+     return nullptr;
+   }
+   OSNumber *newVendorIDNumber() const override
+@@ -259,6 +310,8 @@ public:
+       return OSNumber::withNumber(0x5803, 32);
+     if (fKind == Kind::backlight)
+       return OSNumber::withNumber(0x5804, 32);
++    if (fKind == Kind::touchscreen)
++      return OSNumber::withNumber(0x5805, 32);
+     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x5801 : 0x5802, 32);
+   }
+   OSNumber *newVersionNumber() const override
+@@ -273,6 +326,8 @@ public:
+       return OSNumber::withNumber(0x58550003, 32);
+     if (fKind == Kind::backlight)
+       return OSNumber::withNumber(0x58550004, 32);
++    if (fKind == Kind::touchscreen)
++      return OSNumber::withNumber(0x58550005, 32);
+     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x58550001 : 0x58550002, 32);
+   }
+   OSNumber *newPrimaryUsagePageNumber() const override
+@@ -283,6 +338,8 @@ public:
+       return OSNumber::withNumber(kHIDPage_Consumer, 32);
+     if (fKind == Kind::backlight)
+       return OSNumber::withNumber(0x0080, 32);   // Monitor
++    if (fKind == Kind::touchscreen)
++      return OSNumber::withNumber(0x000D, 32);   // Digitizer
+     return OSNumber::withNumber(kHIDPage_GenericDesktop, 32);
+   }
+   OSNumber *newPrimaryUsageNumber() const override
+@@ -293,6 +350,8 @@ public:
+       return OSNumber::withNumber(kHIDUsage_Csmr_ConsumerControl, 32);
+     if (fKind == Kind::backlight)
+       return OSNumber::withNumber(0x0001, 32);   // Monitor Control
++    if (fKind == Kind::touchscreen)
++      return OSNumber::withNumber(0x0004, 32);   // Touch Screen
+     return OSNumber::withNumber(fKind == Kind::keyboard ? kHIDUsage_GD_Keyboard : kHIDUsage_GD_Mouse, 32);
+   }
+ };
+@@ -308,6 +367,9 @@ bool XnuHIDDevice::start(IOService *provider)
+     setProperty("BacklightNits", fBacklightNits, 32);
+     setProperty("BacklightSeq", fBacklightSeq, 64);
+   }
++  if (fKind == Kind::touchscreen) {
++    setProperty("kUSBContainerID", kDisplayContainerUUID);   // the same container as the display and its backlight
++  }
+   return IOHIDDevice::start(provider);
+ }
+ 
+@@ -339,6 +401,9 @@ IOReturn XnuHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) cons
+   } else if (fKind == Kind::backlight) {
+     bytes = backlightDescriptor;
+     length = sizeof(backlightDescriptor);
++  } else if (fKind == Kind::touchscreen) {
++    bytes = touchscreenDescriptor;
++    length = sizeof(touchscreenDescriptor);
+   }
+   *descriptor = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
+   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+@@ -466,6 +531,18 @@ IOReturn XnuHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType rep
+     report->complete();
+     return kIOReturnSuccess;
+   }
++  if (fKind == Kind::touchscreen) {
++    if (!report)
++      return kIOReturnBadArgument;
++    if (reportType != kIOHIDReportTypeFeature || (options & 0xFFu) != 0x02)
++      return kIOReturnUnsupported;
++    uint8_t buf[2] = {0x02, kTsMaxContacts};
++    IOByteCount dstLen = report->getLength();
++    report->prepare();
++    report->writeBytes(0, buf, dstLen < sizeof(buf) ? dstLen : sizeof(buf));
++    report->complete();
++    return kIOReturnSuccess;
++  }
+   if (fKind != Kind::trackpad)
+     return IOHIDDevice::getReport(report, reportType, options);
+   if (!report)
+@@ -634,6 +711,28 @@ public:
+ 
+ OSDefineMetaClassAndStructors(XnuScroll, IOHIDEventService)
+ 
++// The touchscreen's event driver (XnuInput.json's XnuTouchscreenEventDriver): IOHIDEventDriver with the digitizer
++// collection it dispatches for each report marked as a hand. IOHIDEventDriver makes the collection a finger (its line
++// meant to make a multi-finger one a hand only reads the field), and Dock's direct touch decoder takes nothing but a
++// hand, so a touch on the Dock or in Mission Control did nothing; BackBoard and the apps take either.
++class XnuTouchscreenDriver : public IOHIDEventDriver {
++  OSDeclareDefaultStructors(XnuTouchscreenDriver)
++
++  static constexpr IOHIDEventType kDigitizerEvent = 11;            // kIOHIDEventTypeDigitizer
++  static constexpr uint32_t kDigitizerTypeField = (11u << 16) | 4;  // kIOHIDEventFieldDigitizerType
++  static constexpr SInt32 kTransducerHand = 3;                      // kIOHIDDigitizerTransducerTypeHand
++
++public:
++  void dispatchEvent(IOHIDEvent *event, IOOptionBits options = 0) override
++  {
++    if (event && event->getType() == kDigitizerEvent)
++      event->setIntegerValue(kDigitizerTypeField, kTransducerHand);
++    IOHIDEventDriver::dispatchEvent(event, options);
++  }
++};
++
++OSDefineMetaClassAndStructors(XnuTouchscreenDriver, IOHIDEventDriver)
++
+ struct MtSlot {
+   int32_t trackingId = -1;
+   int32_t x = 0, y = 0;
+@@ -665,6 +764,15 @@ class XnuInput : public IOService {
+   bool fTpWasAnyActive = false;
+   uint64_t fTpStartNs = 0;
+ 
++  // Touchscreen contacts (evTouchscreen ABS_MT_* -> touchscreen report 1)
++  XnuHIDDevice *fTouchscreen = nullptr;
++  IOService *fDisplay = nullptr;   // XnuDisplay, for the desktop's share of the timing
++  uint32_t fTsScaleX = 0x10000, fTsScaleY = 0x10000;   // 16.16
++  struct TsSlot { int32_t x = 0, y = 0; bool active = false; uint8_t id = 0; } fTsSlots[kTsMaxContacts];
++  unsigned fTsCurSlot = 0;
++  bool fTsReported[kTsMaxContacts] = {};   // in the last report
++  bool fTsDirty = false;
++
+   Event fEvents[64];
+   IOLock *fWakeLock = nullptr;
+   bool fWakePending = false;
+@@ -676,6 +784,10 @@ class XnuInput : public IOService {
+   void report();
+   void scrollReport();
+   void trackpadReport();
++  void touchscreenEvent(const Event &e);
++  void touchscreenReport();
++  void sendTouchscreen(const TsReport &rep);
++  void touchscreenGeometry();
+   void sendMt2Bytes(const void *data, size_t len);
+   static void onHostInputEvent(void *arg);
+   static void pollThread(void *self, wait_result_t);
+@@ -744,6 +856,9 @@ bool XnuInput::start(IOService *provider)
+   fTrackpad = makeDevice(Kind::trackpad);
+   fConsumer = makeDevice(Kind::consumer);
+   fBacklight = makeDevice(Kind::backlight);
++  fTouchscreen = makeDevice(Kind::touchscreen);
++  if (!fTouchscreen)
++    IOLog("XnuInput: warning: no touchscreen device\n");
+   if (!fTrackpad || !fActuator)
+     IOLog("XnuInput: warning: trackpad devices incomplete (trackpad %p, actuator %p)\n", fTrackpad, fActuator);
+ 
+@@ -755,7 +870,7 @@ bool XnuInput::start(IOService *provider)
+   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
+     return false;
+   thread_deallocate(thread);
+-  IOLog("XnuInput: keyboard, tablet and trackpad (MT2), events from /dev/xnu-input (%s)\n",
++  IOLog("XnuInput: keyboard, tablet, trackpad (MT2) and touchscreen, events from /dev/xnu-input (%s)\n",
+         fEventDriven ? "event-driven" : "polling");
+   return true;
+ }
+@@ -771,6 +886,10 @@ void XnuInput::onHostInputEvent(void *arg)
+ 
+ void XnuInput::event(const Event &e)
+ {
++  if (e.type == evTouchscreen) {
++    touchscreenEvent(e);
++    return;
++  }
+   if (e.type == evSyn) {
+     if (e.code == synReport)
+       report();
+@@ -868,6 +987,108 @@ void XnuInput::event(const Event &e)
+   }
+ }
+ 
++void XnuInput::touchscreenEvent(const Event &e)
++{
++  switch (e.code) {
++    case absMtSlot:
++      if (e.value >= 0 && static_cast<unsigned>(e.value) < kTsMaxContacts)
++        fTsCurSlot = static_cast<unsigned>(e.value);
++      break;
++    case absMtTrackingId: {
++      TsSlot &s = fTsSlots[fTsCurSlot];
++      // The contact id is the slot plus one, like a slot-based touch controller: BackBoard indexes its paths by the
++      // id and drops ids >= 30, so ids must be reused; never 0, which the report's unused contact entries carry.
++      if (e.value >= 0 && !s.active)
++        s.id = static_cast<uint8_t>(fTsCurSlot + 1);
++      s.active = e.value >= 0;
++      fTsDirty = true;
++      break;
++    }
++    case absMtPositionX:
++      fTsSlots[fTsCurSlot].x = clampRange(e.value, 0, 0x7fff);
++      fTsDirty = true;
++      break;
++    case absMtPositionY:
++      fTsSlots[fTsCurSlot].y = clampRange(e.value, 0, 0x7fff);
++      fTsDirty = true;
++      break;
++    default:
++      break;
++  }
++}
++
++// One report with every contact still down and those lifted since the last one (tip switch and in range clear).
++void XnuInput::touchscreenReport()
++{
++  if (!fTsDirty || !fTouchscreen)
++    return;
++  fTsDirty = false;
++  bool down = false;
++  for (unsigned i = 0; i < kTsMaxContacts; i++)
++    down = down || (fTsSlots[i].active && !fTsReported[i]);
++  if (down)
++    touchscreenGeometry();
++  TsReport rep = {};
++  rep.reportId = 0x01;
++  unsigned n = 0;
++  for (unsigned i = 0; i < kTsMaxContacts; i++) {
++    TsSlot &s = fTsSlots[i];
++    if (!s.active && !fTsReported[i])
++      continue;
++    TsContact &c = rep.contacts[n++];
++    c.flags = s.active ? 0x07 : 0x04;
++    c.id = s.id;
++    c.x = static_cast<uint16_t>(s.x * fTsScaleX / 0x10000);
++    c.y = static_cast<uint16_t>(s.y * fTsScaleY / 0x10000);
++    fTsReported[i] = s.active;
++  }
++  rep.count = static_cast<uint8_t>(n);
++  sendTouchscreen(rep);
++  // The last finger lifted: an empty frame after the one with its tip up, so the digitizer leaves touch and range
++  // (without it the event system kept the left button down after a tap).
++  bool any = false;
++  for (unsigned i = 0; i < kTsMaxContacts; i++)
++    any = any || fTsSlots[i].active;
++  if (n && !any) {
++    TsReport empty = {};
++    empty.reportId = 0x01;
++    sendTouchscreen(empty);
++  }
++}
++
++// The desktop's share of the display's native format (XnuDisplay's "XnuDesktopGeometry"), read when a finger comes down:
++// WindowServer maps the touchscreen onto the whole native format, and the host's 0..32767 spans the desktop.
++void XnuInput::touchscreenGeometry()
++{
++  fTsScaleX = fTsScaleY = 0x10000;
++  if (!fDisplay) {
++    if (OSDictionary *match = IOService::serviceMatching("AppleParavirtDisplay")) {
++      fDisplay = IOService::copyMatchingService(match);
++      match->release();
++    }
++    if (!fDisplay)
++      return;
++  }
++  OSObject *prop = fDisplay->copyProperty("XnuDesktopGeometry");
++  OSData *data = OSDynamicCast(OSData, prop);
++  if (data && data->getLength() == 4 * sizeof(uint32_t)) {
++    const auto *g = static_cast<const uint32_t *>(data->getBytesNoCopy());
++    if (g[0] && g[1] && g[2] && g[3] && g[0] < g[2] && g[1] < g[3]) {
++      fTsScaleX = static_cast<uint32_t>((static_cast<uint64_t>(g[0]) << 16) / g[2]);
++      fTsScaleY = static_cast<uint32_t>((static_cast<uint64_t>(g[1]) << 16) / g[3]);
++    }
++  }
++  OSSafeReleaseNULL(prop);
++}
++
++void XnuInput::sendTouchscreen(const TsReport &rep)
++{
++  if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(&rep, sizeof(rep), kIODirectionNone)) {
++    fTouchscreen->handleReport(r, kIOHIDReportTypeInput);
++    r->release();
++  }
++}
++
+ void XnuInput::sendMt2Bytes(const void *data, size_t len)
+ {
+   if (!fTrackpad)
+@@ -1000,6 +1221,7 @@ void XnuInput::report()
+   }
+   scrollReport();
+   trackpadReport();
++  touchscreenReport();
+ }
+ 
+ // The frame's scrolling, with its place in the gesture.
+diff --git a/kexts/XnuInput/XnuInput.json b/kexts/XnuInput/XnuInput.json
+index 9c70bde..9fb60ed 100644
+--- a/kexts/XnuInput/XnuInput.json
++++ b/kexts/XnuInput/XnuInput.json
+@@ -27,6 +27,18 @@
+       "IOProviderClass": "IOHIDInterface",
+       "VendorID": 4617,
+       "IOProbeScore": 3000
++    },
++    "XnuTouchscreenEventDriver": {
++      "CFBundleIdentifier": "org.xnulinux.driver.XnuInput",
++      "IOClass": "XnuTouchscreenDriver",
++      "IOProviderClass": "IOHIDInterface",
++      "VendorID": 4617,
++      "ProductID": 22533,
++      "IOProbeScore": 3100,
++      "displayUUID": "44726F69-6456-4D00-0000-000000000001",
++      "DisplayUUID": "44726F69-6456-4D00-0000-000000000001",
++      "Built-In": true,
++      "DigitizerCollectionDispatch": true
+     }
+   },
+   "vtable": {
+diff --git a/kexts/include/IOKit/hid/IOHIDEvent.h b/kexts/include/IOKit/hid/IOHIDEvent.h
+index 05c5e61..372e1de 100644
+--- a/kexts/include/IOKit/hid/IOHIDEvent.h
++++ b/kexts/include/IOKit/hid/IOHIDEvent.h
+@@ -2,7 +2,9 @@
+ // IOHIDFamily's IOKit/hid/IOHIDEvent.h is not in the SDK's Kernel.framework, and IOKit/hidevent/IOHIDEventService.h
+ // includes it when KERNEL_PRIVATE is defined. The kexts here pass events on by pointer, and XnuSensors makes the two
+ // kinds it answers copyEvent() with: IOHIDFamily's exported factories (IOHIDFamily's IOHIDEvent.h, open source),
+-// declared here with the same signatures.
++// declared here with the same signatures. XnuInput's touchscreen driver reads an event's type and sets one field:
++// IOHIDFamily's virtual getType() and setIntegerValue(), declared non-virtual so the calls go to the exported symbols
++// (IOHIDEvent has no subclasses).
+ #ifndef XNULINUX_IOHIDEVENT_STUB_H
+ #define XNULINUX_IOHIDEVENT_STUB_H
+ #include <IOKit/IOTypes.h>
+@@ -13,5 +15,7 @@ public:
+   static IOHIDEvent *temperatureEvent(UInt64 timeStamp, IOFixed temperature, IOOptionBits options = 0);
+   static IOHIDEvent *powerEvent(UInt64 timeStamp, int64_t measurement, uint32_t powerType, uint32_t powerSubType = 0,
+                                 IOOptionBits options = 0);
++  IOHIDEventType getType();
++  void setIntegerValue(uint32_t key, SInt32 value, IOOptionBits options = 0);
+ };
+ #endif
+diff --git a/tools/hosted/xnu-sdl-viewer.c b/tools/hosted/xnu-sdl-viewer.c
+index 7000c19..e8c7f28 100644
+--- a/tools/hosted/xnu-sdl-viewer.c
++++ b/tools/hosted/xnu-sdl-viewer.c
+@@ -130,6 +130,10 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
+ #define SDL_MOUSEBUTTONDOWN           0x401u
+ #define SDL_MOUSEBUTTONUP             0x402u
+ #define SDL_MOUSEWHEEL                0x403u
++#define SDL_FINGERDOWN                0x700u
++#define SDL_FINGERUP                  0x701u
++#define SDL_FINGERMOTION              0x702u
++#define SDL_TOUCH_MOUSEID             0xffffffffu /* mouse events SDL synthesizes from touches */
+ #define SDL_USEREVENT                 0x8000u
+ 
+ #define SDL_WINDOWEVENT_EXPOSED       3u
+@@ -238,6 +242,13 @@ static inline int32_t ev_i32(const union sdl_event *e, size_t off)
+ 	return v;
+ }
+ 
++static inline int64_t ev_i64(const union sdl_event *e, size_t off)
++{
++	int64_t v;
++	memcpy(&v, e->padding + off, sizeof(v));
++	return v;
++}
++
+ static inline float ev_f32(const union sdl_event *e, size_t off)
+ {
+ 	float v;
+@@ -559,6 +570,83 @@ struct viewer_input {
+ 	uint32_t mod_down_ms; /* SDL timestamp of the last modifier press, to tell a firmware chord from a typed one */
+ };
+ 
++/* ---- Touchscreen (on unless XNU_TOUCHSCREEN=0): SDL finger events -> XnuInput's HID touchscreen ----
++ * Each finger is a contact in the guest's touchscreen, as ABS_MT_* under XNU_EV_TOUCHSCREEN (kexts/XnuInput), in the
++ * guest's 0..32767 screen space; SDL's normalized finger position spans the window as the guest's screen does. The mouse
++ * events SDL synthesizes from touches are dropped, so a touch is not also a click. */
++#define XNU_EV_TOUCHSCREEN 0x1e
++#define TS_MAX_SLOTS 10
++static int g_touchscreen;
++static volatile sig_atomic_t g_ts_grabbed;	/* the touchscreen grab thread holds the device (set by that thread) */
++static volatile sig_atomic_t g_ts_grab_changes;	/* bumped by that thread each time it lifted every guest contact */
++static int64_t g_ts_finger[TS_MAX_SLOTS];
++static int g_ts_used[TS_MAX_SLOTS];
++static int32_t g_ts_next_id;
++
++static inline int64_t ev_i64(const union sdl_event *e, size_t off);
++
++static int32_t ts_coord(float v)
++{
++	if (!(v > 0.0f))
++		return 0;
++	if (v >= 1.0f)
++		return 32767;
++	return (int32_t)(v * 32767.0f + 0.5f);
++}
++
++/* 1 when the event is the touchscreen's: a finger, or a mouse event SDL made from one (then dropped). */
++static int ts_handle_event(struct viewer_input *vi, const union sdl_event *e)
++{
++	if (e->type == SDL_MOUSEMOTION || e->type == SDL_MOUSEBUTTONDOWN || e->type == SDL_MOUSEBUTTONUP)
++		return ev_u32(e, 12) == SDL_TOUCH_MOUSEID;
++	if (e->type != SDL_FINGERDOWN && e->type != SDL_FINGERUP && e->type != SDL_FINGERMOTION)
++		return 0;
++	/* The grab thread lifts every guest contact when it takes or gives back the device, these included: a finger
++	 * that was down through SDL when the window went fullscreen gets no SDL up (KWin cancels it), so forget them. */
++	static sig_atomic_t seen_changes;
++	if (seen_changes != g_ts_grab_changes) {
++		seen_changes = g_ts_grab_changes;
++		memset(g_ts_used, 0, sizeof(g_ts_used));
++	}
++	if (g_ts_grabbed)
++		return 1;
++	int64_t finger = ev_i64(e, 16);
++	int slot = -1;
++	for (int i = 0; i < TS_MAX_SLOTS; i++)
++		if (g_ts_used[i] && g_ts_finger[i] == finger)
++			slot = i;
++	if (slot < 0) {
++		if (e->type != SDL_FINGERDOWN)
++			return 1;
++		for (int i = 0; i < TS_MAX_SLOTS && slot < 0; i++)
++			if (!g_ts_used[i])
++				slot = i;
++		if (slot < 0)
++			return 1;	/* more fingers than contacts: this one is not passed on */
++	}
++	if (e->type == SDL_FINGERDOWN && getenv("XNU_TS_DEBUG"))
++		fprintf(stderr, "xnu-sdl-viewer: finger %lld down at %.4f,%.4f (slot %d)\n", (long long)finger, ev_f32(e, 24),
++			ev_f32(e, 28), slot);
++	struct xnu_ev out[5];
++	size_t n = 0;
++	out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, slot };
++	if (e->type == SDL_FINGERUP) {
++		g_ts_used[slot] = 0;
++		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
++	} else {
++		if (!g_ts_used[slot]) {
++			g_ts_used[slot] = 1;
++			g_ts_finger[slot] = finger;
++			out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, g_ts_next_id++ & 0xffff };
++		}
++		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_POSITION_X, ts_coord(ev_f32(e, 24)) };
++		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_POSITION_Y, ts_coord(ev_f32(e, 28)) };
++	}
++	out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
++	write_events(&vi->in_fd, vi->in_path, out, n);
++	return 1;
++}
++
+ /* The keyboard's firmware sends some function keys as a chord (F1 = Super+P, F2 = Super+Shift+S), modifiers and key
+  * in one HID report, so they reach the viewer within a millisecond or two. A person typing the same chord holds the
+  * modifier well before the key; only the near-simultaneous one is the function key, the typed one goes to macOS. */
+@@ -2625,6 +2713,173 @@ static void kwin_overlay_destroy(struct kwin_overlay *ko)
+ 	memset(ko, 0, sizeof(*ko));
+ }
+ 
++/* ---- Touchscreen grab (on unless XNU_TOUCHSCREEN=0): while the viewer is fullscreen and focused, the touchscreen's
++ * evdev device is held with EVIOCGRAB and its multi-touch frames go straight to the guest, so KWin sees no touches and
++ * its three- and four-finger touchscreen gestures do not take the swipes meant for macOS. Out of fullscreen the touches
++ * reach the viewer through SDL (ts_handle_event). The grab changes only while no finger is down, so neither side is
++ * left with a touch that never ends. The device: $XNU_TOUCHSCREEN_DEV, else the first direct-input multi-touch device
++ * that opens read-write (70-xnulinux-touchscreen.rules gives the seat's user access). Fullscreen shows the guest's
++ * screen across the whole panel, so the device's range maps onto the guest's 0..32767. */
++static volatile sig_atomic_t g_ts_want_grab;
++static int g_ts_wake[2] = { -1, -1 };
++
++static void ts_set_want_grab(int want)
++{
++	want = want ? 1 : 0;
++	if (g_ts_want_grab == want)
++		return;
++	g_ts_want_grab = want;
++	if (g_ts_wake[1] >= 0) {
++		char c = 1;
++		ssize_t w = write(g_ts_wake[1], &c, 1);
++		(void)w;
++	}
++}
++
++static int ts_open_device(char *path, size_t path_sz)
++{
++	const char *env = getenv("XNU_TOUCHSCREEN_DEV");
++	if (env && env[0]) {
++		snprintf(path, path_sz, "%s", env);
++		return open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	}
++	DIR *d = opendir("/dev/input");
++	if (!d)
++		return -1;
++	struct dirent *de;
++	int fd = -1;
++	while (fd < 0 && (de = readdir(d))) {
++		if (strncmp(de->d_name, "event", 5))
++			continue;
++		snprintf(path, path_sz, "/dev/input/%s", de->d_name);
++		int f = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++		if (f < 0)
++			continue;
++		uint8_t props[(INPUT_PROP_MAX + 8) / 8] = {0}, abs[(ABS_MAX + 8) / 8] = {0};
++		if (ioctl(f, EVIOCGPROP(sizeof(props)), props) >= 0 && ioctl(f, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) >= 0 &&
++		    test_bit_u8(props, INPUT_PROP_DIRECT) && test_bit_u8(abs, ABS_MT_SLOT) && test_bit_u8(abs, ABS_MT_POSITION_X))
++			fd = f;
++		else
++			close(f);
++	}
++	closedir(d);
++	return fd;
++}
++
++static int32_t ts_scale_abs(int32_t v, const struct input_absinfo *ai)
++{
++	if (ai->maximum <= ai->minimum)
++		return 0;
++	int64_t r = ((int64_t)(v - ai->minimum) * 32767) / (ai->maximum - ai->minimum);
++	return r < 0 ? 0 : r > 32767 ? 32767 : (int32_t)r;
++}
++
++static void *ts_grab_thread(void *arg)
++{
++	(void)arg;
++	char path[300];
++	int fd = ts_open_device(path, sizeof(path));
++	int out = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
++	struct input_absinfo ax, ay;
++	if (fd < 0 || out < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0) {
++		fprintf(stderr, "xnu-sdl-viewer: touchscreen grab off: %s\n",
++			fd < 0 ? "no touchscreen device opens read-write" : "cannot open /dev/xnu-input");
++		if (fd >= 0)
++			close(fd);
++		if (out >= 0)
++			close(out);
++		return NULL;
++	}
++	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab ready on %s (%d..%d x %d..%d)\n", path, ax.minimum, ax.maximum,
++		ay.minimum, ay.maximum);
++	int grabbed = 0, slot = 0;
++	int32_t active[TS_MAX_SLOTS] = {0};	/* slots the guest has down from this thread */
++	struct xnu_ev frame[256];
++	size_t n = 0;
++	for (;;) {
++		if (grabbed != g_ts_want_grab && tp_ho_fingers_down(fd) == 0) {
++			if (ioctl(fd, EVIOCGRAB, g_ts_want_grab ? 1 : 0) == 0) {
++				grabbed = g_ts_want_grab;
++				g_ts_grabbed = grabbed;
++				/* Lift every guest contact at each change: touches that came through SDL may never get their
++				 * up event (KWin cancels them when the window goes fullscreen or loses the focus), and nobody
++				 * would end them, leaving macOS with fingers that stay down. */
++				n = 0;
++				for (int i = 0; i < TS_MAX_SLOTS; i++) {
++					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, i };
++					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
++					active[i] = 0;
++				}
++				frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
++				ssize_t w = write(out, frame, n * sizeof(frame[0]));
++				(void)w;
++				g_ts_grab_changes++;
++				n = 0;
++				int cur, cnt;
++				slot = tp_ho_slot_info(fd, &cur, &cnt) == 0 ? cur : 0;
++				fprintf(stderr, "xnu-sdl-viewer: touchscreen %s\n", grabbed ? "grabbed" : "released");
++			}
++		}
++		struct pollfd pfd[2] = { { fd, POLLIN, 0 }, { g_ts_wake[0], POLLIN, 0 } };
++		/* while a grab change waits for the fingers to lift, look again soon */
++		if (poll(pfd, 2, grabbed != g_ts_want_grab ? 50 : -1) < 0 && errno != EINTR)
++			break;
++		if (pfd[1].revents & POLLIN) {
++			char buf[16];
++			while (read(g_ts_wake[0], buf, sizeof(buf)) > 0)
++				;
++		}
++		if (pfd[0].revents & (POLLERR | POLLHUP | POLLNVAL))
++			break;
++		struct input_event evs[64];
++		ssize_t r;
++		while ((r = read(fd, evs, sizeof(evs))) > 0) {
++			for (size_t i = 0; i < (size_t)r / sizeof(evs[0]); i++) {
++				const struct input_event *e = &evs[i];
++				if (!grabbed)
++					continue;
++				if (e->type == EV_ABS && e->code == ABS_MT_SLOT) {
++					slot = e->value;
++				} else if (e->type == EV_ABS && slot >= 0 && slot < TS_MAX_SLOTS &&
++					   (e->code == ABS_MT_TRACKING_ID || e->code == ABS_MT_POSITION_X || e->code == ABS_MT_POSITION_Y)) {
++					if (n + 4 >= sizeof(frame) / sizeof(frame[0]))
++						continue;
++					int32_t v = e->value;
++					if (e->code == ABS_MT_TRACKING_ID)
++						active[slot] = v >= 0;
++					else
++						v = ts_scale_abs(v, e->code == ABS_MT_POSITION_X ? &ax : &ay);
++					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, slot };
++					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, e->code, v };
++				} else if (e->type == EV_SYN && e->code == SYN_REPORT && n) {
++					frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
++					ssize_t w = write(out, frame, n * sizeof(frame[0]));
++					(void)w;
++					n = 0;
++				}
++			}
++		}
++		if (r < 0 && errno != EAGAIN && errno != EINTR)
++			break;
++	}
++	/* the device is gone: lift whatever the guest still has down */
++	n = 0;
++	for (int i = 0; i < TS_MAX_SLOTS; i++)
++		if (active[i]) {
++			frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, i };
++			frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
++		}
++	if (n) {
++		frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
++		ssize_t w = write(out, frame, n * sizeof(frame[0]));
++		(void)w;
++	}
++	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab stopped: %s\n", path);
++	close(fd);
++	close(out);
++	return NULL;
++}
++
+ /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
+  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
+ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
+@@ -2647,6 +2902,8 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
+ 	}
+ 	if (g_tp)
+ 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
++	if (g_touchscreen)
++		ts_set_want_grab(vi->fullscreen && vi->win_focused);
+ }
+ 
+ static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
+@@ -3932,6 +4189,20 @@ int main(int argc, char **argv)
+ 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
+ 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
+ 	const char *tp_path = getenv("XNU_TOUCHPAD");
++	/* The touchscreen goes to the guest's direct-touch screen unless XNU_TOUCHSCREEN is 0 (or n, f): without one
++	 * there are no finger events, and the grab thread finds no device and stops. */
++	const char *ts_env = getenv("XNU_TOUCHSCREEN");
++	g_touchscreen = !(ts_env && (ts_env[0] == '0' || ts_env[0] == 'n' || ts_env[0] == 'N' || ts_env[0] == 'f' ||
++				     ts_env[0] == 'F'));
++	if (g_touchscreen && pipe(g_ts_wake) == 0) {
++		fcntl(g_ts_wake[0], F_SETFL, O_NONBLOCK | O_CLOEXEC);
++		fcntl(g_ts_wake[1], F_SETFL, O_NONBLOCK);
++		fcntl(g_ts_wake[0], F_SETFD, FD_CLOEXEC);
++		fcntl(g_ts_wake[1], F_SETFD, FD_CLOEXEC);
++		pthread_t ts_tid;
++		if (pthread_create(&ts_tid, NULL, ts_grab_thread, NULL) == 0)
++			pthread_detach(ts_tid);
++	}
+ 	/* Raw touchpad passthrough is off by default (still being tested): XNU_TOUCHPAD_PASSTHROUGH=1 or
+ 	 * --touchpad-passthrough turns it on; XNU_NO_TOUCHPAD=1 or --no-touchpad forces it off. */
+ 	int tp_disable = !env_truthy("XNU_TOUCHPAD_PASSTHROUGH") || env_truthy("XNU_NO_TOUCHPAD");
+@@ -4320,6 +4591,10 @@ int main(int argc, char **argv)
+ 				handle_window_event(&sdl, &vi, &kwin_ov, wev, &force_full, &need_coord_refresh, monotonic_ns());
+ 				continue;
+ 			}
++			if (g_touchscreen && ts_handle_event(&vi, &ev)) {
++				got_input = 1;
++				continue;
++			}
+ 			if (tp_handle_suspended_event(&sdl, &vi, &kwin_ov, &ev, monotonic_ns()))
+ 				continue;
+ 			got_input = 1;
+-- 
+2.56.1
+

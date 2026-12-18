@@ -8,7 +8,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 
 - **A native window.** macOS in a Wayland window or fullscreen at 120 Hz, with no frame copying, in HiDPI modes up to 3840x2400 that you switch in System Settings.
 - **Apple Account.** App Store and iCloud sign-in work.
-- **Sound.** Speakers and microphone go through PipeWire, and volume and mute stay in sync with Linux.
+- **Sound.** Speakers and microphone go through PipeWire over upstream's shared memory, with volume and mute in sync with Linux and drift kept in check; a loopback test measures latency, jitter and dropouts. My older UDP version installs next to it for comparison.
 - **Native touchpad.** The laptop's touchpad shows up in macOS as a Magic Trackpad 2, with multi-finger gestures, inertia, pinch and palm rejection. Opt-in.
 - **Native touchscreen.** The laptop's touchscreen is macOS's own touchscreen: tap, scroll, pinch, the Dock, Mission Control and swiping between desktops all work by touch.
 - **Brightness.** macOS's brightness sliders (Control Center, System Settings) and KDE's move the laptop's backlight and follow each other.
@@ -31,7 +31,7 @@ macOS as a daily desktop on an NVIDIA RTX Spark laptop, using [xnulinux](https:/
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 85 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 41 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing exports, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper and its menu bar item. |
 | [`third-party/sing-usbip/`](third-party/sing-usbip/) | 7 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |

@@ -1,0 +1,171 @@
+From 1d45bba087e9765fe51886820a659ef1b18ad1d6 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 17 Dec 2026 14:17:52 -0800
+Subject: [PATCH 40/41] xnu-nfsd, xnu-patches: creation times for NFSv3 files;
+ docs
+
+* docs(xnu-nfsd): note NFSv3's missing creation times and the v4 route (was ca36216)
+
+NFSv3 has no creation time, so Finder shows every shared file as
+created on 1 January 2001. Describe sharing the directories with the
+kernel's NFSv4 server instead: what it needs (vers4.0, one filesystem
+behind a crossmnt export, insecure, squashing, the idmap domain and a
+guest group) and what it gives up against xnu-nfsd. Bring the guest
+section up to date with the single mount of / and note that Finder's
+sidebar takes no drops on a link into it.
+
+* feat(xnu-patches): give files without a creation time their mtime (was 17057d1)
+
+NFSv3 has no creation time, so getattrlist() returned zero and Finder
+showed every file of an xnu-nfsd share as created on 1 January 2001.
+0040 makes vnode_getattr fall back to the modification time when a
+filesystem reports no creation time, as it already does for the change
+time. Filesystems that report one are unaffected.
+
+* docs(hosted-service): list xnu-nfsd as MIT, as LICENSE and its files say (was 8358569)
+
+* docs(xnu-nfsd): point at the creation time fallback of patch 0040 (was 4a26411)
+
+* docs(xnu-nfsd): rewrap the NFSv4 paragraph (was e640bfb)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7VkjXSKaS9PeSKDjSF
+---
+ README.md                                     |  3 +-
+ docs/hosted-service.md                        |  2 +-
+ tools/hosted/xnu-nfsd/README.md               | 42 +++++++++++++++++--
+ ...linux64-create-time-from-modify-time.patch | 42 +++++++++++++++++++
+ 4 files changed, 84 insertions(+), 5 deletions(-)
+ create mode 100644 xnu-patches/0040-linux64-create-time-from-modify-time.patch
+
+diff --git a/README.md b/README.md
+index c9407a8..6961e9f 100644
+--- a/README.md
++++ b/README.md
+@@ -151,7 +151,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower
+    speakers and microphone, which `scripts/mk-macvm-disk.sh` installs; `xnu-sound-sink` connects them to PipeWire on
+    the Linux host ([docs/sound.md](docs/sound.md)).
+ 8. Host directories (optional): `tools/hosted/xnu-nfsd` shares directories of the Linux host with the hosted system over
+-   NFSv3, as a user service of the host user (see its README).
++   NFSv3, as a user service of the host user. NFSv3 carries no creation times; its README also describes sharing them
++   with the kernel's NFSv4 server instead, which does.
+ 
+ ## Release downloads
+ 
+diff --git a/docs/hosted-service.md b/docs/hosted-service.md
+index 15091ed..58c44b4 100644
+--- a/docs/hosted-service.md
++++ b/docs/hosted-service.md
+@@ -30,7 +30,7 @@ None of it is Apple's, and every artifact comes with its source.
+ | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
+ | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+ | A/B slots and disk tools | `scripts/xnulinux-slot`, `xnulinux-upgrade`, `xnulinux-mkimage`, `xnulinux-powerwash`, `xnulinux-export`, `build-slot.sh`, `ipsw-tool.py`; `tools/hosted/xnu-stage-slot.py`, `xnu-mkimage-guest.py`, `xnu_guest_fs.py`, `xnu-apfs/` | GPL-2.0-only | slot switching with a trial boot and rollback, in-place macOS upgrades, new disks, factory resets and export bundles (`docs/ab-upgrade.md`); the IPSW they read is Apple's and is downloaded by the user |
+-| host shares | `tools/hosted/xnu-nfsd/` | GPL-2.0-only | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
++| host shares | `tools/hosted/xnu-nfsd/` | MIT | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
+ | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
+ | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
+ 
+diff --git a/tools/hosted/xnu-nfsd/README.md b/tools/hosted/xnu-nfsd/README.md
+index 5fc638c..66fe02c 100644
+--- a/tools/hosted/xnu-nfsd/README.md
++++ b/tools/hosted/xnu-nfsd/README.md
+@@ -47,9 +47,45 @@ macOS user; `-guest-uid`, `-guest-gid`), and a chown to that user lands on the h
+ 
+ ## In the guest
+ 
+-Mounting the server's `/` shows one empty directory per export; each export is mounted from `/<name>`:
++Mount the server's `/` once, where Finder does not look, and link a home folder to each export in it. `/` holds every
++export as a subdirectory (`unionfs.go`): Finder puts an eject button on the root of every mounted volume, `nobrowse` or
++not, so a mount per export would put one on each of `~/code`, `~/Documents` and their sidebar items.
+ 
+ ```
+-mkdir -p ~/code
+-sudo mount_nfs -o vers=3,tcp,port=12049,mountport=12049,nolocks,soft,intr 192.168.77.1:/code ~/code
++sudo mkdir -p /private/var/xnu-host-shares
++sudo mount_nfs -o vers=3,tcp,port=12049,mountport=12049,nolocks,noresvport,soft,intr,nobrowse \
++    192.168.77.1:/ /private/var/xnu-host-shares
++ln -s /private/var/xnu-host-shares/code ~/code
+ ```
++
++A single export can still be mounted on its own, from `192.168.77.1:/<name>`.
++
++Finder's sidebar does not take drops on an item that is such a link (dragging into the open folder works). A sidebar
++item whose bookmark names `/private/var/xnu-host-shares/<name>` itself takes them.
++
++## Limits, and the kernel's NFSv4 server instead
++
++NFSv3 has no creation time: the macOS client reports none, and Finder shows every shared file as created on
++1 January 2001 (zero in Core Foundation's reference date); a kernel with `xnu-patches/0040` shows the modification
++time instead. The kernel's NFS server serves the creation time over NFSv4 (`FATTR4_TIME_CREATE` from `statx` birth
++times, on filesystems that keep them, such as btrfs and ext4). macOS mounts NFSv4.0 only. What it takes, and what it
++costs compared with xnu-nfsd:
++
++- `vers4.0=y` in `/etc/nfs.conf` (`[nfsd]`): nfsd turns 4.0 off by default. A guest mount refused for the minor
++  version has been seen to stop the hosted kernel on a NULL dereference in the NFS client's error path.
++- One export with `crossmnt` whose subdirectories are bind mounts of the shared directories, all on one filesystem:
++  the guest then sees one volume. A directory on another filesystem has its own fsid, and macOS reaches it with a
++  mirror mount, which it performs with the user's credentials and refuses (EPERM) unless root triggers it, and which
++  it unmounts again when idle. The export cannot be a directory under a home the squashed guest user cannot enter.
++- `all_squash,anonuid=,anongid=` set to the host user, and `insecure` (the macOS client uses a non-reserved port);
++  with that, restrict port 2049 to `xnu0` and the host.
++- Owners travel as names: the same NFSv4 domain in `/etc/idmapd.conf` (`Domain`) and in the guest's `/etc/nfs.conf`
++  (`nfs.client.default_nfs4domain`), `nfs4_disable_idmapping=N` for the `nfsd` module, and a guest group of the host
++  user's group name: a name the guest cannot map is looked up again on every reply, and creating or removing small
++  files becomes several times slower.
++- Lost against xnu-nfsd: `nocase`; sharing directories from several filesystems as one volume; file handles that
++  reach only the exported directories (the kernel's handles name inodes, so a client that guesses one reaches the
++  whole filesystem); running without root.
++
++Speed is about the same for metadata (git status, find, creating and removing small files); NFSv4 writes large files
++faster. The upgrade tools keep using xnu-nfsd for the IPSW's disk images either way.
+diff --git a/xnu-patches/0040-linux64-create-time-from-modify-time.patch b/xnu-patches/0040-linux64-create-time-from-modify-time.patch
+new file mode 100644
+index 0000000..0b5e4a8
+--- /dev/null
++++ b/xnu-patches/0040-linux64-create-time-from-modify-time.patch
+@@ -0,0 +1,42 @@
++From: xnulinux
++Subject: [PATCH] linux64: a creation time from the modification time
++
++NFSv3 attributes have no creation time, so the macOS NFS client leaves va_create_time unsupported and getattrlist()
++packs zero for ATTR_CMN_CRTIME. Finder shows that as Created 1 January 2001 (the Core Foundation epoch) for every file
++of a host directory shared over NFSv3 (tools/hosted/xnu-nfsd), and stat(1) shows a 1970 birth time. vnode_getattr
++already fills in a missing change time from the modification time; do the same for a missing creation time, and ask
++the filesystem for the modification time whenever the creation time is wanted. A filesystem that has creation times
++(APFS, NFSv4 from a server that keeps them) is unaffected.
++---
++diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
++index b4a5832..07e17bb 100644
++--- a/bsd/vfs/kpi_vfs.c
+++++ b/bsd/vfs/kpi_vfs.c
++@@ -2890,6 +2890,11 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++ 		VATTR_SET_ACTIVE(vap, va_total_alloc);
++ 	}
++ 
+++	/* a creation time we might have to synthesise comes from the modification time */
+++	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
+++		VATTR_SET_ACTIVE(vap, va_modify_time);
+++	}
+++
++ 	vap->va_vaflags &= ~VA_USEFSID;
++ 
++ 	is_appendonly = vnode_isappendonly(vp);
++@@ -3048,6 +3053,15 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++ 		VATTR_RETURN(vap, va_change_time, vap->va_modify_time);
++ 	}
++ 
+++	/*
+++	 * Nor a creation time: NFSv3 has none (its attributes carry only access, modify and change times), and
+++	 * getattrlist() would hand out zero, which Finder shows as 1 January 2001. Use the modification time, the
+++	 * nearest such a filesystem has.
+++	 */
+++	if (!VATTR_IS_SUPPORTED(vap, va_create_time) && VATTR_IS_SUPPORTED(vap, va_modify_time)) {
+++		VATTR_RETURN(vap, va_create_time, vap->va_modify_time);
+++	}
+++
++ 	/*
++ 	 * This is really only supported for the creation VNOPs, but since the field is there
++ 	 * we should populate it correctly.
+-- 
+2.56.1
+

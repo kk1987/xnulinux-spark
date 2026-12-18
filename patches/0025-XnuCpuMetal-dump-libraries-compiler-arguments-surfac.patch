@@ -1,0 +1,102 @@
+From 4ac6ddfc89dee93686dfa88c93e8656930159b6f Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 14 Dec 2026 18:25:22 -0800
+Subject: [PATCH 25/41] XnuCpuMetal: dump libraries, compiler arguments,
+ surface seeds
+
+* XnuCpuMetal: XCM_DUMP_METALLIB keeps the libraries a process makes (was 89e2a0c)
+
+With XCM_DUMP_METALLIB=<dir>, every library the plugin makes from
+data, a URL, source or stitching is written there as
+<origin>-<fnv64>.metallib (a URL's file name as its origin), so a
+run-time compiled shader can be translated offline with the
+metal2vulkan CLI. Default off.
+
+* XnuCpuMetal: Pass MTLCompileOptions' additionalCompilerArguments (was bd7a02f)
+
+Core Image compiles CIKL kernels as Metal source with its headers
+inline, and turns off their #include with
+-D__BUILDING_RUNTIME_COMPILE_HEADER__, passed through the private
+additionalCompilerArguments. The plugin dropped it, so every CIKL
+kernel failed to compile ("file not found") and
++[CIKernel kernelsWithString:] returned nothing; Photo Booth indexes
+that result at launch and crashed. Photo Booth still stops at the next
+step: Core Image reads the kernel's reflection (-returnType,
+-arguments), which XcmFunction does not have yet.
+
+* XnuCpuMetal: Bump an IOSurface's seed when the GPU writes it in place (was 65c8db7)
+
+A texture over the surface's own pages needs no copy back, so
+syncToIOSurface returned early and the seed never moved: it stayed 0
+however often the GPU drew into the surface. Readers that copy a
+surface only when its seed changes then kept the first content they
+saw. FaceTime's camera preview showed it: each of a ring of surfaces
+froze on the first frame it held, color bars or a stale picture,
+alternating. Take and drop a write lock after the GPU's write, as real
+hardware bumps the seed then.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TeRhE2FUYbVMfjZKw
+Claude-Session: https://claude.ai/code/session_017ure7VR5aGTQ4gECGoL27W
+---
+ .../xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm | 30 ++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index 8206f88..2d86f2c 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -624,7 +624,18 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
+ }
+ - (void)syncToIOSurface {
+     @synchronized(self) {
+-        if (!_iosurface || !_handle || _iosurfaceInPlace) return;
++        if (!_iosurface || !_handle) return;
++        if (_iosurfaceInPlace) {
++            // The pixels are already in the surface's pages, but nothing told IOSurface they changed: a write lock bumps
++            // the seed, as a GPU's write does on real hardware. Readers in other processes copy a surface only when its
++            // seed moved (our own copy textures, for one), and without this FaceTime's camera preview kept
++            // showing, surface by surface, the first frame each one ever held.
++            if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
++                IOSurfaceUnlock(_iosurface, 0, nullptr);
++                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
++            }
++            return;
++        }
+         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+             void *base = nullptr;
+             size_t bpr = 0;
+@@ -3921,6 +3932,14 @@ static id xcmDev_newTextureIOSurfaceSlice(id self, SEL, MTLTextureDescriptor *de
+     return xcmDev_newTextureIOSurface(self, nullptr, desc, surface, plane);
+ }
+ static id xcmDev_newLibraryFromNSData(id self, NSData *nsdata, const char *origin, NSError **error) {
++    // Diagnostics: XCM_DUMP_METALLIB=<dir> keeps every library the process makes, by size and hash.
++    if (const char *dumpDir = getenv("XCM_DUMP_METALLIB"); dumpDir && nsdata.length) {
++        uint64_t h = 1469598103934665603ull;
++        const uint8_t *p = (const uint8_t *)nsdata.bytes;
++        for (NSUInteger i = 0; i < nsdata.length; i++) h = (h ^ p[i]) * 1099511628211ull;
++        NSString *name = [@(origin ?: "lib").lastPathComponent stringByDeletingPathExtension];
++        [nsdata writeToFile:[NSString stringWithFormat:@"%s/%@-%016llx.metallib", dumpDir, name, (unsigned long long)h] atomically:NO];
++    }
+     if (!gXm2vDevice || !nsdata || nsdata.length == 0) {
+         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibrary empty (origin=%{public}s data=%p len=%lu)",
+                      origin ?: "?", (__bridge void *)nsdata, (unsigned long)nsdata.length);
+@@ -4021,6 +4040,15 @@ static NSString *xcmCompileArguments(MTLCompileOptions *options) {
+         [args addObject:xcmQuoteArg([NSString stringWithFormat:@"-D%@=%@", name, value])];
+     }];
+     [args addObject:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"]])];
++    // Arguments a framework passes as they are, in the compiler's own syntax (MTLCompileOptions' private
++    // additionalCompilerArguments). Core Image's CIKL kernels need them: their Metal source carries Core Image's
++    // headers inline and -D__BUILDING_RUNTIME_COMPILE_HEADER__ turns off the #include of the files, which no
++    // search path finds; without it every CIKL kernel failed to compile, and Photo Booth crashed at launch.
++    SEL extraSel = sel_registerName("additionalCompilerArguments");
++    if (options && [options respondsToSelector:extraSel]) {
++        NSString *extra = ((NSString *(*)(id, SEL))objc_msgSend)(options, extraSel);
++        if ([extra isKindOfClass:[NSString class]] && extra.length) [args addObject:extra];
++    }
+     return [args componentsJoinedByString:@" "];
+ }
+ 
+-- 
+2.56.1
+

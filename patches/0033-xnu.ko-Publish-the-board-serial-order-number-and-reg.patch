@@ -1,0 +1,82 @@
+From c5eb779211102619c3d5b7a564be9af64a8b0cf6 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 16 Dec 2026 10:34:26 -0800
+Subject: [PATCH 33/41] xnu.ko: Publish the board serial, order number and
+ region
+
+Add the optional parameters mlb, model_number and region_info, set
+from MLB, MODEL_NUMBER and REGION_INFO in the boot script, for
+"mlb-serial-number", "model-number" and "region-info" on / in the
+device tree, as a real Mac has them. Unset, nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SsgeYHsFmxQPpjJJE
+---
+ scripts/xnulinux-boot.sh |  4 ++++
+ xnu-ko/xnu_main.c        | 14 +++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index ab632cc..559ebe9 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -23,6 +23,7 @@
+ #   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+ #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
+ #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
++#   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
+ set -euo pipefail
+ WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
+ ARGS=("$@")
+@@ -280,6 +281,9 @@ case $(lsblk -dno ROTA "$DISK_DEV" 2>/dev/null | tr -d ' ' || true) in
+   1) DISK_MEDIUM=${DISK_MEDIUM:-Rotational};;
+ esac
+ NAMES=("serial=$SERIAL" "ecid=$ECID")
++[ -n "${MLB:-}" ] && NAMES+=("mlb=$MLB")
++[ -n "${MODEL_NUMBER:-}" ] && NAMES+=("model_number=$MODEL_NUMBER")
++[ -n "${REGION_INFO:-}" ] && NAMES+=("region_info=$REGION_INFO")
+ [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
+ [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
+ [ -n "${DRAM_TYPE:-}" ] && NAMES+=("dram_type=\"$DRAM_TYPE\"")
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 083ca1a..e499ad7 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -356,6 +356,14 @@ module_param(serial, charp, 0444);
+ module_param(dram_type, charp, 0444);
+ module_param(dram_vendor, charp, 0444);
+ module_param(disk_medium, charp, 0444);
++/*
++ * The board's serial number, the order number and the region (/ "mlb-serial-number", "model-number", "region-info", as
++ * on a real Mac; e.g. "FV9…" (17 characters), "Z1FG000DL", "LL/A"). Unset: not published.
++ */
++static char *mlb, *model_number, *region_info;
++module_param(mlb, charp, 0444);
++module_param(model_number, charp, 0444);
++module_param(region_info, charp, 0444);
+ /*
+  * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
+  * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
+@@ -1691,7 +1699,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 	logkv("xnu: XNU CPUs", (u64_t)cpus);
+ 
+ 	adt_init(&a, base_va + off_dt, 0x40000);
+-	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0), 7);	/* / */
++	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0) + (mlb && mlb[0] ? 1 : 0) + (model_number && model_number[0] ? 1 : 0) +
++	    (region_info && region_info[0] ? 1 : 0), 7);	/* / */
+ 	adt_prop_str(&a, "name", "device-tree");
+ 	{	/* the platform's own name, then the model: user space's product type (MobileGestalt) comes from this list */
+ 		static char compat[96];
+@@ -1706,6 +1715,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 	}
+ 	adt_prop_str(&a, "model", model);
+ 	if (serial && serial[0]) adt_prop_str(&a, "serial-number", serial);
++	if (mlb && mlb[0]) adt_prop_str(&a, "mlb-serial-number", mlb);
++	if (model_number && model_number[0]) adt_prop_str(&a, "model-number", model_number);
++	if (region_info && region_info[0]) adt_prop_str(&a, "region-info", region_info);
+ 	if (root_uuid && x_strlen(root_uuid) == 36) {
+ 		static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
+ 		    "<dict><key>UUID</key><string>", post[] = "</string></dict></dict>";
+-- 
+2.56.1
+
