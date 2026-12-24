@@ -1,0 +1,573 @@
+From 4b093a34c72c652c6be8ffca78bdda60c551b7cb Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sun, 20 Dec 2026 03:16:10 -0800
+Subject: [PATCH 9/9] darwin: Isochronous transfers that survive aborts and
+ keep in order
+
+Squashed from:
+
+* darwin: Skip finalizing retired isochronous transfers on abort
+
+When AppleUSBUserHCI retires an isochronous transfer via an endpoint
+command, its mapped transfer buffer is already unmapped. Calling
+finalizePending() to copy completed payload into that buffer crashes
+with SIGSEGV; complete it as stopped without copying instead.
+
+* darwin: Order endpoint commands and doorbells in a single FIFO queue
+
+Previously darwinEndpoint split commands and doorbells into separate
+commandCh and doorbellCh channels. While an endpoint was streaming
+(for example Bluetooth HFP/SCO isochronous reads), doorbells piled up
+in doorbellCh. When AppleUSBUserHCI paused or tore down the endpoint
+via EndpointPause (AbortPipe / SetAlternateInterface(0)), worker()
+responded to EndpointPause and then immediately popped a stale
+pre-pause doorbell from doorbellCh, re-activating the paused endpoint
+on the already-stopped transfer descriptor. That raced with the
+kernel's abortAllRequests(), causing either a SIGSEGV writing into an
+unmapped transfer buffer or AppleUSBUserHCIRequest::update malformed
+message -> IOUSBHostCIExceptionTypeProtocolError, tearing down the
+virtual USB controller and dropping Bluetooth audio devices.
+
+Replace commandCh/doorbellCh with a single FIFO event queue per
+endpoint (coalescing adjacent identical doorbells) so commands and
+doorbells keep arrival order and any doorbells preceding a command
+are discarded before the command runs. Also treat RET_SUBMIT with
+-ECONNRESET as stopped rather than offline when retired by a command.
+
+* darwin: Proactively push controller frame updates while active
+
+AppleUSBUserHCI::ioGated rejects isochronous requests with
+kIOReturnNotReady (0xe00002d8) when the controller's frame reference
+ages past ~1525 ms, which can happen across rapid alternate-setting
+switches that reset the kernel's 1500 ms frameUpdateTimer.
+
+Compute exact 1 ms frame/timestamp pairs from mach_absolute_time()
+and mach_timebase_info(), and proactively enqueueUpdatedFrame every
+second while the virtual controller is active, as recommended by
+IOUSBHostControllerInterface.
+
+* darwin: Avoid zero-frame-delta controller frame updates
+
+When a ControllerFrameNumber command arrived within the same millisecond
+as the proactive 1-second frame update ticker, both reported the same
+frame number and timestamp, producing a 0 ms frame duration that caused
+AppleUSBUserHCI to raise IOUSBHostCIExceptionTypeFrameUpdateError (12)
+and tear down the controller.
+
+Track the last reported frame number so proactive updates only run at
+least 500 ms after the previous update, and wait 1 ms if a kernel
+ControllerFrameNumber command lands in the same millisecond.
+
+* darwin: Drop doorbells only before commands that stop the endpoint
+
+The FIFO dropped every doorbell queued before any command. An
+EndpointUpdate doesn't stop the endpoint or retire its transfers, so a
+doorbell before it still names work the kernel expects to run; dropping
+it could leave the endpoint idle with transfers queued. Only
+EndpointPause, EndpointReset, EndpointSetNext and EndpointDestroy make
+the earlier doorbells obsolete.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ client_darwin.go             |  77 ++++++++++++----
+ endpoint_darwin.go           | 165 +++++++++++++++++++++++++++++------
+ usbhost_controller_darwin.go |  15 ++++
+ usbhost_controller_darwin.h  |   2 +
+ usbhost_controller_darwin.m  |  37 ++++++++
+ 5 files changed, 253 insertions(+), 43 deletions(-)
+
+diff --git a/client_darwin.go b/client_darwin.go
+index 11919d6..ee60621 100644
+--- a/client_darwin.go
++++ b/client_darwin.go
+@@ -38,12 +38,12 @@ type darwinEndpointKey struct {
+ var _ AttachedSession = (*darwinVirtualController)(nil)
+ 
+ type darwinVirtualController struct {
+-	ctx       context.Context
+-	cancel    context.CancelFunc
+-	logger    logger.ContextLogger
+-	conn      net.Conn
+-	info      DeviceInfoTruncated
+-	startTime time.Time
++	ctx        context.Context
++	cancel     context.CancelFunc
++	logger     logger.ContextLogger
++	conn       net.Conn
++	info       DeviceInfoTruncated
++	startTicks uint64
+ 
+ 	peer *UsbIpPeer
+ 
+@@ -56,13 +56,16 @@ type darwinVirtualController struct {
+ 	runErr       error
+ 	eventStarted atomic.Bool
+ 
+-	powered     bool
+-	connected   bool
+-	gone        bool
+-	nextAddress uint8
+-	devices     map[uint8]*darwinUSBHostDeviceSM
+-	endpoints   map[darwinEndpointKey]*darwinEndpoint
+-	draining    []*darwinEndpoint
++	active       bool
++	lastFrame    uint64
++	lastFrameSet bool
++	powered      bool
++	connected    bool
++	gone         bool
++	nextAddress  uint8
++	devices      map[uint8]*darwinUSBHostDeviceSM
++	endpoints    map[darwinEndpointKey]*darwinEndpoint
++	draining     []*darwinEndpoint
+ }
+ 
+ func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger, conn net.Conn, info DeviceInfoTruncated) *darwinVirtualController {
+@@ -73,7 +76,7 @@ func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger
+ 		logger:      logger,
+ 		conn:        conn,
+ 		info:        info,
+-		startTime:   time.Now(),
++		startTicks:  darwinCIFrameTimestamp(),
+ 		events:      make(chan darwinControllerEvent, 64),
+ 		done:        make(chan struct{}),
+ 		eventDone:   make(chan struct{}),
+@@ -85,7 +88,12 @@ func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger
+ }
+ 
+ func (c *darwinVirtualController) CurrentFrame() uint64 {
+-	return uint64(time.Since(c.startTime) / time.Millisecond)
++	frame, _ := darwinCIFrameClock(c.startTicks)
++	return frame
++}
++
++func (c *darwinVirtualController) currentFrameAndTimestamp() (uint64, uint64) {
++	return darwinCIFrameClock(c.startTicks)
+ }
+ 
+ func (c *darwinVirtualController) Start() error {
+@@ -167,6 +175,12 @@ func (c *darwinVirtualController) eventLoop() {
+ 	defer c.finish()
+ 	defer c.teardownIOUSBHostState()
+ 	var grace, settle <-chan time.Time
++	// AppleUSBUserHCI rejects isochronous I/O with kIOReturnNotReady when the
++	// frame reference ages past ~1525 ms. Proactively pushing frame updates
++	// every second while active matches the SDK guidance and keeps the frame
++	// reference fresh across rapid alternate-setting switches.
++	frameTicker := time.NewTicker(time.Second)
++	defer frameTicker.Stop()
+ 	for {
+ 		select {
+ 		case <-c.ctx.Done():
+@@ -177,6 +191,18 @@ func (c *darwinVirtualController) eventLoop() {
+ 		case <-grace:
+ 			c.logger.Debug("device not destroyed within ", darwinDisconnectGrace, " of the disconnect; closing the controller")
+ 			return
++		case <-frameTicker.C:
++			if c.active && !c.gone {
++				frame, timestamp := c.currentFrameAndTimestamp()
++				if !c.lastFrameSet || frame >= c.lastFrame+500 {
++					if err := c.controller.updateFrame(frame, timestamp); err != nil {
++						c.logger.Debug("update frame: ", err)
++					} else {
++						c.lastFrame = frame
++						c.lastFrameSet = true
++					}
++				}
++			}
+ 		case event := <-c.events:
+ 			switch {
+ 			case event.disconnect:
+@@ -217,10 +243,27 @@ func (c *darwinVirtualController) eventLoop() {
+ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
+ 	var err error
+ 	switch message.messageType() {
+-	case ciMsgControllerPowerOn, ciMsgControllerPowerOff, ciMsgControllerStart, ciMsgControllerPause:
++	case ciMsgControllerPowerOn:
++		err = c.controller.respond(message, ciStatusSuccess)
++	case ciMsgControllerPowerOff, ciMsgControllerPause:
++		c.active = false
+ 		err = c.controller.respond(message, ciStatusSuccess)
++	case ciMsgControllerStart:
++		err = c.controller.respond(message, ciStatusSuccess)
++		if err == nil {
++			c.active = true
++		}
+ 	case ciMsgControllerFrameNumber:
+-		err = c.controller.respondFrame(message, ciStatusSuccess, c.CurrentFrame(), darwinCIFrameTimestamp())
++		frame, timestamp := c.currentFrameAndTimestamp()
++		if c.lastFrameSet && frame <= c.lastFrame {
++			time.Sleep(time.Millisecond)
++			frame, timestamp = c.currentFrameAndTimestamp()
++		}
++		err = c.controller.respondFrame(message, ciStatusSuccess, frame, timestamp)
++		if err == nil {
++			c.lastFrame = frame
++			c.lastFrameSet = true
++		}
+ 	case ciMsgPortPowerOn:
+ 		c.powered = true
+ 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
+diff --git a/endpoint_darwin.go b/endpoint_darwin.go
+index 7fa9568..945d7d6 100644
+--- a/endpoint_darwin.go
++++ b/endpoint_darwin.go
+@@ -5,6 +5,7 @@ package usbip
+ import (
+ 	"context"
+ 	"errors"
++	"sync"
+ 	"unsafe"
+ 
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -18,6 +19,11 @@ const (
+ 	usbEndpointTransferInterrupt   uint8 = 3
+ )
+ 
++type darwinEndpointEvent struct {
++	command  *darwinCIMessage
++	doorbell uint32
++}
++
+ type darwinEndpoint struct {
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
+@@ -31,9 +37,11 @@ type darwinEndpoint struct {
+ 	interval     int32
+ 	key          darwinEndpointKey
+ 
+-	commandCh  chan darwinCIMessage
+-	doorbellCh chan uint32
+-	workerDone chan struct{}
++	eventMu     sync.Mutex
++	events      []darwinEndpointEvent
++	eventNotify chan struct{}
++	cmdNotify   chan struct{}
++	workerDone  chan struct{}
+ 
+ 	setup    [8]byte
+ 	setupSet bool
+@@ -63,8 +71,8 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
+ 		speed:        speed,
+ 		interval:     interval,
+ 		key:          key,
+-		commandCh:    make(chan darwinCIMessage, 4),
+-		doorbellCh:   make(chan uint32, 16),
++		eventNotify:  make(chan struct{}, 1),
++		cmdNotify:    make(chan struct{}, 1),
+ 		workerDone:   make(chan struct{}),
+ 	}
+ 	go e.worker()
+@@ -72,21 +80,103 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
+ }
+ 
+ func (e *darwinEndpoint) Command(message darwinCIMessage) {
++	msg := message
++	e.eventMu.Lock()
++	e.events = append(e.events, darwinEndpointEvent{command: &msg})
++	e.eventMu.Unlock()
++	select {
++	case e.cmdNotify <- struct{}{}:
++	default:
++	}
+ 	select {
+-	case e.commandCh <- message:
+-	case <-e.ctx.Done():
++	case e.eventNotify <- struct{}{}:
++	default:
+ 	}
+ }
+ 
+ func (e *darwinEndpoint) EnqueueDoorbell(doorbell uint32) {
++	e.eventMu.Lock()
++	if n := len(e.events); n > 0 && e.events[n-1].command == nil && e.events[n-1].doorbell == doorbell {
++		e.eventMu.Unlock()
++		return
++	}
++	e.events = append(e.events, darwinEndpointEvent{doorbell: doorbell})
++	e.eventMu.Unlock()
+ 	select {
+-	case e.doorbellCh <- doorbell:
+-	case <-e.ctx.Done():
++	case e.eventNotify <- struct{}{}:
+ 	default:
+-		e.logger.Debug("endpoint doorbell queue overflow ", e.key.device, ".", e.key.endpoint)
+ 	}
+ }
+ 
++// stopsEndpoint reports whether a command leaves the endpoint's earlier
++// doorbells obsolete: after EndpointPause, EndpointReset, EndpointSetNext or
++// EndpointDestroy the kernel rings again for whatever it wants run, and a
++// doorbell from before must not re-activate the endpoint. EndpointUpdate
++// leaves the transfers in place, so the doorbells before it still count.
++func stopsEndpoint(command *darwinCIMessage) bool {
++	switch command.messageType() {
++	case ciMsgEndpointPause, ciMsgEndpointReset, ciMsgEndpointSetNext, ciMsgEndpointDestroy:
++		return true
++	}
++	return false
++}
++
++// dropObsoleteDoorbellsLocked drops the doorbells queued before the first
++// command that stops the endpoint.
++func (e *darwinEndpoint) dropObsoleteDoorbellsLocked() {
++	stop := -1
++	for i, event := range e.events {
++		if event.command != nil && stopsEndpoint(event.command) {
++			stop = i
++			break
++		}
++	}
++	if stop <= 0 {
++		return
++	}
++	kept := e.events[:0]
++	for i, event := range e.events {
++		if i >= stop || event.command != nil {
++			kept = append(kept, event)
++		}
++	}
++	clear(e.events[len(kept):])
++	e.events = kept
++}
++
++func (e *darwinEndpoint) removeEventLocked(i int) darwinEndpointEvent {
++	event := e.events[i]
++	remaining := i + copy(e.events[i:], e.events[i+1:])
++	clear(e.events[remaining:])
++	e.events = e.events[:remaining]
++	return event
++}
++
++// popCommand takes the earliest queued command, for an endpoint with a
++// transfer in flight.
++func (e *darwinEndpoint) popCommand() (darwinCIMessage, bool) {
++	e.eventMu.Lock()
++	defer e.eventMu.Unlock()
++	e.dropObsoleteDoorbellsLocked()
++	for i, event := range e.events {
++		if event.command != nil {
++			return *e.removeEventLocked(i).command, true
++		}
++	}
++	return darwinCIMessage{}, false
++}
++
++// popEvent takes the next event in arrival order.
++func (e *darwinEndpoint) popEvent() (darwinEndpointEvent, bool) {
++	e.eventMu.Lock()
++	defer e.eventMu.Unlock()
++	e.dropObsoleteDoorbellsLocked()
++	if len(e.events) == 0 {
++		return darwinEndpointEvent{}, false
++	}
++	return e.removeEventLocked(0), true
++}
++
+ func (e *darwinEndpoint) Close() {
+ 	e.cancel()
+ 	<-e.workerDone
+@@ -106,11 +196,7 @@ func (e *darwinEndpoint) worker() {
+ 
+ 	for {
+ 		if pending != nil {
+-			select {
+-			case <-e.ctx.Done():
+-				e.abortPending(pending, false)
+-				return
+-			case message := <-e.commandCh:
++			if message, ok := e.popCommand(); ok {
+ 				e.abortPending(pending, true)
+ 				pending = nil
+ 				if e.handleCommand(message) {
+@@ -118,6 +204,14 @@ func (e *darwinEndpoint) worker() {
+ 				}
+ 				pendingDoorbell = false
+ 				previousNoResponse = nil
++				continue
++			}
++			select {
++			case <-e.ctx.Done():
++				e.abortPending(pending, false)
++				return
++			case <-e.cmdNotify:
++				continue
+ 			case <-pending.transaction.Done():
+ 				e.finalizePending(pending)
+ 				pending = nil
+@@ -126,6 +220,15 @@ func (e *darwinEndpoint) worker() {
+ 			continue
+ 		}
+ 
++		if message, ok := e.popCommand(); ok {
++			if e.handleCommand(message) {
++				return
++			}
++			pendingDoorbell = false
++			previousNoResponse = nil
++			continue
++		}
++
+ 		if pendingDoorbell {
+ 			transfer := e.stateMachine.currentTransfer()
+ 			if transfer.ptr == nil || !transfer.message.valid() {
+@@ -146,20 +249,27 @@ func (e *darwinEndpoint) worker() {
+ 			continue
+ 		}
+ 
+-		select {
+-		case <-e.ctx.Done():
+-			return
+-		case message := <-e.commandCh:
+-			if e.handleCommand(message) {
+-				return
++		if event, ok := e.popEvent(); ok {
++			if event.command != nil {
++				if e.handleCommand(*event.command) {
++					return
++				}
++				previousNoResponse = nil
++				continue
+ 			}
+-		case doorbell := <-e.doorbellCh:
+-			err := e.stateMachine.processDoorbell(doorbell)
++			err := e.stateMachine.processDoorbell(event.doorbell)
+ 			if err != nil {
+ 				e.logger.Debug("process doorbell: ", err)
+ 				continue
+ 			}
+ 			pendingDoorbell = true
++			continue
++		}
++
++		select {
++		case <-e.ctx.Done():
++			return
++		case <-e.eventNotify:
+ 		}
+ 	}
+ }
+@@ -195,15 +305,18 @@ func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand
+ 		e.finalizePending(pending)
+ 		return
+ 	}
+-	_, err := pending.transaction.Wait()
+-	if err == nil {
++	response, err := pending.transaction.Wait()
++	if err == nil && response.Status == 0 && pending.transfer.message.messageType() != ciMsgIsochronousTransfer {
+ 		e.finalizePending(pending)
+ 		return
+ 	}
++	// The buffer of an isochronous transfer retired by a command is gone by
++	// then: writing a completed one's data into it crashed (SIGSEGV). It ends
++	// as stopped, without its data.
+ 	if pending.noResponse {
+ 		return
+ 	}
+-	if errors.Is(err, ErrCanceled) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
++	if (errors.Is(err, ErrCanceled) || response.Status == usbipStatusECONNRESET) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
+ 		// EndpointStopped leaves the current descriptor in place. A resumed
+ 		// no-data control request still needs its original setup packet.
+ 		e.setupSet = true
+diff --git a/usbhost_controller_darwin.go b/usbhost_controller_darwin.go
+index 90a2a3f..d47cfce 100644
+--- a/usbhost_controller_darwin.go
++++ b/usbhost_controller_darwin.go
+@@ -119,6 +119,14 @@ func (c *darwinUSBHostController) respondFrame(message darwinCIMessage, status i
+ 	return nil
+ }
+ 
++func (c *darwinUSBHostController) updateFrame(frame uint64, timestamp uint64) error {
++	var errorPtr *C.char
++	if !bool(C.box_usbhost_controller_update_frame(c.handle, C.uint64_t(frame), C.uint64_t(timestamp), &errorPtr)) {
++		return darwinCError(errorPtr)
++	}
++	return nil
++}
++
+ func (c *darwinUSBHostController) respondPort(message darwinCIMessage, status int, powered bool, connected bool, speed uint32) error {
+ 	cMessage := message.c()
+ 	var errorPtr *C.char
+@@ -286,6 +294,13 @@ func darwinCIFrameTimestamp() uint64 {
+ 	return uint64(C.box_usbhost_now())
+ }
+ 
++func darwinCIFrameClock(startTicks uint64) (uint64, uint64) {
++	var frame C.uint64_t
++	var timestamp C.uint64_t
++	C.box_usbhost_frame_clock(C.uint64_t(startTicks), &frame, &timestamp)
++	return uint64(frame), uint64(timestamp)
++}
++
+ //export box_usbip_darwin_controller_command
+ func box_usbip_darwin_controller_command(ref C.uintptr_t, message C.IOUSBHostCIMessage) {
+ 	handle := cgo.Handle(ref)
+diff --git a/usbhost_controller_darwin.h b/usbhost_controller_darwin.h
+index 0c023f7..f873d95 100644
+--- a/usbhost_controller_darwin.h
++++ b/usbhost_controller_darwin.h
+@@ -12,6 +12,8 @@ box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t p
+ void box_usbhost_controller_destroy(box_usbhost_controller_t *controller);
+ bool box_usbhost_controller_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, char **error_out);
+ bool box_usbhost_controller_respond_frame(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, uint64_t frame, uint64_t timestamp, char **error_out);
++bool box_usbhost_controller_update_frame(box_usbhost_controller_t *controller, uint64_t frame, uint64_t timestamp, char **error_out);
++void box_usbhost_frame_clock(uint64_t start_ticks, uint64_t *frame_out, uint64_t *timestamp_out);
+ bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, bool powered, bool connected, uint32_t speed, char **error_out);
+ bool box_usbhost_port_disconnect(box_usbhost_controller_t *controller, uint8_t port_number, char **error_out);
+ box_usbhost_device_sm_t *box_usbhost_device_sm_create(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, char **error_out);
+diff --git a/usbhost_controller_darwin.m b/usbhost_controller_darwin.m
+index 43b0f03..e98d130 100644
+--- a/usbhost_controller_darwin.m
++++ b/usbhost_controller_darwin.m
+@@ -196,6 +196,24 @@ bool box_usbhost_controller_respond_frame(box_usbhost_controller_t *controller,
+ 	return ok;
+ }
+ 
++bool box_usbhost_controller_update_frame(box_usbhost_controller_t *controller, uint64_t frame, uint64_t timestamp, char **error_out) {
++	BoxUSBHostController *box = box_controller(controller);
++	if (box == nil) {
++		box_set_error_string(error_out, @"IOUSBHostCIControllerStateMachine updateFrame: invalid handle");
++		return false;
++	}
++	NSError *error = nil;
++	IOUSBHostCIControllerStateMachine *state_machine = box.controller.controllerStateMachine;
++	if (state_machine.controllerState != IOUSBHostCIControllerStateActive) {
++		return true;
++	}
++	BOOL ok = [state_machine enqueueUpdatedFrame:frame timestamp:timestamp error:&error];
++	if (!ok) {
++		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine enqueueUpdatedFrame", error);
++	}
++	return ok;
++}
++
+ bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, bool powered, bool connected, uint32_t speed, char **error_out) {
+ 	BoxUSBHostController *box = box_controller(controller);
+ 	if (box == nil || command == NULL) {
+@@ -460,3 +478,22 @@ bool box_usbhost_ci_endpoint_descriptor(const IOUSBHostCIMessage *message, uint8
+ uint64_t box_usbhost_now(void) {
+ 	return mach_absolute_time();
+ }
++
++void box_usbhost_frame_clock(uint64_t start_ticks, uint64_t *frame_out, uint64_t *timestamp_out) {
++	static mach_timebase_info_data_t timebase;
++	static dispatch_once_t once;
++	dispatch_once(&once, ^{
++		mach_timebase_info(&timebase);
++	});
++	uint64_t now = mach_absolute_time();
++	uint64_t delta = now >= start_ticks ? (now - start_ticks) : 0;
++	__uint128_t elapsed_ns = ((__uint128_t)delta * timebase.numer) / timebase.denom;
++	uint64_t frame = (uint64_t)(elapsed_ns / 1000000ULL);
++	__uint128_t frame_ticks = ((__uint128_t)frame * 1000000ULL * timebase.denom) / timebase.numer;
++	if (frame_out != NULL) {
++		*frame_out = frame;
++	}
++	if (timestamp_out != NULL) {
++		*timestamp_out = start_ticks + (uint64_t)frame_ticks;
++	}
++}
+-- 
+2.56.1
+

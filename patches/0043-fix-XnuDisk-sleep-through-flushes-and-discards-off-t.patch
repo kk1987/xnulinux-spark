@@ -1,0 +1,596 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 21:50:32 -0800
+Subject: [PATCH 43/57] fix(XnuDisk): sleep through flushes and discards, off
+ the CPU
+
+A flush had the host fsync the disk's file inside the host call. The CPU
+took no IPI until that returned, up to 3.4 s as APFS logged it, and a
+stackshot gives every CPU 1 s before it panics ("Debugger synch pending
+on cpu 9"). Both are queued like the I/O now and the thread sleeps. The
+NVRAM's fsync, every few seconds, is not waited for.
+
+At a panic the log says which host call each of XNU's other CPUs was in.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ fki-ko/fki.h                      | 15 ++++-
+ fki-ko/fki_common.c               | 58 +++++++++++++++----
+ kexts/XnuDisk/XnuDisk.cpp         | 81 ++++++++++++++++++++++++---
+ xnu-ko/test/test.c                | 28 +++++++++-
+ xnu-ko/xnu_main.c                 | 93 +++++++++++++++++++++++--------
+ xnu-patches/include/linux64_abi.h | 10 +++-
+ 6 files changed, 242 insertions(+), 43 deletions(-)
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index a4296de..98999e6 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -217,7 +217,15 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
+  * (workqueue-backed, raises FKI_EVENT_DISK on completion). fki_disk_drain() waits for queued I/O and keeps
+  * its completions (host suspend); fki_disk_reset() also drops them: call it before freeing guest DRAM or
+  * closing the backing file.
++ *
++ * FKI_DISK_SYNC (vfs_fsync; no segments) and FKI_DISK_DISCARD (punch a hole; one segment, only its len is read) go the
++ * same way, result 0 or a negative errno: either can take seconds, and a CPU that waited for it inside a host call would
++ * take no IPI meanwhile. A sync covers the writes that had completed when it was submitted, as a disk's flush does.
+  */
++#define FKI_DISK_READ    0
++#define FKI_DISK_WRITE   1
++#define FKI_DISK_SYNC    2
++#define FKI_DISK_DISCARD 3
+ #define FKI_DISK_MAX_SEGS 32
+ struct fki_disk_seg {
+ 	void *host_va;
+@@ -227,7 +235,7 @@ struct fki_disk_cqe {
+ 	fki_u64 tag;
+ 	long result;
+ };
+-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
++long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
+ 		     const struct fki_disk_seg *segs, unsigned int nsegs);
+ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max);
+ void fki_disk_drain(void);
+@@ -237,6 +245,11 @@ void fki_disk_reset(void);
+  * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
+  */
+ long fki_file_sync(void *file);
++/*
++ * The same without waiting: 0 once it is queued, a failure goes to the host's log. For one file (the NVRAM image), whose
++ * writer has no use for the result. fki_disk_reset() waits for it.
++ */
++long fki_file_sync_behind(void *file);
+ long fki_file_discard(void *file, fki_u64 off, unsigned long len);
+ void fki_file_close(void *file);
+ /* Read/write a host file from ordinary Linux context (not inside fki_enter()); bytes moved or -errno. */
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index 8a8297a..78404f3 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -709,6 +709,29 @@ long fki_file_sync(void *file)
+ }
+ EXPORT_SYMBOL(fki_file_sync);
+ 
++static struct file *fki_sync_behind_file;
++
++static void fki_sync_behind_fn(struct work_struct *w)
++{
++	int ret = vfs_fsync(READ_ONCE(fki_sync_behind_file), 0);
++
++	if (ret)
++		pr_err_ratelimited("fki: a queued fsync failed (%d)\n", ret);
++}
++static DECLARE_WORK(fki_sync_behind_work, fki_sync_behind_fn);
++
++long fki_file_sync_behind(void *file)
++{
++	if (!file)
++		return -EBADF;
++	if (!fki_disk_wq)
++		return fki_file_sync(file);
++	WRITE_ONCE(fki_sync_behind_file, file);
++	queue_work(fki_disk_wq, &fki_sync_behind_work);	/* one still queued has not started: it covers this one too */
++	return 0;
++}
++EXPORT_SYMBOL(fki_file_sync_behind);
++
+ static void fki_file_discard_thunk(void *p)
+ {
+ 	struct fki_file_args *a = p;
+@@ -750,7 +773,7 @@ EXPORT_SYMBOL(fki_file_discard);
+ struct fki_disk_req {
+ 	struct work_struct work;
+ 	struct file *file;
+-	int write;
++	int op;		/* FKI_DISK_* */
+ 	int slot;
+ 	fki_u64 off;
+ 	fki_u64 tag;
+@@ -794,15 +817,26 @@ static void fki_disk_work_fn(struct work_struct *w)
+ 	fki_u64 tag = req->tag;
+ 	int slot = req->slot;
+ 
+-	if (req->write) {
++	switch (req->op) {
++	case FKI_DISK_SYNC:
++		res = vfs_fsync(req->file, 0);
++		break;
++	case FKI_DISK_DISCARD:
++		res = vfs_fallocate(req->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, pos, (loff_t)req->total);
++		if (res == -ENOSYS || res == -EROFS)
++			res = -EOPNOTSUPP;
++		break;
++	case FKI_DISK_WRITE:
+ 		iov_iter_kvec(&iter, ITER_SOURCE, req->kvec, req->nsegs, req->total);
+ 		file_start_write(req->file);
+ 		res = vfs_iter_write(req->file, &iter, &pos, 0);
+ 		file_end_write(req->file);
+ 		atomic_dec(&fki_disk_writes_inflight);
+-	} else {
++		break;
++	default:
+ 		iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
+ 		res = vfs_iter_read(req->file, &iter, &pos, 0);
++		break;
+ 	}
+ 
+ 	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
+@@ -823,7 +857,7 @@ static void fki_disk_work_fn(struct work_struct *w)
+ 		fki_event_raise(FKI_EVENT_DISK);
+ }
+ 
+-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
++long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
+ 		     const struct fki_disk_seg *segs, unsigned int nsegs)
+ {
+ 	struct file *f = file;
+@@ -835,9 +869,13 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ 
+ 	if (!fki_disk_wq)
+ 		return -EOPNOTSUPP;
+-	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
++	if (op < FKI_DISK_READ || op > FKI_DISK_DISCARD)
++		return -EINVAL;
++	if (!f || (op != FKI_DISK_READ && !(f->f_mode & FMODE_WRITE)))
+ 		return -EBADF;
+-	if (!segs || !nsegs || nsegs > FKI_DISK_MAX_SEGS)
++	if (op == FKI_DISK_SYNC ? nsegs != 0 : (!segs || !nsegs || nsegs > FKI_DISK_MAX_SEGS))
++		return -EINVAL;
++	if (op == FKI_DISK_DISCARD && nsegs != 1)
+ 		return -EINVAL;
+ 
+ 	raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
+@@ -851,7 +889,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ 
+ 	req = &fki_disk_pool[slot];
+ 	req->file = f;
+-	req->write = write;
++	req->op = op;
+ 	req->slot = slot;
+ 	req->off = off;
+ 	req->tag = tag;
+@@ -865,9 +903,9 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ 	/*
+ 	 * Fast path: try an inline zero-copy RWF_NOWAIT read directly from the Linux page cache
+ 	 * when no async writes are in flight. Page-cache hits complete in ~1 us without kworker/IPI
+-	 * hops (returns 1); cold NVMe misses (-EAGAIN) and all writes fall through to fki_disk_wq.
++	 * hops (returns 1); cold NVMe misses (-EAGAIN) and everything else fall through to fki_disk_wq.
+ 	 */
+-	if (!write && atomic_read(&fki_disk_writes_inflight) == 0) {
++	if (op == FKI_DISK_READ && atomic_read(&fki_disk_writes_inflight) == 0) {
+ 		req->nowait_res = -EAGAIN;
+ 		fki_linux_runs(fki_disk_nowait_thunk, req);
+ 		if (req->nowait_res == (ssize_t)total) {
+@@ -877,7 +915,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+ 			return 1;
+ 		}
+ 	}
+-	if (write)
++	if (op == FKI_DISK_WRITE)
+ 		atomic_inc(&fki_disk_writes_inflight);
+ 	INIT_WORK(&req->work, fki_disk_work_fn);
+ 	queue_work(fki_disk_wq, &req->work);
+diff --git a/kexts/XnuDisk/XnuDisk.cpp b/kexts/XnuDisk/XnuDisk.cpp
+index 5856d34..48a3c53 100644
+--- a/kexts/XnuDisk/XnuDisk.cpp
++++ b/kexts/XnuDisk/XnuDisk.cpp
+@@ -11,7 +11,10 @@
+ // synchronously through a bounce buffer (the host reads and writes the file in Linux context), or zero-copy through
+ // LINUX64_CALL_DISK_SUBMIT, whose completions one dispatcher thread hands back to each unit. A write returns once it is in
+ // Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file systems' barriers come
+-// down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
++// down to) has the host fsync the file, and a discard punches a hole in it. Both are queued like the zero-copy I/O and
++// the thread sleeps until they complete: an fsync can take seconds, and a CPU waiting for it inside the host takes no
++// IPI, so a stackshot meanwhile (1 s for every CPU to stop) panics. LINUX64_CALL_DISK_SYNC and _DISCARD, which wait in
++// the host, are for a host without the queue.
+ // Unit 0's interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko
+ // root_snapshot=, an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only
+ // System volume and firmlinks of a Mac, only for a disk on such an interconnect.
+@@ -55,6 +58,8 @@ constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as
+ constexpr unsigned kSlots = 8;              // concurrent sync fallback bounce slots
+ constexpr IOByteCount kBounce = 512 * 1024; // the largest piece one sync upcall moves
+ constexpr unsigned kAsyncSlots = 32;        // concurrent zero-copy async I/O slots (QD32) per unit
++constexpr unsigned kWaitSlots = 8;          // concurrent flushes and discards per unit; their tags follow kAsyncSlots
++constexpr int kOpSync = 2, kOpDiscard = 3;  // LINUX64_DISK_OP_* (linux64_abi.h)
+ constexpr unsigned kMaxSegs = 32;           // max physical scatter-gather segments per async I/O
+ constexpr unsigned kEventDiskMask = (1U << 10); // LINUX64_EVENT_DISK
+ constexpr unsigned kDiskFallbackMs = 50;
+@@ -70,6 +75,10 @@ class XnuDisk : public IOBlockStorageDevice {
+         UInt64 block;
+         bool inUse;
+     };
++    struct WaitSlot {
++        bool done;
++        int64_t result;
++    };
+     static IOLock *sCqLock;
+     static bool sCqWakePending;
+     static bool sDispatcherStarted;
+@@ -84,6 +93,8 @@ class XnuDisk : public IOBlockStorageDevice {
+     IOLock *fAsyncLock = nullptr;
+     AsyncSlot fAsync[kAsyncSlots] = {};
+     uint32_t fAsyncFreeMask = 0;
++    WaitSlot fWait[kWaitSlots] = {};        // under fAsyncLock, as fAsync
++    uint32_t fWaitFreeMask = (1u << kWaitSlots) - 1;
+     bool fUnmapSupported = true;
+     volatile bool fStopping = false;
+     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
+@@ -92,6 +103,8 @@ class XnuDisk : public IOBlockStorageDevice {
+     static void completeThread(void *, wait_result_t);
+     static void drainCompletions();
+     static bool ensureAsyncDispatcher();
++    bool queueAndWait(int op, UInt64 offset, UInt64 length, long *result);
++    long discard(UInt64 offset, UInt64 length);
+ 
+ public:
+     bool start(IOService *provider) override;
+@@ -298,7 +311,7 @@ void XnuDisk::drainCompletions()
+         for (long i = 0; i < n; i++) {
+             uint32_t unit = (uint32_t)(cqes[i].tag >> 32);
+             uint32_t idx = (uint32_t)(cqes[i].tag & 0xffffffffU);
+-            if (unit >= kMaxUnits || idx >= kAsyncSlots)
++            if (unit >= kMaxUnits || idx >= kAsyncSlots + kWaitSlots)
+                 continue;
+             XnuDisk *target = nullptr;
+             IOLockLock(sCqLock);
+@@ -308,6 +321,16 @@ void XnuDisk::drainCompletions()
+             IOLockUnlock(sCqLock);
+             if (!target)
+                 continue;
++            if (idx >= kAsyncSlots) {
++                WaitSlot *w = &target->fWait[idx - kAsyncSlots];
++                IOLockLock(target->fAsyncLock);
++                w->result = cqes[i].result;
++                w->done = true;
++                IOLockWakeup(target->fAsyncLock, w, true);
++                IOLockUnlock(target->fAsyncLock);
++                target->release();
++                continue;
++            }
+             AsyncSlot slot = {};
+             IOLockLock(target->fAsyncLock);
+             if (target->fAsync[idx].inUse) {
+@@ -486,6 +509,48 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
+     return kIOReturnSuccess;
+ }
+ 
++// A flush or a discard through the host's queue, this thread asleep until it is done. False when the host has no queue.
++bool XnuDisk::queueAndWait(int op, UInt64 offset, UInt64 length, long *result)
++{
++    if (!sAsyncReady || fStopping)
++        return false;
++    linux64_disk_seg seg = { 0, length };
++    IOLockLock(fAsyncLock);
++    while (fWaitFreeMask == 0)
++        IOLockSleep(fAsyncLock, &fWaitFreeMask, THREAD_UNINT);
++    unsigned idx = (unsigned)__builtin_ctz(fWaitFreeMask);
++    fWaitFreeMask &= ~(1u << idx);
++    WaitSlot *w = &fWait[idx];
++    w->done = false;
++    IOLockUnlock(fAsyncLock);
++
++    uint64_t tag = ((uint64_t)fUnit << 32) | (kAsyncSlots + idx);
++    long r;
++    while ((r = linux64_disk_submit(fUnit, tag, op, offset, &seg, op == kOpDiscard ? 1 : 0)) == -11)
++        IOSleep(1); // -EAGAIN: the host's queue is full
++    if (r == -95)   // -EOPNOTSUPP: as in doAsyncReadWrite
++        sAsyncReady = false;
++
++    IOLockLock(fAsyncLock);
++    if (r == 0) {
++        while (!w->done)
++            IOLockSleep(fAsyncLock, w, THREAD_UNINT);
++        *result = (long)w->result;
++    } else {
++        *result = r;
++    }
++    fWaitFreeMask |= (1u << idx);
++    IOLockWakeup(fAsyncLock, &fWaitFreeMask, true);
++    IOLockUnlock(fAsyncLock);
++    return r != -95;
++}
++
++long XnuDisk::discard(UInt64 offset, UInt64 length)
++{
++    long r;
++    return queueAndWait(kOpDiscard, offset, length, &r) ? r : linux64_disk_discard(fUnit, offset, length);
++}
++
+ IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
+ {
+     if (!fUnmapSupported)
+@@ -494,7 +559,7 @@ IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
+         return kIOReturnBadArgument;
+     if (nblks == 0)
+         return kIOReturnSuccess;
+-    long r = linux64_disk_discard(fUnit, block * fBlockSize, nblks * fBlockSize);
++    long r = discard(block * fBlockSize, nblks * fBlockSize);
+     if (r == -95) { // -EOPNOTSUPP
+         fUnmapSupported = false;
+         return kIOReturnUnsupported;
+@@ -515,7 +580,7 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
+             return kIOReturnBadArgument;
+         if (count == 0)
+             continue;
+-        long r = linux64_disk_discard(fUnit, start * fBlockSize, count * fBlockSize);
++        long r = discard(start * fBlockSize, count * fBlockSize);
+         if (r == -95) { // -EOPNOTSUPP
+             fUnmapSupported = false;
+             return kIOReturnUnsupported;
+@@ -526,11 +591,13 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
+     return kIOReturnSuccess;
+ }
+ 
+-// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). No lock: the bounce buffer is
+-// not used, and reads and writes may go on meanwhile.
++// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). Reads and writes may go on
++// meanwhile; the flush covers the writes that had completed before it, all a disk promises.
+ IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
+ {
+-    long status = linux64_disk_sync(fUnit);
++    long status;
++    if (!queueAndWait(kOpSync, 0, 0, &status))
++        status = linux64_disk_sync(fUnit);
+     if (status == 0)
+         return kIOReturnSuccess;
+     IOLog("XnuDisk[%u]: the host could not flush the disk (%ld)\n", fUnit, status);
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index f364492..221ffdd 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -139,6 +139,7 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
+ 	return (long)len;
+ }
+ long fki_file_sync(void *file) { host_syncs++; return host_sync; }
++long fki_file_sync_behind(void *file) { (void)file; return 0; }
+ static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
+ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
+ {
+@@ -296,9 +297,14 @@ long fki_input_read(void *buf, unsigned long len) { (void)buf; (void)len; return
+ long fki_net_recv_batch(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
+ long fki_net_send_batch(const void *buf, unsigned long len) { (void)buf; (void)len; return -95; }
+ long fki_file_discard(void *file, fki_u64 off, unsigned long len) { (void)file; (void)off; (void)len; return -95; }
+-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
++static int host_op = -1; static fki_u64 host_op_off, host_op_tag; static unsigned long host_op_len; static unsigned int host_op_nsegs;
++long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
+ 		     const struct fki_disk_seg *segs, unsigned int nsegs)
+-{ (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
++{
++	(void)file;
++	host_op = op; host_op_off = off; host_op_tag = tag; host_op_nsegs = nsegs; host_op_len = nsegs ? segs[0].len : 0;
++	return 0;
++}
+ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
+ void fki_disk_drain(void) {}
+ void fki_disk_reset(void) {}
+@@ -1167,6 +1173,23 @@ static int not_synced(void)
+ 	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
+ 	return bad;
+ }
++/* a queued flush reaches the host without segments, a queued discard as its range, neither checked as memory of XNU's */
++static int queued(void)
++{
++	struct linux64_disk_seg seg = { 0, 3 << 20 };
++	struct linux64_disk_submit_req q = { .tag = 33, .write = LINUX64_DISK_OP_SYNC, .result = 1 };
++	int bad = 0;
++
++	xnu_hook_body(0, LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
++	CK(q.result == 0 && host_op == FKI_DISK_SYNC && host_op_nsegs == 0 && host_op_tag == 33 && host_syncs == 0,
++	   "a queued flush: %lld, op %d, %u segments, %d fsyncs waited for", (long long)q.result, host_op, host_op_nsegs, host_syncs);
++	q = (struct linux64_disk_submit_req){ .tag = 34, .write = LINUX64_DISK_OP_DISCARD, .off = 1 << 20, .nsegs = 1, .segs = &seg, .result = 1 };
++	xnu_hook_body(0, LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
++	CK(q.result == 0 && host_op == FKI_DISK_DISCARD && host_op_off == 1 << 20 && host_op_len == 3 << 20 && host_op_tag == 34,
++	   "a queued discard: %lld, op %d, %lu bytes at %llu", (long long)q.result, host_op, host_op_len, (unsigned long long)host_op_off);
++	return bad;
++}
++static int c_disk_queued(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; return insmod(0, queued); }
+ static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
+ 
+ /* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
+@@ -2035,6 +2058,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "a trust cache that ends on a page, no framebuffer", c_tc_only },
+ 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
+ 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
++	{ "disk=: a queued flush and a queued discard", c_disk_queued },
+ 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+ 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
+ 	{ "no input_in: 0, events may still come through fki's /dev/xnu-input", c_input_none },
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index e6414cc..6a89222 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -871,6 +871,63 @@ static void xnu_chans_close(void)
+ 		}
+ }
+ 
++static char *put_dec(char *p, unsigned long v)
++{
++	char t[24]; int n = 0;
++	do { t[n++] = '0' + v % 10; v /= 10; } while (v);
++	while (n) *p++ = t[--n];
++	return p;
++}
++static void put_str(char **p, const char *s) { while (*s) *(*p)++ = *s++; }
++
++/* The frames of XNU's CPU c at its last host call; that stack may be gone since, and an unmapped frame ends the walk */
++static void log_call_frames(int c)
++{
++	struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
++	unsigned long fp = w->xnu_regs[10];
++
++	logkv("xnu:   lr at that call", w->xnu_regs[11]);
++	for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
++		fki_u64 w0, w1;
++		if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
++			break;
++		unsigned long next = (unsigned long)w0;
++		logkv("xnu:   frame", w1);
++		if (next <= fp || next - fp > 0x100000UL) break;
++		fp = next;
++	}
++}
++
++/*
++ * What each of XNU's other CPUs was doing when CPU me panicked, taken before anything is logged: a panic over a CPU that
++ * did not answer (DebuggerXCallEnter) names the CPU, and only the host knows which call holds it. The numbers are enum
++ * linux64_call's. The CPUs that did answer spin in LINUX64_CALL_PREEMPTED; any other call a CPU is inside gets its frames.
++ */
++static struct { unsigned long call; int inside; } at_panic[XNU_MAX_CPUS];
++static void panic_cpus_take(void)
++{
++	for (int c = 0; c < cpus; c++) {
++		at_panic[c].call = READ_ONCE(cpu_hot[c].last_call);
++		at_panic[c].inside = READ_ONCE(cpu_hot[c].in_call);
++	}
++}
++static void panic_cpus_log(int me)
++{
++	for (int c = 0; c < cpus; c++) {
++		char b[120]; char *q = b;
++
++		if (c == me || (c && !cpu_running[c]))
++			continue;
++		put_str(&q, "xnu: at the panic, XNU CPU "); q = put_dec(q, (unsigned long)c);
++		put_str(&q, at_panic[c].inside ? ": inside host call " : ": in XNU, last host call ");
++		q = put_dec(q, at_panic[c].call);
++		*q = 0;
++		logs_alert(b);
++		if (at_panic[c].inside && at_panic[c].call != LINUX64_CALL_PREEMPTED && at_panic[c].call != LINUX64_CALL_IDLE)
++			log_call_frames(c);
++	}
++}
++
+ /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
+ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2);
+ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
+@@ -999,7 +1056,17 @@ static __attribute__((__noinline__)) void xnu_handle_disk_submit(struct linux64_
+ 	if (!q) return;
+ 	f = (q->unit < LINUX64_DISK_MAX_UNITS) ? dk_file[q->unit] : 0;
+ 	if (!f || el0_mode || !img.region.va) { q->result = -95; return; }
++	if (q->write == LINUX64_DISK_OP_SYNC) {
++		q->result = fki_disk_submit(f, FKI_DISK_SYNC, 0, q->tag, 0, 0);
++		return;
++	}
+ 	if (!q->segs || q->nsegs == 0 || q->nsegs > FKI_DISK_MAX_SEGS) { q->result = -22; return; }
++	if (q->write == LINUX64_DISK_OP_DISCARD) {	/* a range of the file, no memory */
++		host_segs[0].host_va = 0;
++		host_segs[0].len = (unsigned long)q->segs[0].len;
++		q->result = fki_disk_submit(f, FKI_DISK_DISCARD, q->off, q->tag, host_segs, q->nsegs);
++		return;
++	}
+ 	for (i = 0; i < q->nsegs; i++) {
+ 		u64_t pa = q->segs[i].pa, slen = q->segs[i].len;
+ 		if (!slen || pa < img.region.pa || pa >= img.region.pa + img.region.size ||
+@@ -1322,7 +1389,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+ 		if (!q) return 0;
+ 		if (!nv_file) { q->result = -6; return 0; }
+-		if (q->write == 2) q->result = fki_file_sync(nv_file);
++		if (q->write == 2) q->result = fki_file_sync_behind(nv_file);	/* every few seconds, from a CPU that must stay reachable */
+ 		else q->result = fki_file_rw(nv_file, (int)(q->write != 0), q->buf, (unsigned long)q->len, q->off);
+ 		return 0;
+ 	}
+@@ -1516,6 +1583,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 	}
+ 	if (call == LINUX64_CALL_PANIC) {
+ 		char m[500]; const char *f = (const char *)a1; unsigned i = 0;
++		panic_cpus_take();
+ 		while (f && f[i] && i < sizeof(m) - 1) { m[i] = f[i]; i++; }
+ 		m[i] = 0;
+ 		logs_alert("xnu: XNU panic:");
+@@ -1542,6 +1610,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 				fp = next;
+ 			}
+ 		}
++		panic_cpus_log(in_c);
+ 		return 1;
+ 	}
+ 	if (call == LINUX64_CALL_CPU_START) {	/* start XNU's CPU of MPIDR a1 at linux64_cpu_entry(a2), asynchronously */
+@@ -2008,15 +2077,7 @@ static void *monitor;
+ static int monitor_cpu = -2;	/* -2: the first Linux CPU XNU does not run on; -1: no monitor */
+ module_param(monitor_cpu, int, 0444);
+ 
+-static char *put_dec(char *p, unsigned long v)
+-{
+-	char t[24]; int n = 0;
+-	do { t[n++] = '0' + v % 10; v /= 10; } while (v);
+-	while (n) *p++ = t[--n];
+-	return p;
+-}
+ 
+-static void put_str(char **p, const char *s) { while (*s) *(*p)++ = *s++; }
+ static void put_hex(char **p, unsigned long v) { for (int i = 44; i >= 0; i -= 4) *(*p)++ = "0123456789abcdef"[(v >> i) & 15]; }
+ 
+ /* XNU's counters (enum linux64_counter) every 2 s for the first 3 minutes, then every 20 s */
+@@ -2095,8 +2156,6 @@ static int monitor_fn(void *arg)
+ 			for (int c = 0; c < cpus && xnu_dbg; c++) {
+ 				if (s2idle_reset || (c && !cpu_running[c]) || cpu_hot[c].upcalls != seen[c]) { seen[c] = cpu_hot[c].upcalls; still[c] = 0; continue; }
+ 				if (++still[c] == 1) {
+-					struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
+-					unsigned long fp = w->xnu_regs[10];
+ 					{
+ 						char ab[160]; char *q = ab;
+ 						put_str(&q, "xnu: XNU CPU "); q = put_dec(q, (unsigned long)c);
+@@ -2108,17 +2167,7 @@ static int monitor_fn(void *arg)
+ 					logkv("xnu: XNU CPU silent for 2 s (no host call), cpu", (u64_t)c);
+ 					logkv("xnu:   its last host call", cpu_hot[c].last_call);
+ 					logkv("xnu:   still inside it (1) or back in XNU (0)", cpu_hot[c].in_call);
+-					logkv("xnu:   lr at that call", w->xnu_regs[11]);
+-					for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
+-						fki_u64 w0, w1;
+-						/* the frame pointer is from the CPU's last host call: that stack may be gone since */
+-						if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
+-							break;
+-						unsigned long next = (unsigned long)w0;
+-						logkv("xnu:   frame", w1);
+-						if (next <= fp || next - fp > 0x100000UL) break;
+-						fp = next;
+-					}
++					log_call_frames(c);
+ 				}
+ 			}
+ 		}
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index 6e6787b..39fc51f 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -193,9 +193,17 @@ struct linux64_disk_seg {
+ 	__UINT64_TYPE__ len;
+ };
+ 
++/*
++ * What a submitted request does. SYNC (no segments) and DISCARD (one segment, only its len counts) complete through
++ * LINUX64_CALL_DISK_POLL as reads and writes do, result 0 or -errno: the CPU does not wait in the host for them.
++ */
++#define LINUX64_DISK_OP_READ    0
++#define LINUX64_DISK_OP_WRITE   1
++#define LINUX64_DISK_OP_SYNC    2
++#define LINUX64_DISK_OP_DISCARD 3
+ struct linux64_disk_submit_req {
+ 	__UINT64_TYPE__ tag;
+-	__UINT64_TYPE__ write;
++	__UINT64_TYPE__ write;		/* LINUX64_DISK_OP_* */
+ 	__UINT64_TYPE__ off;
+ 	__UINT32_TYPE__ nsegs;
+ 	__UINT32_TYPE__ unit;		/* 0: primary disk=, 1: secondary disk2= */

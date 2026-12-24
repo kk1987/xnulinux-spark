@@ -1,0 +1,15 @@
+# /etc/systemd/system/xnu-hvd.service: KVM for the hosted macOS's Hypervisor.framework programs. Root: it takes the guest
+# memory's files from xnudrmd (pidfd_getfd).
+[Unit]
+Description=xnulinux: KVM for macOS programs (hvd)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/xnu-hvd -v
+# a restart leaves running VMs alone: each has its own process
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

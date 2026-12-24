@@ -1,0 +1,1053 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 01:27:25 -0800
+Subject: [PATCH 33/57] feat(kexts,fki-ko): XnuSMC, an SMC with the host's
+ readings
+
+Tools such as Stats and iStat Menus read a Mac's sensors from the
+service that matches AppleSMC. XnuSMC derives from Apple's class, runs
+none of its code, and answers the keys for temperatures, fans, battery,
+adapter and power from the host's sensors. It writes none.
+
+- Its user client is Apple's AppleSMCClient. Sandbox profiles allow that
+  class and its subclasses alone; PerfPowerServices, WindowServer and
+  others were refused, and PerfPowerServices spun on it.
+  mk-macvm-disk.sh leaves it on now.
+- An index past the last key answers 0xb8, on which libSMC's listing
+  stops, and 27.3's calls of 0xa8 bytes are taken.
+- The keys are fixed at the start, so a host with a battery always has
+  the adapter's voltage, 0 V when it is unplugged.
+
+fki reads the hwmon fans too, and the power page of NVIDIA's N1X and
+GB10 (ACPI device NVDA8810), which no hwmon driver shows: power of the
+SoC and the system, the hottest junction and the GPU's temperature.
+
+kclink reports vtable slots whose pointer authentication diversity
+differs from the superclass's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ fki-ko/fki.h                      |   7 +-
+ fki-ko/fki_sensors.c              | 111 +++++-
+ kexts/XnuSMC/AppleSMCABI.h        | 103 ++++++
+ kexts/XnuSMC/XnuSMC.cpp           | 559 ++++++++++++++++++++++++++++++
+ kexts/XnuSMC/XnuSMC.json          |  33 ++
+ scripts/kclink/kclink.py          |  14 +-
+ scripts/mk-macvm-disk.sh          |   4 +-
+ xnu-ko/xnu_main.c                 |   1 +
+ xnu-patches/include/linux64_abi.h |   4 +-
+ 9 files changed, 822 insertions(+), 14 deletions(-)
+ create mode 100644 kexts/XnuSMC/AppleSMCABI.h
+ create mode 100644 kexts/XnuSMC/XnuSMC.cpp
+ create mode 100644 kexts/XnuSMC/XnuSMC.json
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index 2c24b74..8b6cea1 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -400,18 +400,21 @@ struct fki_power_info {
+ long fki_power_read(struct fki_power_info *out);
+ 
+ /*
+- * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages and currents, found at load.
++ * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages, currents and fan speeds, and on
++ * NVIDIA N1X/GB10 hosts the SoC's power page (temperatures and power), found at load.
+  * fki_sensor_read() copies sensor index's latest reading (0), or says there is no such sensor (-ENOENT, also past
+  * the last one). value is INT_MIN while the sensor cannot be read. Safe from atomic foreign context.
+  */
+ #define FKI_SENSOR_TEMP     1	/* value in millidegrees Celsius */
+ #define FKI_SENSOR_VOLTAGE  2	/* value in millivolts */
+ #define FKI_SENSOR_CURRENT  3	/* value in milliamperes */
++#define FKI_SENSOR_FAN      4	/* value in revolutions per minute */
++#define FKI_SENSOR_POWER    5	/* value in milliwatts */
+ #define FKI_SENSORS_MAX     24
+ struct fki_sensor {
+ 	unsigned int kind;
+ 	int value;
+-	char name[48];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
++	char name[48];		/* "<hwmon device> <label>", e.g. "nvme Composite"; "spbm <field>" for the SoC page */
+ };
+ long fki_sensor_read(unsigned int index, struct fki_sensor *out);
+ 
+diff --git a/fki-ko/fki_sensors.c b/fki-ko/fki_sensors.c
+index 4035666..f39c2b2 100644
+--- a/fki-ko/fki_sensors.c
++++ b/fki-ko/fki_sensors.c
+@@ -1,19 +1,27 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Host hardware-monitoring sensors for the foreign kernel (fki.h): the temperatures, voltages and currents of Linux's
+- * hwmon devices, as /sys/class/hwmon shows them.
++ * Host hardware-monitoring sensors for the foreign kernel (fki.h): the temperatures, voltages, currents and fan speeds of
++ * Linux's hwmon devices, as /sys/class/hwmon shows them.
+  *
+  * hwmon has no in-kernel reader API, so its sysfs attributes are read as files: the sensors are found once at module
+- * load (hwmonN/{name, tempM_input, inM_input, currM_input} and their _label), and a kworker reads their values into a
++ * load (hwmonN/{name, tempM_input, inM_input, currM_input, fanM_input} and their _label), and a kworker reads their values into a
+  * cache under a spinlock. The _input files stay open from the load: a kernel thread resolves paths from the root it
+  * started with, the initramfs's after switch_root, where /sys is an empty directory. A sysfs file read again from
+  * offset 0 shows its attribute anew. fki_sensor_read() serves that cache from XNU's atomic upcall context and schedules a refresh
+  * when it is older than a second, so the host reads its sensors only while the guest asks for them.
++ *
++ * NVIDIA's N1X and GB10 have more in a page of firmware-updated memory, the first memory resource of the ACPI device
++ * NVDA8810 (Windows' nvpcf.sys samples it): the SoC's power and the system's, the SoC's hottest junction and its GPU's
++ * temperature. No hwmon driver shows them, so they come from that page, read with readl() by the same kworker, as
++ * sensors named "spbm <field>" after the DSDT's names for the fields. Read once at load, a page that does not look
++ * like one (a junction temperature outside -40..150 C) is left out.
+  */
+ #include "fki.h"
+ #include "fki_internal.h"
++#include <linux/acpi.h>
+ #include <linux/err.h>
+ #include <linux/fs.h>
++#include <linux/io.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/limits.h>
+@@ -25,9 +33,19 @@
+ #define FKI_HWMON_CHANNELS 16	/* channels of one kind per device */
+ 
+ struct fki_sensor_src {
+-	struct file *input;	/* the _input attribute, opened at load */
++	struct file *input;	/* the _input attribute, opened at load; NULL for a field of the SoC page */
+ 	unsigned int kind;
++	unsigned int spbm;	/* the SoC page field's offset */
++};
++
++/* the SoC page's fields: offset, kind, name; temperatures in 0.1 K, power in milliwatts */
++static const struct { unsigned int off, kind; const char *name; } fki_spbm_fields[] = {
++	{ 0x818, FKI_SENSOR_TEMP, "PTJK" },	/* the SoC's hottest junction */
++	{ 0x830, FKI_SENSOR_TEMP, "PGPU" },	/* the SoC's GPU */
++	{ 0x800, FKI_SENSOR_POWER, "EPL1" },	/* the SoC's power, an average over about 8 s */
++	{ 0x80c, FKI_SENSOR_POWER, "ESP1" },	/* the system's power, a slower average */
+ };
++static void __iomem *fki_spbm;
+ 
+ static struct fki_sensor_src fki_sensor_srcs[FKI_SENSORS_MAX];
+ static unsigned int fki_sensor_count;
+@@ -77,6 +95,7 @@ static void fki_sensors_find(void)
+ 		{ "temp", 1, FKI_SENSOR_TEMP },
+ 		{ "in", 0, FKI_SENSOR_VOLTAGE },
+ 		{ "curr", 1, FKI_SENSOR_CURRENT },
++		{ "fan", 1, FKI_SENSOR_FAN },
+ 	};
+ 	char path[64], dev[32], label[24];
+ 	unsigned int h, k, c;
+@@ -120,6 +139,72 @@ static void fki_sensors_find(void)
+ 	}
+ }
+ 
++/* a field of the SoC page in fki_sensor's units */
++static int fki_spbm_value(unsigned int off, unsigned int kind)
++{
++	u32 v = readl(fki_spbm + off);
++
++	return kind == FKI_SENSOR_TEMP ? (int)v * 100 - 273150 : (int)min_t(u32, v, INT_MAX);
++}
++
++#ifdef CONFIG_ACPI
++static int fki_spbm_resource(struct acpi_resource *ares, void *data)
++{
++	struct resource *first = data, r;
++
++	if (!first->flags && acpi_dev_resource_memory(ares, &r))
++		*first = r;
++	return 1;	/* not to the list */
++}
++
++static void fki_spbm_find(void)
++{
++	struct acpi_device *adev = acpi_dev_get_first_match_dev("NVDA8810", NULL, -1);
++	struct resource r = {};
++	LIST_HEAD(list);
++	unsigned int i;
++	int tj;
++
++	if (!adev)
++		return;
++	if (acpi_dev_get_resources(adev, &list, fki_spbm_resource, &r) < 0 || !r.flags || resource_size(&r) < 0x1000) {
++		pr_info("fki: ACPI NVDA8810 has no SoC power page\n");
++		goto out;
++	}
++	fki_spbm = ioremap(r.start, 0x1000);
++	if (!fki_spbm) {
++		pr_warn("fki: the SoC power page at %pa cannot be mapped\n", &r.start);
++		goto out;
++	}
++	tj = fki_spbm_value(0x818, FKI_SENSOR_TEMP);
++	if (tj < -40000 || tj > 150000) {
++		pr_info("fki: the SoC power page at %pa reads a junction temperature of %d mC: left out\n", &r.start, tj);
++		iounmap(fki_spbm);
++		fki_spbm = NULL;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(fki_spbm_fields); i++) {
++		if (fki_sensor_count == FKI_SENSORS_MAX) {
++			pr_warn("fki: more than %d host sensors: spbm %s and later ones left out\n", FKI_SENSORS_MAX,
++				fki_spbm_fields[i].name);
++			break;
++		}
++		fki_sensor_srcs[fki_sensor_count] = (struct fki_sensor_src){ .kind = fki_spbm_fields[i].kind,
++									     .spbm = fki_spbm_fields[i].off };
++		fki_sensor_cache[fki_sensor_count].kind = fki_spbm_fields[i].kind;
++		fki_sensor_cache[fki_sensor_count].value = fki_spbm_value(fki_spbm_fields[i].off, fki_spbm_fields[i].kind);
++		snprintf(fki_sensor_cache[fki_sensor_count].name, sizeof(fki_sensor_cache[0].name), "spbm %s",
++			 fki_spbm_fields[i].name);
++		fki_sensor_count++;
++	}
++out:
++	acpi_dev_free_resource_list(&list);
++	acpi_dev_put(adev);
++}
++#else
++static void fki_spbm_find(void) {}
++#endif
++
+ static void fki_sensors_work_fn(struct work_struct *work)
+ {
+ 	int values[FKI_SENSORS_MAX];
+@@ -128,7 +213,9 @@ static void fki_sensors_work_fn(struct work_struct *work)
+ 
+ 	(void)work;
+ 	for (i = 0; i < fki_sensor_count; i++)
+-		if (fki_sysfs_int(fki_sensor_srcs[i].input, &values[i]) < 0)
++		if (!fki_sensor_srcs[i].input)
++			values[i] = fki_spbm_value(fki_sensor_srcs[i].spbm, fki_sensor_srcs[i].kind);
++		else if (fki_sysfs_int(fki_sensor_srcs[i].input, &values[i]) < 0)
+ 			values[i] = INT_MIN;	/* gone (the device was unbound): the guest reports no reading */
+ 	spin_lock_irqsave(&fki_sensor_lock, flags);
+ 	for (i = 0; i < fki_sensor_count; i++)
+@@ -160,16 +247,20 @@ EXPORT_SYMBOL(fki_sensor_read);
+ 
+ int fki_sensors_init(void)
+ {
+-	unsigned int t = 0, v = 0, c = 0, i;
++	unsigned int t = 0, v = 0, c = 0, f = 0, p = 0, i;
+ 
+ 	fki_sensors_find();
++	fki_spbm_find();
+ 	fki_sensor_jiffies = jiffies;
+ 	for (i = 0; i < fki_sensor_count; i++) {
+ 		t += fki_sensor_cache[i].kind == FKI_SENSOR_TEMP;
+ 		v += fki_sensor_cache[i].kind == FKI_SENSOR_VOLTAGE;
+ 		c += fki_sensor_cache[i].kind == FKI_SENSOR_CURRENT;
++		f += fki_sensor_cache[i].kind == FKI_SENSOR_FAN;
++		p += fki_sensor_cache[i].kind == FKI_SENSOR_POWER;
+ 	}
+-	pr_info("fki: %u host sensors from hwmon (%u temperatures, %u voltages, %u currents)\n", fki_sensor_count, t, v, c);
++	pr_info("fki: %u host sensors (%u temperatures, %u voltages, %u currents, %u fans, %u power)%s\n", fki_sensor_count, t, v,
++		c, f, p, fki_spbm ? ", the SoC power page among them" : "");
+ 	return 0;
+ }
+ 
+@@ -179,6 +270,10 @@ void fki_sensors_exit(void)
+ 
+ 	cancel_work_sync(&fki_sensors_work);
+ 	for (i = 0; i < fki_sensor_count; i++)
+-		filp_close(fki_sensor_srcs[i].input, NULL);
++		if (fki_sensor_srcs[i].input)
++			filp_close(fki_sensor_srcs[i].input, NULL);
+ 	fki_sensor_count = 0;
++	if (fki_spbm)
++		iounmap(fki_spbm);
++	fki_spbm = NULL;
+ }
+diff --git a/kexts/XnuSMC/AppleSMCABI.h b/kexts/XnuSMC/AppleSMCABI.h
+new file mode 100644
+index 0000000..ac903ab
+--- /dev/null
++++ b/kexts/XnuSMC/AppleSMCABI.h
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The classes of com.apple.driver.AppleSMC (macOS 27.3, 26C62) that XnuSMC derives from, as that kext's vtables and
++// symbols show them: AppleSMCFamily (an IOService) and AppleSMC. On a Mac, AppleSMCKeysEndpoint (final) derives from
++// AppleSMC and talks to the SMC coprocessor over RTKit; apps find it by IOServiceMatching("AppleSMC").
++//
++// Only the slots matter, and the names and parameter types: a virtual call's pointer authentication discriminates by
++// the mangled name of the method where it was first declared (the comment's diversity), so these must be spelled as
++// Apple's are. Return types are not in the mangled names; IOReturn where the symbol says nothing. Slots and diversities
++// are the 26C62 kernelcache's.
++#pragma once
++#include <IOKit/IOService.h>
++#include <stdint.h>
++
++struct SMCKeyInfoData {
++  uint32_t dataSize;
++  uint32_t dataType;	// a four-character code, its first character in the high byte
++  uint8_t dataAttributes;
++};
++
++struct SMCVersion {
++  uint8_t major, minor, build, reserved;
++  uint16_t release;
++};
++
++struct SMCPLimitData {
++  uint16_t version, length;
++  uint32_t cpuPLimit, gpuPLimit, memPLimit;
++};
++
++// The structure of the user client's method 2 (kSMCHandleYPCEvent), in and out: what tools such as Stats send.
++struct SMCParamStruct {
++  uint32_t key;
++  SMCVersion vers;
++  SMCPLimitData pLimitData;
++  SMCKeyInfoData keyInfo;
++  uint8_t result;
++  uint8_t status;
++  uint8_t data8;	// the command: kSMCReadKey and so on
++  uint32_t data32;
++  uint8_t bytes[32];
++};
++static_assert(sizeof(SMCParamStruct) == 80, "SMCParamStruct");
++static_assert(__builtin_offsetof(SMCParamStruct, keyInfo) == 28 && __builtin_offsetof(SMCParamStruct, result) == 40 &&
++              __builtin_offsetof(SMCParamStruct, data8) == 42 && __builtin_offsetof(SMCParamStruct, data32) == 44 &&
++              __builtin_offsetof(SMCParamStruct, bytes) == 48, "SMCParamStruct layout");
++
++class AppleSMCFamily : public IOService {
++  OSDeclareAbstractStructors(AppleSMCFamily)
++public:
++  using IOService::copyProperty;
++  virtual IOReturn smcReadKey(uint32_t, uint64_t, void *);                                    // 272 0x741a
++  virtual IOReturn smcReadPKey(uint32_t, uint64_t, void *, uint64_t, void *);                 // 273 0x3a9d
++  virtual IOReturn smcReadKeyHostEndian(uint32_t, uint64_t, void *);                          // 274 0xf4b8
++  virtual IOReturn smcWriteKey(uint32_t, uint64_t, void *);                                   // 275 0xa687
++  virtual IOReturn smcWriteKeyHostEndian(uint32_t, uint64_t, void *);                         // 276 0x7768
++  virtual IOReturn smcReadKeyWithSMC(uint32_t, uint8_t, uint64_t, void *) = 0;                // 277 0xd638
++  virtual IOReturn smcReadPKeyWithSMC(uint32_t, uint8_t, uint64_t, void *, uint64_t, void *); // 278 0x5fca
++  virtual IOReturn smcWriteKeyWithSMC(uint32_t, uint8_t, uint64_t, void *) = 0;               // 279 0xfeb5
++  virtual IOReturn smcGetKeyCount(uint32_t *);                                                // 280 0x6709
++  virtual IOReturn smcGetKeyFromIndex(uint32_t, uint32_t *) = 0;                              // 281 0xbdb9
++  virtual IOReturn smcGetKeyInfo(uint32_t, SMCKeyInfoData *) = 0;                             // 282 0x245a
++  virtual IOReturn smcRegisterNotificationController(const OSSymbol *,
++                                                     int (*)(OSObject *, const OSSymbol *, OSObject *, unsigned long),
++                                                     OSObject *, unsigned long, OSObject **) = 0;  // 283 0xce89
++  virtual IOReturn smcUnregisterNotificationController(OSObject *) = 0;                       // 284 0xb90b
++  virtual IOReturn smcGetVers(SMCVersion *);                                                  // 285 0x656b
++  virtual IOReturn smcGetVersWithSMC(uint8_t, SMCVersion *);                                  // 286 0x4333
++  virtual IOReturn smcHandleYPCEvent(SMCParamStruct *, SMCParamStruct *, uint32_t, uint64_t *); // 287 0x9d4c
++  virtual OSObject *copyProperty(const char *);                                               // 288 0x68b4
++  virtual IOReturn changePowerState(unsigned long, void *);                                   // 289 0x103e
++  virtual void _RESERVEDAppleSMCFamily10();                                                   // 290 0xafa9
++  virtual IOReturn sensorHubDirectWriteSensorExchKey(uint32_t, void *);                       // 291 0x86ca
++  virtual void smcPublishVersion();                                                           // 292 0xc57d
++  virtual IOReturn smcHandleYPCEventAction(OSObject *, SMCParamStruct *, SMCParamStruct *, void *) = 0; // 293 0x4b92
++  virtual IOReturn smcTryReadKeyWithSMC(uint32_t, uint8_t, uint64_t, void *);                 // 294 0xd93c
++  virtual IOReturn smcTryReadPKeyWithSMC(uint32_t, uint8_t, uint64_t, void *, uint64_t, void *); // 295 0xd037
++  virtual IOReturn smcTryWriteKeyWithSMC(uint32_t, uint8_t, uint64_t, void *);                // 296 0xbb63
++  virtual IOReturn smcTryGetKeyInfo(uint32_t, SMCKeyInfoData *);                              // 297 0x110e
++  virtual void _RESERVEDAppleSMCFamily4();                                                    // 298 0x638d
++  virtual void _RESERVEDAppleSMCFamily5();                                                    // 299 0x2554
++  virtual void _RESERVEDAppleSMCFamily6();                                                    // 300 0x72b8
++  virtual void _RESERVEDAppleSMCFamily7();                                                    // 301 0x5c26
++  virtual void _RESERVEDAppleSMCFamily8();                                                    // 302 0xf56e
++  virtual void _RESERVEDAppleSMCFamily9();                                                    // 303 0xc512
++
++  uint8_t familyState[0xc0 - sizeof(IOService)];	// the instance size of its MetaClass
++};
++static_assert(sizeof(AppleSMCFamily) == 0xc0, "AppleSMCFamily instance size");
++
++class AppleSMC : public AppleSMCFamily {
++  OSDeclareAbstractStructors(AppleSMC)
++public:
++  virtual IOReturn smcReadKeyWithSMCAfterPanic(uint32_t, uint8_t, uint64_t, void *) = 0;      // 304 0x9ddb
++  virtual IOReturn smcWriteKeyWithSMCAfterPanic(uint32_t, uint8_t, uint64_t, void *) = 0;     // 305 0x6849
++  virtual IOReturn smcGetKeyInfoAfterPanic(uint32_t, SMCKeyInfoData *) = 0;                   // 306 0x64aa
++  virtual IOReturn _sendNotify(uint8_t, uint8_t, uint8_t, uint8_t) = 0;                       // 307 0x6523
++  virtual IOReturn _sendNotifyDirect(uint8_t, uint8_t, uint8_t, uint8_t) = 0;                 // 308 0xe2b5
++  virtual IOReturn _initKeyEndpoint() = 0;                                                    // 309 0xef3c
++  virtual IOReturn smcInitKeyInterface() = 0;                                                 // 310 0x88bd
++
++  uint8_t smcState[0x600 - sizeof(AppleSMCFamily)];	// the instance size of its MetaClass
++};
++static_assert(sizeof(AppleSMC) == 0x600, "AppleSMC instance size");
+diff --git a/kexts/XnuSMC/XnuSMC.cpp b/kexts/XnuSMC/XnuSMC.cpp
+new file mode 100644
+index 0000000..e5aba68
+--- /dev/null
++++ b/kexts/XnuSMC/XnuSMC.cpp
+@@ -0,0 +1,559 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// XnuSMC: an SMC for the tools that read a Mac's sensors through its SMC keys (Stats, iStat Menus, smcFanControl), with
++// the Linux host's readings behind the keys.
++//
++// On an Apple silicon Mac those tools find the SMC by IOServiceMatching("AppleSMC") (AppleSMCKeysEndpoint, which talks
++// to the SMC coprocessor over RTKit), open it, and call its user client's method 2 with an SMCParamStruct: read a key,
++// read a key's type and size, or name the key at an index (how they list the keys, up to "#KEY"). XnuSMC derives from
++// Apple's AppleSMC class (AppleSMCABI.h) only so that this matching finds it: none of AppleSMC's or AppleSMCFamily's
++// own code runs on it (their start would look for the coprocessor), and it answers the key calls itself, from the host's
++// hwmon sensors (linux64_sensors_read(), fki_sensors.c) and battery and adapter telemetry (linux64_power_read()). It
++// writes no keys: the host's fans are the host's to drive.
++//
++// Its user client is Apple's own AppleSMCClient (IOUserClientClass in XnuSMC.json). System daemons' sandbox profiles
++// allow (iokit-user-client-class "AppleSMCClient"), which matches a client of that class or a subclass, and nothing
++// else: with a client of its own (XnuSMCClient until 2026-12) PerfPowerServices, WindowServer and others were denied
++// and PerfPowerServices spun on the failed open. AppleSMCClient (26C62) uses its provider only through IOService's
++// open/close/isOpen (methods 0 and 1) and smcHandleYPCEvent (method 2, after its key entitlement checks), and checks it
++// is an AppleSMC: XnuSMC answers all of those.
++//
++// The keys are those of a Mac that mean the same thing (Stats knows them on every platform): ACPI thermal zones TZnC,
++// NVMe disks THnA, the Wi-Fi card TW0P, the battery TB1T, fans FNum and FnAc, battery power PPBR and the adapter's
++// voltage VD0R. An N1X or GB10 host's SoC power page (fki_sensors.c) adds the SoC's hottest junction as CPU core
++// TC0C and its GPU as Tg05 (Stats' "Hottest CPU" and "Hottest GPU" come from keys of those kinds), the SoC's power as
++// the CPU package's PCPC and the system's as PSTR. Other host sensors are left out. Values are little-endian floats
++// ("flt "), as on Apple silicon.
++#include "AppleSMCABI.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <kern/clock.h>
++#include <libkern/OSByteOrder.h>
++
++namespace {
++
++constexpr uint32_t kSensorTemp = 1, kSensorFan = 4, kSensorPower = 5;	// linux64_abi.h's LINUX64_SENSOR_*
++constexpr int32_t kSensorNone = INT32_MIN;
++constexpr unsigned kSensorsMax = 24;
++constexpr uint64_t kRefreshNs = 1000000000ULL;
++
++struct HostSensor {
++  uint32_t kind;
++  int32_t value;
++  char name[48];
++};
++
++struct HostSensors {
++  uint32_t count;
++  uint32_t reserved;
++  HostSensor s[kSensorsMax];
++  int64_t result;
++};
++static_assert(sizeof(HostSensors) == 8 + kSensorsMax * 56 + 8, "struct linux64_sensors_info");
++
++constexpr uint32_t kPowerPresent = 1u << 0, kPowerACOnline = 1u << 1;	// linux64_abi.h's LINUX64_POWER_*
++
++struct HostPower {
++  uint32_t flags, capacity_pct, current_mah, max_mah, design_mah, voltage_mv;
++  int32_t amperage_ma, time_remaining_min;
++  uint32_t cycle_count;
++  int32_t temp_deci_c;
++  uint32_t adapter_watts, adapter_mv, adapter_ma, seq;
++  char manufacturer[32], model[32], serial[32];
++  int64_t result;
++};
++static_assert(sizeof(HostPower) == 56 + 96 + 8, "struct linux64_power_info");
++
++constexpr uint32_t fourcc(const char (&s)[5])
++{
++  return (uint32_t)(uint8_t)s[0] << 24 | (uint32_t)(uint8_t)s[1] << 16 | (uint32_t)(uint8_t)s[2] << 8 | (uint8_t)s[3];
++}
++
++// SMC result codes in SMCParamStruct.result
++// kSMCKeyIndexRangeError ends a key listing: libSMC's SMCGetKeyFromIndex (PerfPowerServices) stops on it, as on a Mac
++constexpr uint8_t kSMCSuccess = 0, kSMCKeyNotFound = 0x84, kSMCKeyNotWritable = 0x86, kSMCKeyIndexRangeError = 0xb8;
++// SMCParamStruct.data8 commands
++constexpr uint8_t kSMCReadKey = 5, kSMCWriteKey = 6, kSMCGetKeyFromIndex = 8, kSMCGetKeyInfo = 9;
++// key attributes as a Mac's SMC reports them for its readable keys (0x80 read; 0x04 a function key)
++constexpr uint8_t kAttrRead = 0x80, kAttrReadFunc = 0x84;
++
++enum class Source : uint8_t {
++  KeyCount,	// #KEY
++  FanCount,	// FNum
++  FanMode,	// FnMd: 0, automatic
++  Sensor,	// a host hwmon reading, scaled by 1/1000 (milli-units) or 1 (fans)
++  BatteryPower,	// PPBR: the battery's |voltage * current|
++  BatteryTemp,	// TB1T
++  AdapterVolts,	// VD0R
++};
++
++struct Key {
++  uint32_t key;
++  uint32_t type;	// "flt ", "ui8 " or "ui32"
++  uint8_t size;
++  uint8_t attr;
++  Source source;
++  uint8_t sensor;	// host sensor index, for Source::Sensor
++  bool milli;
++};
++
++constexpr unsigned kKeysMax = 40;
++const uint32_t kFlt = fourcc("flt "), kUi8 = fourcc("ui8 "), kUi32 = fourcc("ui32");
++
++}  // namespace
++
++extern "C" long linux64_sensors_read(HostSensors *out);
++extern "C" long linux64_power_read(HostPower *out);
++
++class XnuSMC : public AppleSMC {
++  OSDeclareDefaultStructors(XnuSMC)
++
++  IOLock *fLock = nullptr;
++  OSSet *fOpeners = nullptr;	// IOService's open and close run under its own lock
++  HostSensors fHost = {};
++  HostPower fPower = {};
++  uint64_t fReadNs = 0;
++  Key fKeys[kKeysMax] = {};
++  unsigned fKeyCount = 0;
++
++  bool addKey(const char (&name)[5], uint32_t type, uint8_t size, uint8_t attr, Source source, uint8_t sensor = 0,
++              bool milli = false);
++  void addKeyIndexed(const char *pattern, unsigned n, uint32_t type, uint8_t size, Source source, uint8_t sensor,
++                     bool milli);
++  void refreshLocked();
++  const Key *find(uint32_t key) const;
++  bool value(const Key &k, uint8_t *out);
++
++public:
++  bool init(OSDictionary *dictionary) override;
++  bool start(IOService *provider) override;
++  void stop(IOService *provider) override;
++  void free() override;
++  IOReturn setProperties(OSObject *properties) override { return IOService::setProperties(properties); }
++  IOWorkLoop *getWorkLoop() const override { return IOService::getWorkLoop(); }
++  IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
++                                void *param3, void *param4) override
++  {
++    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
++  }
++  // Any number of clients at once, as on a Mac (IOService's own open is exclusive): AppleSMCClient's method 0 opens it.
++  bool handleOpen(IOService *forClient, IOOptionBits, void *) override
++  {
++    return fOpeners && forClient && fOpeners->setObject(forClient);
++  }
++  void handleClose(IOService *forClient, IOOptionBits) override
++  {
++    if (fOpeners)
++      fOpeners->removeObject(forClient);
++  }
++  bool handleIsOpen(const IOService *forClient) const override
++  {
++    if (!fOpeners)
++      return false;
++    return forClient ? fOpeners->containsObject(forClient) : fOpeners->getCount() != 0;
++  }
++  IOReturn setPowerState(unsigned long, IOService *) override { return kIOPMAckImplied; }
++
++  // The SMC key protocol of method 2: SMCParamStruct in, SMCParamStruct out.
++  void handle(const SMCParamStruct &in, SMCParamStruct *out);
++
++  // AppleSMCFamily's and AppleSMC's key interface, for kernel callers: the same keys, read-only.
++  IOReturn smcReadKey(uint32_t key, uint64_t size, void *buf) override;
++  IOReturn smcReadPKey(uint32_t, uint64_t, void *, uint64_t, void *) override { return kIOReturnUnsupported; }
++  IOReturn smcReadKeyHostEndian(uint32_t key, uint64_t size, void *buf) override;
++  IOReturn smcWriteKey(uint32_t, uint64_t, void *) override { return kIOReturnNotWritable; }
++  IOReturn smcWriteKeyHostEndian(uint32_t, uint64_t, void *) override { return kIOReturnNotWritable; }
++  IOReturn smcReadKeyWithSMC(uint32_t key, uint8_t, uint64_t size, void *buf) override { return smcReadKey(key, size, buf); }
++  IOReturn smcReadPKeyWithSMC(uint32_t, uint8_t, uint64_t, void *, uint64_t, void *) override
++  {
++    return kIOReturnUnsupported;
++  }
++  IOReturn smcWriteKeyWithSMC(uint32_t, uint8_t, uint64_t, void *) override { return kIOReturnNotWritable; }
++  IOReturn smcGetKeyCount(uint32_t *count) override;
++  IOReturn smcGetKeyFromIndex(uint32_t index, uint32_t *key) override;
++  IOReturn smcGetKeyInfo(uint32_t key, SMCKeyInfoData *info) override;
++  IOReturn smcRegisterNotificationController(const OSSymbol *,
++                                             int (*)(OSObject *, const OSSymbol *, OSObject *, unsigned long),
++                                             OSObject *, unsigned long, OSObject **) override
++  {
++    return kIOReturnUnsupported;
++  }
++  IOReturn smcUnregisterNotificationController(OSObject *) override { return kIOReturnUnsupported; }
++  IOReturn smcGetVers(SMCVersion *) override { return kIOReturnUnsupported; }
++  IOReturn smcGetVersWithSMC(uint8_t, SMCVersion *) override { return kIOReturnUnsupported; }
++  // size is the struct's: SMCParamStruct (0x50 bytes, Stats and powerd) or, from macOS 27.3's libSMC (SMCKextCall),
++  // the same struct with 120 bytes of data in place of 32 (0xa8). Its first 0x50 bytes are read and the rest of the
++  // answer is zero.
++  IOReturn smcHandleYPCEvent(SMCParamStruct *in, SMCParamStruct *out, uint32_t size, uint64_t *) override
++  {
++    if (!in || !out || (size != sizeof(SMCParamStruct) && size != 0xa8))
++      return kIOReturnBadArgument;
++    SMCParamStruct req, ans;
++    memcpy(&req, in, sizeof(req));
++    handle(req, &ans);
++    bzero(out, size);
++    memcpy(out, &ans, sizeof(ans));
++    return kIOReturnSuccess;
++  }
++  OSObject *copyProperty(const char *key) override { return IOService::copyProperty(key); }
++  IOReturn changePowerState(unsigned long, void *) override { return kIOReturnSuccess; }
++  void _RESERVEDAppleSMCFamily10() override {}
++  IOReturn sensorHubDirectWriteSensorExchKey(uint32_t, void *) override { return kIOReturnUnsupported; }
++  void smcPublishVersion() override {}
++  IOReturn smcHandleYPCEventAction(OSObject *, SMCParamStruct *, SMCParamStruct *, void *) override
++  {
++    return kIOReturnUnsupported;
++  }
++  IOReturn smcTryReadKeyWithSMC(uint32_t key, uint8_t, uint64_t size, void *buf) override
++  {
++    return smcReadKey(key, size, buf);
++  }
++  IOReturn smcTryReadPKeyWithSMC(uint32_t, uint8_t, uint64_t, void *, uint64_t, void *) override
++  {
++    return kIOReturnUnsupported;
++  }
++  IOReturn smcTryWriteKeyWithSMC(uint32_t, uint8_t, uint64_t, void *) override { return kIOReturnNotWritable; }
++  IOReturn smcTryGetKeyInfo(uint32_t key, SMCKeyInfoData *info) override { return smcGetKeyInfo(key, info); }
++  void _RESERVEDAppleSMCFamily4() override {}
++  void _RESERVEDAppleSMCFamily5() override {}
++  void _RESERVEDAppleSMCFamily6() override {}
++  void _RESERVEDAppleSMCFamily7() override {}
++  void _RESERVEDAppleSMCFamily8() override {}
++  void _RESERVEDAppleSMCFamily9() override {}
++  IOReturn smcReadKeyWithSMCAfterPanic(uint32_t key, uint8_t, uint64_t size, void *buf) override
++  {
++    return smcReadKey(key, size, buf);
++  }
++  IOReturn smcWriteKeyWithSMCAfterPanic(uint32_t, uint8_t, uint64_t, void *) override { return kIOReturnNotWritable; }
++  IOReturn smcGetKeyInfoAfterPanic(uint32_t key, SMCKeyInfoData *info) override { return smcGetKeyInfo(key, info); }
++  IOReturn _sendNotify(uint8_t, uint8_t, uint8_t, uint8_t) override { return kIOReturnUnsupported; }
++  IOReturn _sendNotifyDirect(uint8_t, uint8_t, uint8_t, uint8_t) override { return kIOReturnUnsupported; }
++  IOReturn _initKeyEndpoint() override { return kIOReturnSuccess; }
++  IOReturn smcInitKeyInterface() override { return kIOReturnSuccess; }
++};
++
++OSDefineMetaClassAndStructors(XnuSMC, AppleSMC)
++
++
++bool XnuSMC::init(OSDictionary *dictionary)
++{
++  // IOService's, not AppleSMC's: AppleSMC's state is for the coprocessor and stays untouched
++  return IOService::init(dictionary);
++}
++
++bool XnuSMC::addKey(const char (&name)[5], uint32_t type, uint8_t size, uint8_t attr, Source source, uint8_t sensor,
++                    bool milli)
++{
++  if (fKeyCount == kKeysMax) {
++    IOLog("XnuSMC: more than %u keys: %s left out\n", kKeysMax, name);
++    return false;
++  }
++  fKeys[fKeyCount++] = Key{fourcc(name), type, size, attr, source, sensor, milli};
++  return true;
++}
++
++// pattern: four characters with one '%' for the digit n (0-9)
++void XnuSMC::addKeyIndexed(const char *pattern, unsigned n, uint32_t type, uint8_t size, Source source, uint8_t sensor,
++                           bool milli)
++{
++  char name[5];
++  for (int i = 0; i < 4; i++)
++    name[i] = pattern[i] == '%' ? (char)('0' + n) : pattern[i];
++  name[4] = 0;
++  if (n > 9) {
++    IOLog("XnuSMC: no key %s for index %u: left out\n", pattern, n);
++    return;
++  }
++  addKey(*reinterpret_cast<const char(*)[5]>(name), type, size, kAttrRead, source, sensor, milli);
++}
++
++static bool startsWith(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
++
++static bool contains(const char *s, const char *part)
++{
++  for (; *s; s++)
++    if (startsWith(s, part))
++      return true;
++  return false;
++}
++
++bool XnuSMC::start(IOService *provider)
++{
++  // IOService's start, not AppleSMC's, which would look for the coprocessor
++  if (!IOService::start(provider))
++    return false;
++  fLock = IOLockAlloc();
++  fOpeners = OSSet::withCapacity(4);
++  if (!fLock || !fOpeners)
++    return false;
++  long rs = linux64_sensors_read(&fHost);
++  if (rs != 0) {
++    IOLog("XnuSMC: the host's sensors cannot be read (%ld): none behind the keys\n", rs);
++    fHost.count = 0;
++  }
++  long rp = linux64_power_read(&fPower);
++  if (rp != 0) {
++    IOLog("XnuSMC: the host's battery and adapter cannot be read (%ld): none behind the keys\n", rp);
++    fPower = {};
++  }
++  absolutetime_to_nanoseconds(mach_absolute_time(), &fReadNs);
++
++  addKey("#KEY", kUi32, 4, kAttrRead, Source::KeyCount);
++  unsigned fans = 0, zones = 0, disks = 0, wifi = 0;
++  for (unsigned i = 0; i < fHost.count && i < kSensorsMax; i++)
++    fans += fHost.s[i].kind == kSensorFan;
++  if (fans)
++    addKey("FNum", kUi8, 1, kAttrRead, Source::FanCount);
++  fans = 0;
++  for (unsigned i = 0; i < fHost.count && i < kSensorsMax; i++) {
++    HostSensor &h = fHost.s[i];
++    h.name[sizeof(h.name) - 1] = 0;
++    if (h.kind == kSensorFan) {
++      addKeyIndexed("F%Ac", fans, kFlt, 4, Source::Sensor, (uint8_t)i, false);
++      addKeyIndexed("F%Md", fans, kUi8, 1, Source::FanMode, 0, false);
++      fans++;
++    } else if (h.kind == kSensorTemp && !strcmp(h.name, "spbm PTJK")) {
++      addKey("TC0C", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorTemp && !strcmp(h.name, "spbm PGPU")) {
++      addKey("Tg05", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorPower && !strcmp(h.name, "spbm EPL1")) {
++      addKey("PCPC", kFlt, 4, kAttrReadFunc, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorPower && !strcmp(h.name, "spbm ESP1")) {
++      addKey("PSTR", kFlt, 4, kAttrReadFunc, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorTemp && startsWith(h.name, "acpitz ")) {
++      addKeyIndexed("TZ%C", zones++, kFlt, 4, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorTemp && startsWith(h.name, "nvme ")) {
++      addKeyIndexed("TH%A", disks++, kFlt, 4, Source::Sensor, (uint8_t)i, true);
++    } else if (h.kind == kSensorTemp && !wifi && (contains(h.name, "_phy") || startsWith(h.name, "iwlwifi"))) {
++      addKey("TW0P", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
++      wifi++;
++    } else if (h.kind == kSensorTemp || h.kind == kSensorPower) {
++      IOLog("XnuSMC: host sensor %u (%s): no SMC key of that meaning, left out\n", i, h.name);
++    }
++  }
++  if (fPower.flags & kPowerPresent) {
++    addKey("PPBR", kFlt, 4, kAttrReadFunc, Source::BatteryPower);
++    if (fPower.temp_deci_c != kSensorNone)
++      addKey("TB1T", kFlt, 4, kAttrRead, Source::BatteryTemp);
++  }
++  // the keys are fixed here, and an adapter can be plugged in later: a host with a battery has the key, 0 V off AC
++  if ((fPower.flags & kPowerPresent) || fPower.adapter_mv)
++    addKey("VD0R", kFlt, 4, kAttrReadFunc, Source::AdapterVolts);
++
++  registerService();
++  IOLog("XnuSMC: %u keys (%u fans, %u thermal zones, %u disks, %u Wi-Fi)\n", fKeyCount, fans, zones, disks, wifi);
++  return true;
++}
++
++void XnuSMC::stop(IOService *provider) { IOService::stop(provider); }
++
++void XnuSMC::free()
++{
++  if (fLock)
++    IOLockFree(fLock);
++  OSSafeReleaseNULL(fOpeners);
++  // IOService's free, as the instance was IOService's init's
++  IOService::free();
++}
++
++void XnuSMC::refreshLocked()
++{
++  uint64_t now;
++  absolutetime_to_nanoseconds(mach_absolute_time(), &now);
++  if (now - fReadNs < kRefreshNs)
++    return;
++  fReadNs = now;
++  HostSensors s;
++  long r = linux64_sensors_read(&s);
++  if (r != 0) {
++    IOLog("XnuSMC: the host's sensors cannot be read (%ld)\n", r);
++    for (unsigned i = 0; i < kSensorsMax; i++)
++      fHost.s[i].value = kSensorNone;
++  } else {
++    for (unsigned i = 0; i < fHost.count && i < s.count; i++)
++      fHost.s[i].value = s.s[i].value;
++  }
++  HostPower p;
++  r = linux64_power_read(&p);
++  if (r != 0) {
++    IOLog("XnuSMC: the host's battery and adapter cannot be read (%ld)\n", r);
++    fPower.flags = 0;
++  } else {
++    fPower = p;
++  }
++}
++
++const Key *XnuSMC::find(uint32_t key) const
++{
++  for (unsigned i = 0; i < fKeyCount; i++)
++    if (fKeys[i].key == key)
++      return &fKeys[i];
++  return nullptr;
++}
++
++// k's current value, in the SMC's byte order, into out (k.size bytes): false while the host has no reading
++bool XnuSMC::value(const Key &k, uint8_t *out)
++{
++  float f = 0;
++  switch (k.source) {
++  case Source::KeyCount:
++    OSWriteBigInt32(out, 0, fKeyCount);
++    return true;
++  case Source::FanCount: {
++    unsigned n = 0;
++    for (unsigned i = 0; i < fKeyCount; i++)
++      n += fKeys[i].source == Source::Sensor && fKeys[i].type == kFlt && (fKeys[i].key >> 24) == 'F';
++    out[0] = (uint8_t)n;
++    return true;
++  }
++  case Source::FanMode:
++    out[0] = 0;
++    return true;
++  case Source::Sensor: {
++    int32_t v = fHost.s[k.sensor].value;
++    if (v == kSensorNone)
++      return false;
++    f = k.milli ? (float)v / 1000.0f : (float)v;
++    break;
++  }
++  case Source::BatteryPower: {
++    if (!(fPower.flags & kPowerPresent))
++      return false;
++    int32_t ma = fPower.amperage_ma < 0 ? -fPower.amperage_ma : fPower.amperage_ma;
++    f = (float)fPower.voltage_mv * (float)ma / 1e6f;
++    break;
++  }
++  case Source::BatteryTemp:
++    if (!(fPower.flags & kPowerPresent) || fPower.temp_deci_c == kSensorNone)
++      return false;
++    f = (float)fPower.temp_deci_c / 10.0f;
++    break;
++  case Source::AdapterVolts:
++    f = (fPower.flags & kPowerACOnline) ? (float)fPower.adapter_mv / 1000.0f : 0.0f;
++    break;
++  }
++  uint32_t bits;
++  memcpy(&bits, &f, 4);
++  OSWriteLittleInt32(out, 0, bits);
++  return true;
++}
++
++void XnuSMC::handle(const SMCParamStruct &in, SMCParamStruct *out)
++{
++  bzero(out, sizeof(*out));
++  out->key = in.key;
++  IOLockLock(fLock);
++  switch (in.data8) {
++  case kSMCReadKey: {
++    const Key *k = find(in.key);
++    if (!k) {
++      out->result = kSMCKeyNotFound;
++      break;
++    }
++    refreshLocked();
++    uint8_t buf[4] = {};
++    if (!value(*k, buf)) {
++      out->result = kSMCKeyNotFound;	// the host has no reading now
++      break;
++    }
++    memcpy(out->bytes, buf, k->size);
++    out->keyInfo.dataSize = k->size;
++    out->keyInfo.dataType = k->type;
++    out->keyInfo.dataAttributes = k->attr;
++    out->result = kSMCSuccess;
++    break;
++  }
++  case kSMCWriteKey:
++    out->result = find(in.key) ? kSMCKeyNotWritable : kSMCKeyNotFound;
++    break;
++  case kSMCGetKeyFromIndex:
++    if (in.data32 < fKeyCount) {
++      out->key = fKeys[in.data32].key;
++      out->result = kSMCSuccess;
++    } else {
++      out->result = kSMCKeyIndexRangeError;
++    }
++    break;
++  case kSMCGetKeyInfo: {
++    const Key *k = find(in.key);
++    if (!k) {
++      out->result = kSMCKeyNotFound;
++      break;
++    }
++    out->keyInfo.dataSize = k->size;
++    out->keyInfo.dataType = k->type;
++    out->keyInfo.dataAttributes = k->attr;
++    out->result = kSMCSuccess;
++    break;
++  }
++  default:
++    out->result = kSMCKeyNotFound;
++    break;
++  }
++  IOLockUnlock(fLock);
++}
++
++IOReturn XnuSMC::smcReadKey(uint32_t key, uint64_t size, void *buf)
++{
++  if (!buf)
++    return kIOReturnBadArgument;
++  IOLockLock(fLock);
++  const Key *k = find(key);
++  IOReturn ret = kIOReturnNotFound;
++  uint8_t v[4] = {};
++  if (k && size != k->size) {
++    ret = kIOReturnBadArgument;
++  } else if (k) {
++    refreshLocked();
++    if (value(*k, v)) {
++      memcpy(buf, v, k->size);
++      ret = kIOReturnSuccess;
++    }
++  }
++  IOLockUnlock(fLock);
++  return ret;
++}
++
++IOReturn XnuSMC::smcReadKeyHostEndian(uint32_t key, uint64_t size, void *buf)
++{
++  IOReturn ret = smcReadKey(key, size, buf);
++  const Key *k = ret == kIOReturnSuccess ? find(key) : nullptr;
++  if (k && k->type == kUi32)
++    *(uint32_t *)buf = OSSwapBigToHostInt32(*(uint32_t *)buf);
++  return ret;
++}
++
++IOReturn XnuSMC::smcGetKeyCount(uint32_t *count)
++{
++  if (!count)
++    return kIOReturnBadArgument;
++  *count = fKeyCount;
++  return kIOReturnSuccess;
++}
++
++IOReturn XnuSMC::smcGetKeyFromIndex(uint32_t index, uint32_t *key)
++{
++  if (!key)
++    return kIOReturnBadArgument;
++  if (index >= fKeyCount)
++    return kIOReturnNotFound;
++  *key = fKeys[index].key;
++  return kIOReturnSuccess;
++}
++
++IOReturn XnuSMC::smcGetKeyInfo(uint32_t key, SMCKeyInfoData *info)
++{
++  if (!info)
++    return kIOReturnBadArgument;
++  const Key *k = find(key);
++  if (!k)
++    return kIOReturnNotFound;
++  info->dataSize = k->size;
++  info->dataType = k->type;
++  info->dataAttributes = k->attr;
++  return kIOReturnSuccess;
++}
++
++extern "C" {
++kern_return_t native_kext_start(kmod_info_t *, void *) { return KERN_SUCCESS; }
++kern_return_t native_kext_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
++}
+diff --git a/kexts/XnuSMC/XnuSMC.json b/kexts/XnuSMC/XnuSMC.json
+new file mode 100644
+index 0000000..9413c6b
+--- /dev/null
++++ b/kexts/XnuSMC/XnuSMC.json
+@@ -0,0 +1,33 @@
++{
++  "name": "XnuSMC",
++  "bundle": "org.xnulinux.driver.XnuSMC",
++  "version": "1.0.0",
++  "objects": "out/x12377/native-kexts/XnuSMC/objects.json",
++  "start": "_native_kext_start",
++  "stop": "_native_kext_stop",
++  "libraries": {
++    "com.apple.driver.AppleSMC": "1.0.0",
++    "com.apple.kpi.iokit": "18.0.0",
++    "com.apple.kpi.libkern": "18.0.0",
++    "com.apple.kpi.mach": "18.0.0"
++  },
++  "personalities": {
++    "XnuSMC": {
++      "CFBundleIdentifier": "org.xnulinux.driver.XnuSMC",
++      "IOClass": "XnuSMC",
++      "IOProviderClass": "IOResources",
++      "IOResourceMatch": "IOKit",
++      "IOMatchCategory": "XnuSMC",
++      "IOUserClientClass": "AppleSMCClient"
++    }
++  },
++  "vtable": {
++    "class": "XnuSMC",
++    "base": "AppleSMC",
++    "base_kext": "com.apple.driver.AppleSMC",
++    "slots": 311,
++    "ignore_slots": [
++      16
++    ]
++  }
++}
+diff --git a/scripts/kclink/kclink.py b/scripts/kclink/kclink.py
+index e83c68f..85adcb0 100755
+--- a/scripts/kclink/kclink.py
++++ b/scripts/kclink/kclink.py
+@@ -413,11 +413,14 @@ def main():
+             return a, (end - a - 16) // 8
+         fail(f'{spec["bundle"]}: vtable base kext {vt["base_kext"]} not kept')
+ 
+-    def slot(vtable, j):
++    def slot_fixup(vtable, j):
+         a, n = vtable
+         if not 0 <= j < n:
+             return None
+-        f = fixups.get(a + 16 + 8 * j - hdr)
++        return fixups.get(a + 16 + 8 * j - hdr)
++
++    def slot(vtable, j):
++        f = slot_fixup(vtable, j)
+         return f.target if f else None
+ 
+     natives = {}
+@@ -447,6 +450,13 @@ def main():
+                     continue
+                 f = r['fixups'].get(nvt + 16 + 8 * j)
+                 t = f.target if f else None
++                # a slot's pointer is signed by the mangled name of the method that first declared it: an override
++                # whose declaration is spelled differently from the superclass's fails authentication when called.
++                # Reported, not refused: XnuDisplay's 26.5-derived header has such slots that nothing calls.
++                bf = slot_fixup(bvt, j)
++                if f and bf and (f.key, f.div) != (bf.key, bf.div):
++                    print(f'vtable check {vt["class"]} slot {j}: signed key {f.key} diversity {f.div:#x}, '
++                          f'{vt["base"]}\'s key {bf.key} diversity {bf.div:#x}')
+                 if t is not None and any(a <= t < b for a, b in own):
+                     continue
+                 if t != slot(bvt, j):
+diff --git a/scripts/mk-macvm-disk.sh b/scripts/mk-macvm-disk.sh
+index 55eab6f..40efcd0 100755
+--- a/scripts/mk-macvm-disk.sh
++++ b/scripts/mk-macvm-disk.sh
+@@ -73,7 +73,9 @@ AUDIO=${AUDIO:-$PWD/tools/hosted/xnu-audio/dist}
+ AUDIO_DAEMONS="com.apple.audiomxd com.apple.audio.coreaudiod"
+ ENABLE=""
+ if [ -d "$AUDIO/XnuAudio.driver" ]; then ENABLE=$AUDIO_DAEMONS; AUDIO_DAEMONS=""; fi
+-DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS com.apple.PerfPowerServices
++# PerfPowerServices runs since XnuSMC answers through AppleSMCClient (its sandbox refused XnuSMCClient, and its
++# PLSMCMetricsAgent spun on the failed open); its Extended part stays off, untried
++DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS
+  com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
+  com.apple.MobileSoftwareUpdate.CleanupPreparePathService ${DISABLE:-}"
+ # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index e499ad7..3951ec0 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -641,6 +641,7 @@ static inline void acct_add(int c, unsigned long call, u64_t ticks)
+ _Static_assert(sizeof(struct fki_utcb_regs) == 36 * sizeof(fki_u64), "fki_utcb_regs size");
+ _Static_assert(FKI_SENSORS_MAX == LINUX64_SENSORS_MAX && FKI_SENSOR_TEMP == LINUX64_SENSOR_TEMP &&
+ 	       FKI_SENSOR_VOLTAGE == LINUX64_SENSOR_VOLTAGE && FKI_SENSOR_CURRENT == LINUX64_SENSOR_CURRENT &&
++	       FKI_SENSOR_FAN == LINUX64_SENSOR_FAN && FKI_SENSOR_POWER == LINUX64_SENSOR_POWER &&
+ 	       sizeof(((struct fki_sensor *)0)->name) == sizeof(((struct linux64_sensor *)0)->name), "host sensors");
+ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, sp) - __builtin_offsetof(struct linux64_utcb_req, x) ==
+ 	       __builtin_offsetof(struct fki_utcb_regs, sp), "utcb_req sp offset");
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index 6a132ef..bee07c1 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -68,7 +68,7 @@ enum linux64_call {
+ 	LINUX64_CALL_DISK_POLL      = 832,	/* a1 = struct linux64_disk_poll_req: drain async disk completions */
+ 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
+ 	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
+-	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents */
++	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents, fans, SoC power */
+ 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
+ 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
+@@ -316,6 +316,8 @@ struct linux64_power_info {
+ #define LINUX64_SENSOR_TEMP     1	/* value in millidegrees Celsius */
+ #define LINUX64_SENSOR_VOLTAGE  2	/* value in millivolts */
+ #define LINUX64_SENSOR_CURRENT  3	/* value in milliamperes */
++#define LINUX64_SENSOR_FAN      4	/* value in revolutions per minute */
++#define LINUX64_SENSOR_POWER    5	/* value in milliwatts */
+ #define LINUX64_SENSOR_NONE     (-2147483647 - 1)	/* value while the sensor cannot be read */
+ #define LINUX64_SENSORS_MAX     24
+ 

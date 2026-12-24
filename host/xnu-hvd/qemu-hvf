@@ -1,0 +1,4 @@
+#!/bin/sh
+# qemu-system-aarch64 with -accel hvf in the hosted macOS, on the Linux host's KVM (hvd). The arguments are QEMU's.
+export DYLD_INSERT_LIBRARIES="${HVKVM_LIB:-$HOME/.local/lib/hvkvm/libhvkvm.dylib}"
+exec "${QEMU:-/opt/homebrew/bin/qemu-system-aarch64}" -accel hvf -M virt -cpu host "$@"

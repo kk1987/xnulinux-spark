@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 16 Dec 2026 10:33:12 -0800
+Subject: [PATCH 4/7] Add a runtime device filter to the server
+
+ServerOptions.DeviceFilter is asked about every selected device on each
+reconcile, and ServerService.Reconcile re-evaluates the exports after
+its answers change. A device the filter drops is revoked from its
+importer and given back to its host driver, as when it stops matching.
+This lets a caller pass devices through on demand without restarting
+the server, which would drop every other import. Linux only for now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7UBUjktC46B1wWNxzb
+---
+ host_linux.go |  8 ++++++++
+ options.go    | 12 +++++++++---
+ server.go     | 20 ++++++++++++++++++--
+ 3 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/host_linux.go b/host_linux.go
+index 03190f0..eef0ee4 100644
+--- a/host_linux.go
++++ b/host_linux.go
+@@ -105,6 +105,7 @@ func newLinuxExportIdentity(descriptor sysfsDevice) linuxExportIdentity {
+ type linuxExportHost struct {
+ 	logger  logger.ContextLogger
+ 	matches []DeviceMatch
++	filter  func(DeviceKey) bool
+ 
+ 	runCtx    context.Context
+ 	runCancel context.CancelFunc
+@@ -131,6 +132,10 @@ func newLinuxExportHost(ctx context.Context, logger logger.ContextLogger, matche
+ 	}
+ }
+ 
++func (h *linuxExportHost) setDeviceFilter(filter func(DeviceKey) bool) {
++	h.filter = filter
++}
++
+ func (h *linuxExportHost) Start() error {
+ 	return ensureKernelPath(sysUsbipHostDriver, "usbip-host", "usbip-host driver")
+ }
+@@ -289,6 +294,9 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
+ 			}
+ 			continue
+ 		}
++		if h.filter != nil && !h.filter(keys[idx]) {
++			continue
++		}
+ 		desired[devices[idx].BusID] = devices[idx]
+ 	}
+ 
+diff --git a/options.go b/options.go
+index 8afe234..92367a7 100644
+--- a/options.go
++++ b/options.go
+@@ -23,9 +23,15 @@ func (m DeviceMatch) IsZero() bool {
+ }
+ 
+ type ServerOptions struct {
+-	Logger        logger.ContextLogger
+-	Devices       []DeviceMatch
+-	AllDevices    bool
++	Logger     logger.ContextLogger
++	Devices    []DeviceMatch
++	AllDevices bool
++	// DeviceFilter, if set, is asked about every device the matches (or
++	// AllDevices) select, hubs excluded, on every reconcile; a device is
++	// exported only while it returns true. It runs with the service's
++	// reconcile lock held: it must not call back into the service. Call
++	// ServerService.Reconcile after its answers change. Linux only.
++	DeviceFilter  func(DeviceKey) bool
+ 	Listen        ListenFunc
+ 	ListenAddress M.Socksaddr
+ }
+diff --git a/server.go b/server.go
+index b1fbf4d..7f0e726 100644
+--- a/server.go
++++ b/server.go
+@@ -43,7 +43,7 @@ type ServerListener struct {
+ }
+ 
+ func NewServerService(ctx context.Context, options ServerOptions) (*ServerService, error) {
+-	if len(options.Devices) == 0 && !options.AllDevices {
++	if len(options.Devices) == 0 && !options.AllDevices && options.DeviceFilter == nil {
+ 		return nil, E.New("devices: at least one match is required")
+ 	}
+ 	for i, deviceMatch := range options.Devices {
+@@ -56,7 +56,7 @@ func NewServerService(ctx context.Context, options ServerOptions) (*ServerServic
+ 		serviceLogger = logger.NOP()
+ 	}
+ 	matches := options.Devices
+-	if options.AllDevices {
++	if options.AllDevices || len(matches) == 0 {
+ 		matches = nil
+ 	}
+ 	ctx, cancel := context.WithCancel(ctx)
+@@ -65,6 +65,15 @@ func NewServerService(ctx context.Context, options ServerOptions) (*ServerServic
+ 		cancel()
+ 		return nil, err
+ 	}
++	if options.DeviceFilter != nil {
++		filtered, ok := host.(interface{ setDeviceFilter(func(DeviceKey) bool) })
++		if !ok {
++			cancel()
++			_ = host.Close()
++			return nil, E.New("device filter: not supported on this platform")
++		}
++		filtered.setDeviceFilter(options.DeviceFilter)
++	}
+ 	return newServerServiceWithHost(ctx, cancel, serviceLogger, options, host), nil
+ }
+ 
+@@ -312,6 +321,13 @@ func (s *ServerService) finishImport(reservation *importReservation, opened bool
+ 	s.reconcileAccess.Unlock()
+ }
+ 
++// Reconcile re-evaluates which devices are exported, e.g. after the answers
++// of ServerOptions.DeviceFilter changed. Devices no longer selected are
++// taken from their importers and given back to their host drivers.
++func (s *ServerService) Reconcile() error {
++	return s.reconcileAndBroadcast(true)
++}
++
+ func (s *ServerService) reconcileAndBroadcast(notify bool) error {
+ 	s.reconcileAccess.Lock()
+ 	defer s.reconcileAccess.Unlock()

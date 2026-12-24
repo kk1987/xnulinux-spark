@@ -1,0 +1,63 @@
+#!/bin/bash
+# Set a macOS user's login password inside the xnulinux guest.
+#
+# passwd, dscl -passwd and sysadminctl all fail there ("DS error:
+# eDSOperationFailed"): opendirectoryd tries to add the system's first
+# Secure Enclave credential on every password change, and the guest has
+# no SEP. This writes the user's ShadowHashData (SALTED-SHA512-PBKDF2)
+# directly over SSH as root and restarts opendirectoryd.
+#
+# If the user is the auto-login user, /etc/kcpassword is rewritten too
+# (otherwise auto-login keeps trying the old password and stops at the
+# login window). The login keychain keeps the old password; macOS asks to
+# update it at the next GUI login. The SRP verifier is dropped (only Apple's own
+# Screen Sharing auth uses it; classic VNC auth does not).
+#
+# usage: mac-passwd USER   (MAC_GUI_HOST overrides the host)
+set -euo pipefail
+
+USER_NAME=${1:?usage: mac-passwd USER}
+HOST=${MAC_GUI_HOST:-192.168.77.77}
+
+read -rsp "New password for $USER_NAME@$HOST: " p1; echo
+read -rsp "Again: " p2; echo
+[[ "$p1" == "$p2" ]] || { echo "Passwords differ" >&2; exit 1; }
+[[ -n "$p1" ]] || { echo "Empty password" >&2; exit 1; }
+
+# The password goes over stdin, never on a command line.
+printf '%s' "$p1" | ssh "root@$HOST" /usr/bin/python3 -I -c "'
+import hashlib, os, plistlib, shutil, subprocess, sys, time
+user = \"$USER_NAME\"
+pw = sys.stdin.buffer.read()
+path = \"/var/db/dslocal/nodes/Default/users/%s.plist\" % user
+rec = plistlib.load(open(path, \"rb\"))
+shutil.copy2(path, \"/var/root/%s.plist.%s\" % (user, time.strftime(\"%Y%m%d-%H%M%S\")))
+salt = os.urandom(32)
+it = 100000
+ent = hashlib.pbkdf2_hmac(\"sha512\", pw, salt, it, 128)
+shadow = {\"SALTED-SHA512-PBKDF2\": {\"entropy\": ent, \"salt\": salt, \"iterations\": it}}
+rec[\"ShadowHashData\"] = [plistlib.dumps(shadow, fmt=plistlib.FMT_BINARY)]
+rec[\"authentication_authority\"] = [
+    a for a in rec.get(\"authentication_authority\", []) if \"ShadowHash\" not in a
+] + [\";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>\"]
+with open(path, \"wb\") as f:
+    plistlib.dump(rec, f, fmt=plistlib.FMT_BINARY)
+subprocess.run([\"killall\", \"opendirectoryd\"], check=False)
+auto = subprocess.run([\"defaults\", \"read\", \"/Library/Preferences/com.apple.loginwindow\", \"autoLoginUser\"],
+                      capture_output=True, text=True).stdout.strip()
+if auto == user:
+    key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
+    d = pw + bytes(1); d += bytes(-len(d) % 12)
+    fd = os.open(\"/etc/kcpassword\", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, bytes(b ^ key[i % len(key)] for i, b in enumerate(d))); os.close(fd)
+    print(\"auto-login password updated\")
+'"
+
+sleep 2
+# Verify with the new password (over stdin again).
+if printf '%s\n' "$p1" | ssh "root@$HOST" "IFS= read -r pw; dscl . -authonly $USER_NAME \"\$pw\""; then
+    echo "Password for $USER_NAME changed."
+else
+    echo "Verification failed; backup of the old record is in /var/root on the guest." >&2
+    exit 1
+fi

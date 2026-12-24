@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 02:01:44 -0800
+Subject: [PATCH 42/57] fix(xnu-patches,xnu-ko): a Mac's VM options, room for
+ the compressor
+
+0046: MASTER.arm64.bcm2837 had the iPhone's VM_BASE, with jetsam and the
+freezer and without encrypted swap, which kills under memory pressure
+where a Mac swaps.
+
+0047: zones, compressor and kmem ranges share one fixed window of kernel
+addresses. With 6 GiB the compressor's segments ran out before its swap
+threshold on a guest with 12 GiB of RAM, no swap file was made and the
+guest stalled. Zones get 16 GiB instead of 24, the compressor 14, and
+there are Apple's 100 swap files again: the port's 5 were for the
+freezer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ xnu-ko/test/test.c                            |  2 +-
+ xnu-ko/xnu_main.c                             |  8 ++--
+ .../0046-linux64-macos-vm-options.patch       | 36 +++++++++++++++
+ ...7-linux64-zone-va-for-the-compressor.patch | 46 +++++++++++++++++++
+ 4 files changed, 88 insertions(+), 4 deletions(-)
+ create mode 100644 xnu-patches/0046-linux64-macos-vm-options.patch
+ create mode 100644 xnu-patches/0047-linux64-zone-va-for-the-compressor.patch
+
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 2dd898a..f364492 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -798,7 +798,7 @@ static int boot_data(uint64_t image_end)
+ 		arg(line, "debug", "0x8");
+ 		arg(line, "linux64_vm16k", want.vm16k ? "1" : 0);	/* arm_init: 16 KB VM pages */
+ 		if (xr_bootarg(line, "vm_compression_limit", err, sizeof(err)))	/* in VM pages */
+-			CK(strtoull(err, 0, 10) * (want.vm16k ? 16384 : 4096) == 6ULL << 30, "vm_compression_limit=%s is not 6 GB of %d KB pages", err,
++			CK(strtoull(err, 0, 10) * (want.vm16k ? 16384 : 4096) == 14ULL << 30, "vm_compression_limit=%s is not 14 GB of %d KB pages", err,
+ 			    want.vm16k ? 16 : 4);
+ 		else CK(0, "the command line has no vm_compression_limit");
+ 		arg(line, "rd", want.md0 ? "md0" : 0);			/* IOFindBSDRoot */
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 772ddb0..e6414cc 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -371,10 +371,12 @@ module_param(region_info, charp, 0444);
+ static unsigned long ecid;
+ module_param(ecid, ulong, 0444);
+ 
+-/* the compressor's limit is in VM pages: 6 GB either way */
++/* The compressor's limit is in VM pages, 14 GiB either way: its kernel VA, in the fixed window it shares with zones
++ * (16 GiB, xnu-patches/0047) and the kmem ranges. With 6 GiB (about 79,000 segments) 12 GiB of RAM ran the compressor
++ * out before its swap threshold, and the guest stalled instead of swapping. */
+ static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
+-static const char *cmdline_4k = " vm_compression_limit=1572864";
+-static const char *cmdline_16k = " vm_compression_limit=393216 linux64_vm16k=1";
++static const char *cmdline_4k = " vm_compression_limit=3670016";
++static const char *cmdline_16k = " vm_compression_limit=917504 linux64_vm16k=1";
+ /* vm16k=1 (the default): XNU's VM pages are 16 KB, as on a Mac, over the host's 4 KB translation granule (XNU's
+  * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages */
+ static int vm16k = 1;
+diff --git a/xnu-patches/0046-linux64-macos-vm-options.patch b/xnu-patches/0046-linux64-macos-vm-options.patch
+new file mode 100644
+index 0000000..d1e0dac
+--- /dev/null
++++ b/xnu-patches/0046-linux64-macos-vm-options.patch
+@@ -0,0 +1,36 @@
++From: xnulinux
++Subject: [PATCH] linux64: the VM options of a Mac
++
++MASTER.arm64.bcm2837 began as MASTER.arm64.iPhoneOS and kept its
++VM_BASE: jetsam, freeze, vps_dynamic_prio, phantom_cache,
++config_secluded_memory, config_cs_validation_bitmap and
++config_map_ranges, and no encrypted_swap. On the hosted Mac that means
++iOS memory policy: under pressure memorystatus kills processes where
++a Mac would swap; CONFIG_FREEZE adds the freezer's swap budget to the
++compressor's kernel VA reservation; and swap, when there is any, is
++not encrypted although vm.swapusage says "(encrypted)".
++
++Take VM_BASE from MASTER.arm64.MacOSX. encrypted_swap uses per-boot
++keys through corecrypto's AES-XTS, with no SEP. The DroidVM stub for
++compressor_is_thrashing is read only under CONFIG_JETSAM now (as in
++the OnePlus Pad 2 Pro port's config-adopt-macos-vm-options patch).
++
++--- a/config/MASTER.arm64.bcm2837
+++++ b/config/MASTER.arm64.bcm2837
++@@ -90,3 +90,3 @@
++ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
++-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
+++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
++ #  VM_RELEASE =     [ VM_BASE ]
++--- a/osfmk/vm/vm_compressor.c
+++++ b/osfmk/vm/vm_compressor.c
++@@ -2860,7 +2860,9 @@
++ 	/*
++ 	 * Thrashing detection disabled.
++ 	 */
+++#if CONFIG_JETSAM
++ 	bool compressor_is_thrashing = false; /* port: still read after the label below */
+++#endif /* CONFIG_JETSAM */
++ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
++ 
++ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();
+diff --git a/xnu-patches/0047-linux64-zone-va-for-the-compressor.patch b/xnu-patches/0047-linux64-zone-va-for-the-compressor.patch
+new file mode 100644
+index 0000000..2190ea5
+--- /dev/null
++++ b/xnu-patches/0047-linux64-zone-va-for-the-compressor.patch
+@@ -0,0 +1,46 @@
++From: xnulinux
++Subject: [PATCH] linux64: 16 GiB of kernel VA for zones, the rest for the compressor
++
++All of the hosted kernel's submaps share one fixed kernel VA window of
++about 54 GiB (the physical aperture is outside it). Zones took 24 GiB
++(ZONE_MAP_VA_SIZE off the Mac) for a zone map whose capacity is at most
++8 GiB (ZONE_MAP_MAX; 4.5 GiB with 12 GiB of RAM, 0.4 GiB in use), and
++the compressor got 6 GiB (xnu.ko's vm_compression_limit): about 79,000
++64 KiB segments, which a guest with 12 GiB of RAM filled with
++incompressible data before the compressor's swap threshold (non-
++compressed memory under 40 %) was reached. The compressor ran out, no
++swap file was ever made, and the guest stalled.
++
++16 GiB of zone VA still gives the zone map more than three times its
++capacity; xnu.ko gives the 8 GiB to the compressor (14 GiB). The kmem
++ranges, which take what is left, keep their size.
++
++Swap files: Apple's 100 again, not the port's 5 (5 GiB of swap, used
++up by the first test). The port lowered it because CONFIG_FREEZE
++reserves compressor VA for every swap file; without the freezer
++(0046) nothing does.
++
++--- a/osfmk/kern/zalloc.c
+++++ b/osfmk/kern/zalloc.c
++@@ -172,7 +172,9 @@
++ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
++ #else
++ #define ZONE_MAP_MAX            (8ULL << 30)
++-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
+++/* linux64: 16 GiB, not 24: the zone map's capacity is at most 8 GiB (ZONE_MAP_MAX, 4.5 GiB with 12 GiB of RAM), and
+++ * the fixed kernel VA window has no other room for a compressor that can hold more than RAM */
+++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++ #endif
++ 
++ __enum_closed_decl(zm_len_t, uint16_t, {
++--- a/osfmk/vm/vm_compressor_backing_store.c
+++++ b/osfmk/vm/vm_compressor_backing_store.c
++@@ -172,7 +172,7 @@
++ 
++ #else /* !XNU_TARGET_OS_OSX */
++ 
++-#define VM_MAX_SWAP_FILE_NUM            5 /* port: 100 swap files reserve ~150 GB of kernel VA for the compressor, more than this 4 KiB-page layout has */
+++#define VM_MAX_SWAP_FILE_NUM            100 /* linux64: Apple's again; only CONFIG_FREEZE reserved compressor VA per swap file */
++ /* port: the macOS-target code at vm_swap_init() still scales by these; values as the !XNU_TARGET_OS_OSX branch gives a non-large-memory device */
++ #define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
++ #define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)

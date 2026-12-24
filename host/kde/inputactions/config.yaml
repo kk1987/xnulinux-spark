@@ -1,0 +1,50 @@
+# InputActions (KWin plugin, package n1x/xnulinux-gui/inputactions-kwin), linked to ~/.config/inputactions/config.yaml.
+# It reloads this file on change. Its input filter runs before KWin's gesture shortcuts, and a gesture one of these
+# triggers takes is not seen by KWin; a gesture none takes goes on to KWin unchanged (four-finger Overview stays
+# live-tracking outside macOS).
+#
+# Four fingers in the hosted macOS (xnu-sdl-viewer) are the Mac's own: up Mission Control, down App Exposé, left and
+# right to the next / previous Space. mac-key writes Ctrl+<arrow> to the guest's input.
+# Three fingers, everywhere, are what four fingers are in Plasma: left/right switch desktops (KWin's own binding),
+# up Overview, down Grid View (bound here; KWin's three-finger up/down only switch desktop rows).
+touchpad:
+  gestures:
+    - type: swipe
+      fingers: 4
+      direction: up
+      conditions: $window_class == xnu-sdl-viewer
+      actions:
+        - command: mac-key up
+
+    - type: swipe
+      fingers: 4
+      direction: down
+      conditions: $window_class == xnu-sdl-viewer
+      actions:
+        - command: mac-key down
+
+    - type: swipe
+      fingers: 4
+      direction: left
+      conditions: $window_class == xnu-sdl-viewer
+      actions:
+        - command: mac-key right
+
+    - type: swipe
+      fingers: 4
+      direction: right
+      conditions: $window_class == xnu-sdl-viewer
+      actions:
+        - command: mac-key left
+
+    - type: swipe
+      fingers: 3
+      direction: up
+      actions:
+        - plasma_shortcut: kwin,Overview
+
+    - type: swipe
+      fingers: 3
+      direction: down
+      actions:
+        - plasma_shortcut: kwin,Grid View

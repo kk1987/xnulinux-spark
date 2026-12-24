@@ -1,0 +1,8 @@
+# The hosted macOS (192.168.77.77) mounts 192.168.77.1:/home/xnulinux-shares. The directories in it are bind mounts
+# (/etc/fstab) of the ones to share, all on the same filesystem (and btrfs subvolume) as /home/xnulinux-shares: with
+# crossmnt and no exports of their own, the guest sees one filesystem and one fsid, so it needs no mirror mounts
+# (which a non-root user can't trigger in macOS, and which macOS unmounts again when idle).
+# Every request is done as the host user (all_squash to 1000:1000; set yours): the guest's first user is 501:20, and
+# owners travel as names (idmapd domain "xnulinux"). insecure: macOS mounts from a non-reserved port; port 2049 only
+# takes xnu0 and local traffic (nfsv4-server.service.d/xnulinux.conf).
+/home/xnulinux-shares  192.168.77.77(rw,insecure,sync,crossmnt,all_squash,anonuid=1000,anongid=1000,no_subtree_check)

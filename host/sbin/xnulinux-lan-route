@@ -1,0 +1,14 @@
+#!/bin/sh
+# Let the home LAN reach the hosted macOS (192.168.77.0/24 behind xnu0) directly: the router (.1) routes
+# 192.168.77.0/24 to this machine (a static route on the router to this machine). Forward new connections from the LAN
+# to xnu0, and do not masquerade the hosted system's traffic to the LAN, so both sides see real addresses.
+# Idempotent; run before xnulinux-boot.sh (xnulinux.service drop-in). See docs/setup.md.
+LAN=${LAN:-192.168.1.0/24} HOSTED=192.168.77.0/24 HOSTSIDE=192.168.77.1
+iptables -C FORWARD -s $LAN -d $HOSTED -o xnu0 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s $LAN -d $HOSTED -o xnu0 -j ACCEPT
+iptables -t nat -C POSTROUTING -s $HOSTED -d $LAN -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING -s $HOSTED -d $LAN -j RETURN
+# The host-side services for the guest (xnu-nfsd, xnu-clipd, xnu-brightnessd, usbipd, xnu-audio-sink, dnsmasq) bind 192.168.77.1
+# and have no authentication. With the route above, LAN hosts can reach 192.168.77.1 too (it is a local address),
+# so drop anything for it that comes neither from xnu0 nor from this machine itself.
+RULE="-d $HOSTSIDE ! -i xnu0 -m addrtype ! --src-type LOCAL -j DROP"
+iptables -C INPUT $RULE 2>/dev/null || iptables -I INPUT $RULE
+sysctl -q -w net.ipv4.ip_forward=1

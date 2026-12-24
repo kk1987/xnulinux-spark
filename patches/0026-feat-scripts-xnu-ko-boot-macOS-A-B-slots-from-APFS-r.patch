@@ -1,0 +1,1180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 19 Dec 2026 15:48:36 -0800
+Subject: [PATCH 26/57] feat(scripts,xnu-ko): boot macOS A/B slots from APFS
+ root snapshots
+
+A disk holds two macOS slots. Each is a snapshot of the System volume
+(com.apple.os.update-xnulinux-<SLOT>-<BUILD>), an APFS volume of its own
+for the cryptexes, and its kernel collection and trust cache in
+/lib/firmware/xnu/slots/<SLOT>. Switching and rolling back change
+nothing on the disk.
+
+- xnu.ko takes root_snapshot= and cryptex_uuid= into /chosen. XnuDisk
+  then says PCI-Express, the interconnect on which apfs.kext roots from
+  a named snapshot.
+- 0032 mounts the slot's cryptex volume before launchd starts and keeps
+  MobileSoftwareUpdate from reverting the System volume. The mount is a
+  system one (MNTK_SYSTEM): an ordinary one was forced off at shutdown
+  while launchd still ran the dyld shared cache on it, and one shutdown
+  in eleven ended in "initproc exited".
+- kc-amfi-platform.py --root-snapshot lets apfs.kext root from a
+  snapshot of a volume without root_to_xid.
+- xnulinux-slot switches slots, boots one on trial (--try N), and marks
+  good or rolls back. xnulinux-boot.sh counts a failed trial boot down
+  to a rollback.
+
+xnulinux-boot.sh also uses fki.ko and xnu.ko that were built for the
+running kernel when an update has replaced its build tree.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ docs/ab-upgrade.md                          |  28 ++
+ docs/hosted-service.md                      |   4 +-
+ docs/production.md                          |   4 +-
+ kexts/XnuDisk/XnuDisk.cpp                   |  14 +-
+ scripts/kc-amfi-platform.py                 |  48 ++-
+ scripts/mk-macvm-disk.sh                    |   3 +-
+ scripts/vm-xnu-rebuild.sh                   |   5 +-
+ scripts/xnulinux-boot.sh                    |  83 ++++-
+ scripts/xnulinux-slot                       | 387 ++++++++++++++++++++
+ tests/scripts/xnulinux-boot.test.sh         |  46 ++-
+ tests/scripts/xnulinux-slot.test.sh         |  43 +++
+ xnu-ko/xnu_main.c                           |  16 +
+ xnu-patches/0032-linux64-cryptex-slot.patch | 216 +++++++++++
+ 13 files changed, 871 insertions(+), 26 deletions(-)
+ create mode 100644 docs/ab-upgrade.md
+ create mode 100755 scripts/xnulinux-slot
+ create mode 100755 tests/scripts/xnulinux-slot.test.sh
+ create mode 100644 xnu-patches/0032-linux64-cryptex-slot.patch
+
+diff --git a/docs/ab-upgrade.md b/docs/ab-upgrade.md
+new file mode 100644
+index 0000000..d654d73
+--- /dev/null
++++ b/docs/ab-upgrade.md
+@@ -0,0 +1,28 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++# macOS A/B slots
++
++`scripts/xnulinux-slot` keeps the A/B slot state of a hosted macOS disk on the Linux host: which slot boots, trial boots
++and rollback.
++
++## Slots
++
++A disk holds two macOS slots, A and B. A slot is:
++
++- a root snapshot of the System volume, `com.apple.os.update-xnulinux-<SLOT>-<BUILD>` (the `com.apple.os.update-` prefix
++  keeps macOS from purging it). XNU roots from it: `xnulinux-boot.sh` passes its name as `root_snapshot=`, and
++  `XnuDisk` then calls its interconnect `PCI-Express` instead of `Virtual Interface`, which is what makes `apfs.kext`
++  take the named snapshot as the root, with the read-only system volume and firmlinks of a Mac;
++- an APFS volume of its own for the OS and App cryptexes, `Cryptex-<SLOT>`, mounted read-only at
++  `/System/Volumes/Preboot/Cryptexes` before launchd starts (`cryptex_uuid=`,
++  `xnu-patches/0032-linux64-cryptex-slot.patch`);
++- its kernel collection, kernel and static trust cache in `/lib/firmware/xnu/slots/<SLOT>/`.
++
++`SLOTS_CONF` in `/etc/xnulinux.conf` names the slot state file (`ACTIVE_SLOT`, `GOOD_SLOT`, `PENDING_SLOT`, `TRIES_LEFT`
++and each slot's build, snapshot and cryptex volume). `xnulinux-slot switch B --try 2` boots B at most twice: a run that
++ends in a panic or a failed start counts down, and at zero the next start is `GOOD_SLOT` again. `xnulinux-slot
++mark-good` keeps the slot that booted. `xnulinux-slot status` shows it all.
++
++`switch` refuses a slot whose collection or trust cache is missing (`--force` skips that), and a trial of the slot that
++is already `GOOD_SLOT`. Switching slots changes nothing on the disk; the Data volume is shared. macOS's own Software
++Update must stay off: it would revert or delete the slot snapshots (0032 refuses `MobileSoftwareUpdate` and
++`softwareupdated` the snapshot calls for that).
+diff --git a/docs/hosted-service.md b/docs/hosted-service.md
+index 98c56d4..f504bd5 100644
+--- a/docs/hosted-service.md
++++ b/docs/hosted-service.md
+@@ -26,7 +26,7 @@ None of it is Apple's, and every artifact comes with its source.
+ | Artifact | From | License | Notes |
+ |---|---|---|---|
+ | `fki.ko` | `fki-ko/` | GPL-2.0-only | the foreign kernel interface: CPUs, memory carve-out, faults, IPIs, host calls |
+-| `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates). Do not ship it prebuilt inside a kernel package |
++| `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates; a host without the kernel's headers reuses the `fki.ko` and `xnu.ko` in the tree when `modinfo` shows they were built for the running kernel). Do not ship it prebuilt inside a kernel package |
+ | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
+ | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+ | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
+@@ -161,4 +161,4 @@ Apple's installer (`tart` or another Virtualization.framework installer).
+ | Changing the user's password | `sysadminctl -newPassword` fails (`Failed. (-14483)`) and the old password keeps working: `opendirectoryd` cannot add or update the SEP credential (`Access token exists and is already bound`), so the default password cannot be changed yet (#167). The keystore's fresh-at-boot state may be the reason but is unconfirmed |
+ | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
+ | Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
+-| `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |
++| `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host, or modules built earlier for the same kernel (`xnulinux-boot.sh` reuses those; a kernel update needs a rebuild). Package it as DKMS |
+diff --git a/docs/production.md b/docs/production.md
+index e7edcad..8371bf9 100644
+--- a/docs/production.md
++++ b/docs/production.md
+@@ -24,8 +24,10 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
+ 
+ | Now | Replace with |
+ |---|---|
+-| `mk-macvm-disk.sh` merges the OS cryptex into the sealed System volume (breaks the seal) | Graft the OS and App cryptexes at boot as macOS does (`graftdmg`), so the System volume stays sealed and an OS update replaces only the cryptex |
++| `mk-macvm-disk.sh` merges the OS cryptex into the sealed System volume (breaks the seal). A/B slots (`docs/ab-upgrade.md`) mount each slot's cryptexes from a volume of their own, but still merge the OS cryptex's non-dyld files into the System volume, which therefore has no seal | Graft the OS and App cryptexes at boot as macOS does (`graftdmg`), so the System volume stays sealed and an OS update replaces only the cryptex |
+ | `kc-amfi-platform.py` patches AMFI's expected platform version in the kernel collection | Build the collection from the same macOS build as the disk (one version source), no byte patching |
++| A slot's collection (`SLOT_KC=1`, `docs/ab-upgrade.md`) has a check of `apfs.kext` patched out (`kc-amfi-platform.py --root-snapshot`): with root hash authentication off it still requires it for a root whose volume has no `root_to_xid`, which a slot snapshot leaves unset | Root from the slot snapshot with `root_to_xid` set, so the check passes unpatched |
++| `xnu-patches/0032` has `fs_snapshot` refuse revert, delete and root to `MobileSoftwareUpdate`'s processes and `softwareupdated`, and the disk tools disable `MobileSoftwareUpdate.CleanupPreparePathService`, which would revert the System volume and delete the other slot's snapshot | Slots that macOS's own update machinery knows, so neither is needed |
+ | `amfi_get_out_of_my_way=1`, `lp-sip0=0x802`, `kern.memorystatus_highwater_enabled=0` | Keep SIP/AMFI on; sign our plugin and kexts (ad-hoc trust cache of our own), only the unauthenticated-root bit stays. Until then TCC's file protections are off (the Sandbox kext drops its app protection policy under `amfi_get_out_of_my_way`, `docs/hosted-service.md` §5) |
+ | `/chosen` UUIDs passed by hand (`root_uuid=`, `preboot_uuid=`) | Read from the disk's APFS container at load (xnu.ko or a host tool), no manual parameters (step one done: `mk-macvm-disk.sh` writes them to `mac.conf`, `xnulinux-boot.sh` reads it) |
+ | Fixed `carve_base` (`0x200000000` in a 16 GB VM) with `nokaslr` so Linux's arm64 EFI stub does not place the kernel image inside the carve-out before `mem=` takes effect | Have `fki` choose the carve-out dynamically at load from the actual memory map (avoiding the kernel image and reserved regions), then re-enable KASLR |
+diff --git a/kexts/XnuDisk/XnuDisk.cpp b/kexts/XnuDisk/XnuDisk.cpp
+index dc81824..87cb33f 100644
+--- a/kexts/XnuDisk/XnuDisk.cpp
++++ b/kexts/XnuDisk/XnuDisk.cpp
+@@ -8,6 +8,9 @@
+ // bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context).
+ // A write returns once it is in Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file
+ // systems' barriers come down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
++// The interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko root_snapshot=,
++// an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only System volume and
++// firmlinks of a Mac, only for a disk on such an interconnect.
+ // IOBlockStorageDevice.h declares some of its virtual methods (doLockUnlockMedia, reportLockability,
+ // reportPollRequirements, doDiscard) only under TARGET_OS_OSX; the collection's IOStorageFamily is the macOS one, so
+ // without it this class's vtable is three slots short of the family's and the family's calls land on the wrong methods
+@@ -152,15 +155,18 @@ bool XnuDisk::start(IOService *provider)
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);
+     if (protocol && device) {
+-        OSString *virt = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
++        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++        OSData *rootSnap = chosen ? OSDynamicCast(OSData, chosen->getProperty("root-snapshot-name")) : nullptr;
++        bool hasRootSnap = rootSnap && rootSnap->getLength() > 1 && ((const char *)rootSnap->getBytesNoCopy())[0] != 0;
++        OSString *interconnect = OSString::withCString(
++            hasRootSnap ? kIOPropertyPhysicalInterconnectTypePCIExpress : kIOPropertyPhysicalInterconnectTypeVirtual);
+         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
+         OSString *product = OSString::withCString(fProduct);
+         OSString *vendor = OSString::withCString(fVendor);
+-        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
++        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect);
+         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
+         device->setObject(kIOPropertyProductNameKey, product);
+         device->setObject(kIOPropertyVendorNameKey, vendor);
+-        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+         OSData *medium = chosen ? OSDynamicCast(OSData, chosen->getProperty("disk-medium-type")) : nullptr;
+         if (medium && medium->getLength() > 1 && !((const char *)medium->getBytesNoCopy())[medium->getLength() - 1]) {
+             OSString *type = OSString::withCString((const char *)medium->getBytesNoCopy());
+@@ -171,7 +177,7 @@ bool XnuDisk::start(IOService *provider)
+         OSSafeReleaseNULL(chosen);
+         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
+-        OSSafeReleaseNULL(virt);
++        OSSafeReleaseNULL(interconnect);
+         OSSafeReleaseNULL(internal);
+         OSSafeReleaseNULL(product);
+         OSSafeReleaseNULL(vendor);
+diff --git a/scripts/kc-amfi-platform.py b/scripts/kc-amfi-platform.py
+index 2730b45..0cef1f3 100644
+--- a/scripts/kc-amfi-platform.py
++++ b/scripts/kc-amfi-platform.py
+@@ -19,13 +19,22 @@ loginwindow's login mechanisms, so no graphical session starts. The check functi
+ every process without one flag (`bti c; tbnz w1, #N, slow; mov w0, #1; ret`); the tbnz becomes a nop, so the check
+ always allows.
+ 
+-    kc-amfi-platform.py KC VERSION
++With --root-snapshot, for a collection that boots an A/B slot (an APFS root snapshot, /chosen root-snapshot-name:
++docs/ab-upgrade.md), it also lets apfs.kext root from a snapshot of a System volume without a seal. When root hash
++authentication is off (lp-sip0 has CSR_ALLOW_UNAUTHENTICATED_ROOT), APFS's is_root_hash_authentication_required_osx
++still requires it unless the volume's root_to_xid is set, and an xnulinux slot's snapshot is named by the host and leaves
++root_to_xid alone. The b.ne before the function logs that root_to_xid is set becomes a nop, so the skip is taken
++without it. A collection without that check fails: a slot would not boot with it.
++
++    kc-amfi-platform.py KC VERSION [--root-snapshot]
+ """
++import argparse
+ import struct
+ import sys
+ 
+ MESSAGE = b'%s: platformVersion %u is lower than expected version %u.'
+ VR_MESSAGE = b'%s: %s disallowed without correct com.apple.private.amfi.version-restriction entitlement version'
++ARV_MESSAGE = b'%s:%d: %s root to xid set, root hash authentication will be skipped\n'
+ NOP = 0xd503201f
+ 
+ 
+@@ -125,8 +134,33 @@ def version_restriction_check(d, segs):
+     return found.pop() if len(found) == 1 else None
+ 
+ 
++def apfs_arv_snapshot_check(d, segs):
++    """File offset of the b.ne in is_root_hash_authentication_required_osx that takes the authentication skip only
++    for a volume whose root_to_xid is set (or of the nop already there), or None."""
++    at = d.find(ARV_MESSAGE + b'\0')
++    if at < 0:
++        return None
++    found = set()
++    for _pc, fo in string_xrefs(d, segs, file_to_va(segs, at)):
++        # up to 9 instructions back from the message: b.ne (or the nop) right after a b or cbz
++        for back in range(1, 10):
++            w = word(d, fo - 4 * back)
++            if (w & 0xff00001f) == 0x54000001 or w == NOP:  # b.ne (cond=1) or already patched nop
++                # Verify it's right after `b` or `cbz` (not an unrelated branch)
++                prev = word(d, fo - 4 * (back + 1))
++                if (prev & 0xfc000000) == 0x14000000 or (prev & 0x7f000000) == 0x34000000:
++                    found.add(fo - 4 * back)
++                    break
++    return found.pop() if len(found) == 1 else None
++
++
+ def main():
+-    path, version = sys.argv[1], int(sys.argv[2])
++    p = argparse.ArgumentParser(description='Patch AMFI (and APFS for slot boots) in a kernel collection')
++    p.add_argument('kc')
++    p.add_argument('version', type=int)
++    p.add_argument('--root-snapshot', action='store_true', help='the collection boots an APFS root snapshot (A/B slot)')
++    args = p.parse_args()
++    path, version = args.kc, args.version
+     d = bytearray(open(path, 'rb').read())
+     segs = segments(d)
+     at = d.find(MESSAGE + b'\0')
+@@ -163,6 +197,16 @@ def main():
+             struct.pack_into('<I', d, vr, NOP)
+             changed = True
+         print('kc-amfi-platform: AMFI version-restriction check at %#x: always allows' % file_to_va(segs, vr))
++    if args.root_snapshot:
++        arv = apfs_arv_snapshot_check(d, segs)
++        if arv is None:
++            sys.exit('kc-amfi-platform: APFS root hash authentication check (root_to_xid) not found: a slot of this '
++                     'collection cannot root from its snapshot')
++        if word(d, arv) != NOP:
++            struct.pack_into('<I', d, arv, NOP)
++            changed = True
++        print('kc-amfi-platform: APFS root hash authentication check at %#x: skipped without root_to_xid'
++              % file_to_va(segs, arv))
+     if changed:
+         open(path, 'wb').write(d)
+ 
+diff --git a/scripts/mk-macvm-disk.sh b/scripts/mk-macvm-disk.sh
+index 56574cf..6d2ce98 100755
+--- a/scripts/mk-macvm-disk.sh
++++ b/scripts/mk-macvm-disk.sh
+@@ -74,7 +74,8 @@ AUDIO_DAEMONS="com.apple.audiomxd com.apple.audio.coreaudiod"
+ ENABLE=""
+ if [ -d "$AUDIO/XnuAudio.driver" ]; then ENABLE=$AUDIO_DAEMONS; AUDIO_DAEMONS=""; fi
+ DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS com.apple.PerfPowerServices
+- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
++ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
++ com.apple.MobileSoftwareUpdate.CleanupPreparePathService ${DISABLE:-}"
+ # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
+ cleanup() {
+   local i m held=0
+diff --git a/scripts/vm-xnu-rebuild.sh b/scripts/vm-xnu-rebuild.sh
+index 1753a51..2b34fec 100755
+--- a/scripts/vm-xnu-rebuild.sh
++++ b/scripts/vm-xnu-rebuild.sh
+@@ -108,8 +108,9 @@ if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
+     { tail -5 out/k27/kclink.log; echo "kclink failed: out/k27/kclink.log"; exit 1; }
+   grep -E '^wrote|vtable check' out/k27/kclink.log; echo "collection: $((SECONDS - t)) s"
+   # AMFI of the collection's macOS expects the code-signature platform version of that build; the system disk's binaries
+-  # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27)
+-  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27}
++  # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27).
++  # SLOT_KC=1: a collection that boots an A/B slot, whose APFS roots from the slot's snapshot (docs/ab-upgrade.md)
++  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27} ${SLOT_KC:+--root-snapshot}
+   sudo cp out/k27/kc-k27.bin /lib/firmware/xnu/kc.bin
+ fi
+ ls -la out/k27/kernel-k27.macho
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index cd4d44c..486a81d 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -15,7 +15,11 @@
+ # environment:
+ #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
+ #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
+-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
++#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)
++#   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
++#     ROOT_SNAPSHOT and CRYPTEX_UUID)  ROOT_SNAPSHOT (none: the APFS snapshot XNU roots from)  CRYPTEX_UUID (none: the APFS
++#     volume mounted at /System/Volumes/Preboot/Cryptexes)
++#   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+ #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
+ #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
+ set -euo pipefail
+@@ -69,6 +73,28 @@ DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-
+ INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
+ KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; NVRAM=${NVRAM:-/var/tmp/xnu-nvram.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
+ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
++ROOT_SNAPSHOT=${ROOT_SNAPSHOT:-}
++CRYPTEX_UUID=${CRYPTEX_UUID:-}
++BOOT_SLOT=
++# A/B slots: the slot to boot (a pending trial, else the active one) gives the collection, trust cache, root snapshot and
++# cryptex volume. A --disk start is of another disk, whose slots this file does not describe
++if [ -z "$DISK_ARG" ] && [ -n "${SLOTS_CONF:-}" ]; then
++  [ -f "$SLOTS_CONF" ] || { echo "xnulinux-boot.sh: SLOTS_CONF $SLOTS_CONF does not exist" >&2; exit 2; }
++  . "$SLOTS_CONF"
++  BOOT_SLOT=${PENDING_SLOT:-${ACTIVE_SLOT:-}}
++  case $BOOT_SLOT in
++    A|B) ;;
++    *) echo "xnulinux-boot.sh: no slot A or B to boot in $SLOTS_CONF (PENDING_SLOT, ACTIVE_SLOT: '$BOOT_SLOT')" >&2; exit 2;;
++  esac
++  for k in IMAGE TRUSTCACHE SNAPSHOT CRYPTEX_UUID; do
++    v=SLOT_${BOOT_SLOT}_$k
++    [ -n "${!v:-}" ] || { echo "xnulinux-boot.sh: $SLOTS_CONF has no $v for slot $BOOT_SLOT" >&2; exit 2; }
++  done
++  eval "IMAGE=\$SLOT_${BOOT_SLOT}_IMAGE TRUSTCACHE=\$SLOT_${BOOT_SLOT}_TRUSTCACHE"
++  eval "ROOT_SNAPSHOT=\$SLOT_${BOOT_SLOT}_SNAPSHOT CRYPTEX_UUID=\$SLOT_${BOOT_SLOT}_CRYPTEX_UUID"
++  eval "SLOT_VER=\${SLOT_${BOOT_SLOT}_VERSION:-?} SLOT_BUILD=\${SLOT_${BOOT_SLOT}_BUILD:-?}"
++  echo "slot: booting $BOOT_SLOT (macOS $SLOT_VER $SLOT_BUILD, snapshot $ROOT_SNAPSHOT${PENDING_SLOT:+, trial: ${TRIES_LEFT:-0} tries left})"
++fi
+ : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
+ [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
+ 
+@@ -80,13 +106,30 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
+ # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
+ # driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
+ # built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
+-# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
+-FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+-if [ -n "$FKI_BUILTIN" ]; then
+-  build xnu-ko
++# with the kernel's symbols.
++# Without the running kernel's build tree (its package replaced by an update before the reboot) the modules already in
++# the tree are used when modinfo shows they were built for this kernel. fki may then also be the one running (built in,
++# or loaded at boot), which is left as it is: FKI_BUILTIN skips the fki.ko load below.
++KVER=$(uname -r)
++if [ -f "$K/Module.symvers" ]; then
++  FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
++  if [ -n "$FKI_BUILTIN" ]; then
++    build xnu-ko
++  else
++    build fki-ko
++    build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
++  fi
+ else
+-  build fki-ko
+-  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
++  # (a module never built is not there: no version, not an error)
++  XNU_VER=$(modinfo -F vermagic xnu-ko/xnu.ko 2>/dev/null | awk '{print $1}' || true)
++  FKI_VER=$(modinfo -F vermagic fki-ko/fki.ko 2>/dev/null | awk '{print $1}' || true)
++  if [ "$XNU_VER" = "$KVER" ] && { [ "$FKI_VER" = "$KVER" ] || [ -d /sys/module/fki ]; }; then
++    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers); using the modules built earlier for $KVER" >&2
++    if [ "$FKI_VER" = "$KVER" ]; then FKI_BUILTIN=; else FKI_BUILTIN=1; fi
++  else
++    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers) to build fki.ko and xnu.ko, and none built for $KVER" >&2
++    exit 1
++  fi
+ fi
+ # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
+ # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
+@@ -251,7 +294,9 @@ for try in 1 2 3 4 5 6 7 8 9; do
+   fi
+   sudo dmesg -C
+   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+-    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
++    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} ${ROOT_SNAPSHOT:+root_snapshot="$ROOT_SNAPSHOT"} \
++    ${CRYPTEX_UUID:+cryptex_uuid="$CRYPTEX_UUID"} \
++    disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+     input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" nvram="$NVRAM" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
+     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
+   sleep 5
+@@ -308,13 +353,25 @@ collect() {	# the run's kernel log, kept; the status says how it ended
+   # showed the words "XNU panic" turned a clean shutdown into a panic, and systemd started the system again)
+   # (grep -c, not -q: under pipefail the first grep, cut off by an early -q, fails with SIGPIPE on a long log)
+   said() { grep -av "fki: darwin console: " "$LOG" | grep -ac "$1" >/dev/null; }
+-  if said "XNU panic"; then echo "the hosted system panicked: $LOG" >&2; return 2; fi
++  local rc
++  if said "XNU panic"; then echo "the hosted system panicked: $LOG" >&2; rc=2
+   # shut down from inside (shutdown -h, the Apple menu): a halt is a clean end; a restart ends with 4 for systemd to start it again
+   # (checked before the stop: the other CPUs log "run stopped by the host" as they leave after it)
+-  if said "xnu: the hosted system halted"; then echo "the hosted system shut down: $LOG"; return 0; fi
+-  if said "xnu: the hosted system asked for a restart"; then echo "the hosted system restarts: $LOG"; return 4; fi
+-  if [ "${1:-}" = stopped ] || said "run stopped by the host"; then echo "the hosted system stopped: $LOG"; return 0; fi
+-  echo "the run ended: $LOG" >&2; return 3
++  elif said "xnu: the hosted system halted"; then echo "the hosted system shut down: $LOG"; rc=0
++  elif said "xnu: the hosted system asked for a restart"; then echo "the hosted system restarts: $LOG"; rc=4
++  elif [ "${1:-}" = stopped ] || said "run stopped by the host"; then echo "the hosted system stopped: $LOG"; rc=0
++  else echo "the run ended: $LOG" >&2; rc=3
++  fi
++  # A/B slots: a panic or a failed start of a trial boot counts down its TRIES_LEFT (xnulinux-slot _boot-failed), and
++  # at zero GOOD_SLOT is booted again (systemd's Restart=on-failure starts it)
++  if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
++    if [ -n "$BOOT_SLOT" ]; then
++      # the run's own status stays the exit status; a slot file that cannot be updated says so
++      scripts/xnulinux-slot --conf "$SLOTS_CONF" _boot-failed "$BOOT_SLOT" "$rc" ||
++        echo "xnulinux-boot.sh: could not count the failed trial boot of slot $BOOT_SLOT in $SLOTS_CONF" >&2
++    fi
++  fi
++  return "$rc"
+ }
+ # systemctl stop: ExecStop (xnulinux-boot.sh stop) ends the run, then systemd sends this script SIGTERM
+ trap 'while pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; do sleep 1; done; collect stopped; exit $?' TERM
+diff --git a/scripts/xnulinux-slot b/scripts/xnulinux-slot
+new file mode 100755
+index 0000000..e442355
+--- /dev/null
++++ b/scripts/xnulinux-slot
+@@ -0,0 +1,387 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Host A/B slot manager for xnulinux (/var/lib/xnulinux/slots.conf).
++
++Manages dual macOS system slots (A and B), each with its own kernel collection,
++static trustcache, APFS root snapshot name, and dedicated APFS Cryptex volume UUID.
++Supports trial boots (--try N) with automatic panic/failure rollback driven by
++scripts/xnulinux-boot.sh.
++"""
++
++from __future__ import annotations
++
++import argparse
++import os
++import shlex
++import sys
++import tempfile
++from pathlib import Path
++
++DEFAULT_CONF = "/var/lib/xnulinux/slots.conf"
++VALID_SLOTS = ("A", "B")
++SLOT_FIELDS = ("VERSION", "BUILD", "IMAGE", "TRUSTCACHE", "SNAPSHOT", "CRYPTEX_UUID")
++TOP_FIELDS = ("ACTIVE_SLOT", "GOOD_SLOT", "PENDING_SLOT", "TRIES_LEFT")
++
++
++def other_slot(slot: str) -> str:
++    return "B" if slot == "A" else "A"
++
++
++def load_conf(path: Path) -> dict[str, str]:
++    data: dict[str, str] = {
++        "ACTIVE_SLOT": "A",
++        "GOOD_SLOT": "A",
++        "PENDING_SLOT": "",
++        "TRIES_LEFT": "0",
++    }
++    for s in VALID_SLOTS:
++        data[f"SLOT_{s}_VERSION"] = ""
++        data[f"SLOT_{s}_BUILD"] = ""
++        data[f"SLOT_{s}_IMAGE"] = f"xnu/slots/{s}/kc.bin"
++        data[f"SLOT_{s}_TRUSTCACHE"] = f"xnu/slots/{s}/trustcache.bin"
++        data[f"SLOT_{s}_SNAPSHOT"] = ""
++        data[f"SLOT_{s}_CRYPTEX_UUID"] = ""
++    if not path.exists():
++        return data
++    for raw in path.read_text().splitlines():
++        line = raw.strip()
++        if not line or line.startswith("#") or "=" not in line:
++            continue
++        k, v = line.split("=", 1)
++        k = k.strip()
++        v = v.strip()
++        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
++            v = v[1:-1]
++        data[k] = v
++    return data
++
++
++def format_val(v: str) -> str:
++    if not v:
++        return ""
++    if all(c.isalnum() or c in "._-/:@" for c in v):
++        return v
++    return shlex.quote(v)
++
++
++def save_conf(path: Path, data: dict[str, str]) -> None:
++    lines = [
++        "# xnulinux A/B slot configuration (managed by scripts/xnulinux-slot)",
++        "# Sourced directly by scripts/xnulinux-boot.sh when SLOTS_CONF is set.",
++    ]
++    for k in TOP_FIELDS:
++        lines.append(f"{k}={format_val(str(data.get(k, '')))}")
++    for s in VALID_SLOTS:
++        lines.append("")
++        for f in SLOT_FIELDS:
++            k = f"SLOT_{s}_{f}"
++            lines.append(f"{k}={format_val(str(data.get(k, '')))}")
++    text = "\n".join(lines) + "\n"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    fd, tmp_name = tempfile.mkstemp(prefix=".slots.conf.", dir=str(path.parent))
++    try:
++        with os.fdopen(fd, "w") as fp:
++            fp.write(text)
++            fp.flush()
++            os.fsync(fp.fileno())
++        os.chmod(tmp_name, 0o644)
++        os.replace(tmp_name, path)
++    except Exception:
++        try:
++            os.unlink(tmp_name)
++        except OSError:
++            pass
++        raise
++
++
++def require_slot(slot: str) -> str:
++    s = slot.upper()
++    if s not in VALID_SLOTS:
++        sys.exit(f"xnulinux-slot: slot must be A or B (got {slot!r})")
++    return s
++
++
++def slot_ready(data: dict[str, str], slot: str, check_files: bool = True) -> tuple[bool, str]:
++    snap = data.get(f"SLOT_{slot}_SNAPSHOT", "")
++    cx = data.get(f"SLOT_{slot}_CRYPTEX_UUID", "")
++    img = data.get(f"SLOT_{slot}_IMAGE", "")
++    tc = data.get(f"SLOT_{slot}_TRUSTCACHE", "")
++    if not snap:
++        return False, f"slot {slot} has no SNAPSHOT configured"
++    if not cx:
++        return False, f"slot {slot} has no CRYPTEX_UUID configured"
++    if not img:
++        return False, f"slot {slot} has no IMAGE configured"
++    if not tc:
++        return False, f"slot {slot} has no TRUSTCACHE configured"
++    if check_files:
++        fw_img = Path("/lib/firmware") / img
++        if not fw_img.is_file() or fw_img.stat().st_size == 0:
++            return False, f"slot {slot} kernel collection missing: {fw_img}"
++        fw_tc = Path("/lib/firmware") / tc
++        if not fw_tc.is_file() or fw_tc.stat().st_size == 0:
++            return False, f"slot {slot} trustcache missing: {fw_tc}"
++    return True, ""
++
++
++def cmd_status(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    if not conf_path.exists():
++        print(f"No slot config at {conf_path} (run `scripts/xnulinux-slot init ...`).")
++        return 1
++    data = load_conf(conf_path)
++    active = data.get("ACTIVE_SLOT", "")
++    good = data.get("GOOD_SLOT", "")
++    pending = data.get("PENDING_SLOT", "")
++    tries = data.get("TRIES_LEFT", "0")
++    effective = pending or active
++    print(f"Config:   {conf_path}")
++    print(f"Boot:     Slot {effective}" + (f" (PENDING, tries_left={tries}, fallback={good})" if pending else f" (confirmed good={good})"))
++    print("")
++    for s in VALID_SLOTS:
++        tags = []
++        if s == active:
++            tags.append("ACTIVE")
++        if s == good:
++            tags.append("GOOD")
++        if s == pending:
++            tags.append(f"PENDING({tries})")
++        tag_str = f" [{' '.join(tags)}]" if tags else ""
++        ver = data.get(f"SLOT_{s}_VERSION", "") or "-"
++        bld = data.get(f"SLOT_{s}_BUILD", "") or "-"
++        snap = data.get(f"SLOT_{s}_SNAPSHOT", "") or "-"
++        cx = data.get(f"SLOT_{s}_CRYPTEX_UUID", "") or "-"
++        img = data.get(f"SLOT_{s}_IMAGE", "") or "-"
++        tc = data.get(f"SLOT_{s}_TRUSTCACHE", "") or "-"
++        ok, reason = slot_ready(data, s, check_files=True)
++        state = "ready" if ok else f"unready ({reason})"
++        print(f"Slot {s}{tag_str}: macOS {ver} ({bld}) — {state}")
++        print(f"  snapshot:   {snap}")
++        print(f"  cryptex:    {cx}")
++        print(f"  image:      /lib/firmware/{img}")
++        print(f"  trustcache: /lib/firmware/{tc}")
++    return 0
++
++
++def cmd_init(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    data = load_conf(conf_path)
++    active = require_slot(args.active)
++    data["ACTIVE_SLOT"] = active
++    data["GOOD_SLOT"] = active
++    data["PENDING_SLOT"] = ""
++    data["TRIES_LEFT"] = "0"
++    if args.version is not None:
++        data[f"SLOT_{active}_VERSION"] = args.version
++    if args.build is not None:
++        data[f"SLOT_{active}_BUILD"] = args.build
++    if args.snapshot is not None:
++        data[f"SLOT_{active}_SNAPSHOT"] = args.snapshot
++    if args.cryptex_a is not None:
++        data["SLOT_A_CRYPTEX_UUID"] = args.cryptex_a
++    if args.cryptex_b is not None:
++        data["SLOT_B_CRYPTEX_UUID"] = args.cryptex_b
++    if args.image is not None:
++        data[f"SLOT_{active}_IMAGE"] = args.image
++    if args.trustcache is not None:
++        data[f"SLOT_{active}_TRUSTCACHE"] = args.trustcache
++    save_conf(conf_path, data)
++    print(f"Initialized {conf_path} with active/good Slot {active}.")
++    return 0
++
++
++def cmd_set(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    data = load_conf(conf_path)
++    s = require_slot(args.slot)
++    for field in SLOT_FIELDS:
++        val = getattr(args, field.lower(), None)
++        if val is not None:
++            data[f"SLOT_{s}_{field}"] = val
++    save_conf(conf_path, data)
++    print(f"Updated Slot {s} metadata in {conf_path}.")
++    return 0
++
++
++def cmd_switch(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    if not conf_path.exists():
++        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
++    data = load_conf(conf_path)
++    target = require_slot(args.slot)
++    if args.try_count is not None and target == data["GOOD_SLOT"]:
++        sys.exit(f"xnulinux-slot: Slot {target} is GOOD_SLOT, the fallback of a trial boot: a trial boots the other "
++                 "slot (switch without --try to boot this one)")
++    if not args.force:
++        ok, reason = slot_ready(data, target, check_files=True)
++        if not ok:
++            sys.exit(f"xnulinux-slot: refusing switch to Slot {target}: {reason} (pass --force to override)")
++    if args.try_count is not None:
++        if args.try_count < 1:
++            sys.exit("xnulinux-slot: --try must be >= 1")
++        data["PENDING_SLOT"] = target
++        data["TRIES_LEFT"] = str(args.try_count)
++        save_conf(conf_path, data)
++        print(f"Armed trial boot of Slot {target} ({args.try_count} tries; fallback Slot {data['GOOD_SLOT']}).")
++        print("Restart xnulinux (`sudo systemctl restart xnulinux`) and run `scripts/xnulinux-slot mark-good` once verified.")
++    else:
++        data["ACTIVE_SLOT"] = target
++        data["GOOD_SLOT"] = target
++        data["PENDING_SLOT"] = ""
++        data["TRIES_LEFT"] = "0"
++        save_conf(conf_path, data)
++        print(f"Switched active/good slot to Slot {target}. Restart xnulinux to boot it.")
++    return 0
++
++
++def cmd_mark_good(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    if not conf_path.exists():
++        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
++    data = load_conf(conf_path)
++    slot = require_slot(args.slot) if args.slot else (data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT"))
++    slot = require_slot(slot)
++    data["ACTIVE_SLOT"] = slot
++    data["GOOD_SLOT"] = slot
++    data["PENDING_SLOT"] = ""
++    data["TRIES_LEFT"] = "0"
++    save_conf(conf_path, data)
++    ver = data.get(f"SLOT_{slot}_VERSION", "")
++    bld = data.get(f"SLOT_{slot}_BUILD", "")
++    print(f"Confirmed Slot {slot} (macOS {ver} {bld}) as ACTIVE and GOOD.")
++    return 0
++
++
++def cmd_rollback(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    if not conf_path.exists():
++        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
++    data = load_conf(conf_path)
++    good = require_slot(data.get("GOOD_SLOT") or "A")
++    prev = data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT")
++    if prev == good and not data.get("PENDING_SLOT"):
++        target = other_slot(good)
++        ok, reason = slot_ready(data, target, check_files=True)
++        if not ok:
++            sys.exit(f"xnulinux-slot: already on GOOD slot {good} and Slot {target} is not ready ({reason})")
++        data["ACTIVE_SLOT"] = target
++        data["GOOD_SLOT"] = target
++        data["PENDING_SLOT"] = ""
++        data["TRIES_LEFT"] = "0"
++        save_conf(conf_path, data)
++        print(f"Switched back from Slot {good} to Slot {target}. Restart xnulinux to boot it.")
++        return 0
++    data["ACTIVE_SLOT"] = good
++    data["PENDING_SLOT"] = ""
++    data["TRIES_LEFT"] = "0"
++    save_conf(conf_path, data)
++    print(f"Rolled back pending Slot {prev} -> GOOD Slot {good}. Restart xnulinux to boot it.")
++    return 0
++
++
++def cmd_boot_failed(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    if not conf_path.is_file():
++        sys.exit(f"xnulinux-slot: no {conf_path}")
++    data = load_conf(conf_path)
++    boot_slot = args.slot.upper()
++    pending = data.get("PENDING_SLOT", "").upper()
++    good = data["GOOD_SLOT"].upper()
++    if not pending or pending != boot_slot:
++        return 0
++    tries = int(data["TRIES_LEFT"]) - 1
++    if tries <= 0:
++        data["ACTIVE_SLOT"] = good
++        data["PENDING_SLOT"] = ""
++        data["TRIES_LEFT"] = "0"
++        save_conf(conf_path, data)
++        print(
++            f"slot: pending Slot {boot_slot} failed (rc={args.rc}); auto-rolled back to GOOD Slot {good}",
++            file=sys.stderr,
++        )
++    else:
++        data["TRIES_LEFT"] = str(tries)
++        save_conf(conf_path, data)
++        print(
++            f"slot: pending Slot {boot_slot} failed (rc={args.rc}); {tries} tries left before rollback to Slot {good}",
++            file=sys.stderr,
++        )
++    return 0
++
++
++def cmd_inactive(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    data = load_conf(conf_path)
++    active = data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT") or "A"
++    print(other_slot(require_slot(active)))
++    return 0
++
++
++def cmd_get(args: argparse.Namespace) -> int:
++    conf_path = Path(args.conf)
++    data = load_conf(conf_path)
++    print(data.get(args.key, ""))
++    return 0
++
++
++def main() -> int:
++    p = argparse.ArgumentParser(description="Manage xnulinux A/B macOS slots")
++    p.add_argument("--conf", default=os.environ.get("SLOTS_CONF", DEFAULT_CONF), help="Path to slots.conf")
++    sub = p.add_subparsers(dest="cmd", required=True)
++
++    sub.add_parser("status", help="Show A/B slot status")
++    sub.add_parser("inactive", help="Print the currently inactive slot (A or B)")
++
++    pg = sub.add_parser("get", help="Print a raw key from slots.conf")
++    pg.add_argument("key")
++
++    pi = sub.add_parser("init", help="Initialize slots.conf for the current system")
++    pi.add_argument("--active", default="A", help="Active/good slot (default: A)")
++    pi.add_argument("--version", help="macOS version string (e.g. 27.2)")
++    pi.add_argument("--build", help="macOS build string (e.g. 26B123)")
++    pi.add_argument("--snapshot", help="Root APFS snapshot name for active slot")
++    pi.add_argument("--cryptex-a", help="APFS volume UUID for Cryptex-A")
++    pi.add_argument("--cryptex-b", help="APFS volume UUID for Cryptex-B")
++    pi.add_argument("--image", help="Firmware-relative kc.bin path")
++    pi.add_argument("--trustcache", help="Firmware-relative trustcache path")
++
++    ps = sub.add_parser("set", help="Update metadata fields for a slot")
++    ps.add_argument("slot", help="Slot A or B")
++    ps.add_argument("--version")
++    ps.add_argument("--build")
++    ps.add_argument("--image")
++    ps.add_argument("--trustcache")
++    ps.add_argument("--snapshot")
++    ps.add_argument("--cryptex-uuid", dest="cryptex_uuid")
++
++    psw = sub.add_parser("switch", help="Switch active slot (or arm a trial boot with --try N)")
++    psw.add_argument("slot", help="Target slot (A or B)")
++    psw.add_argument("--try", dest="try_count", type=int, default=None, help="Trial boot count before auto-rollback")
++    psw.add_argument("--force", action="store_true", help="Skip readiness checks (e.g. for testing rollback)")
++
++    pm = sub.add_parser("mark-good", help="Confirm current/pending slot as GOOD")
++    pm.add_argument("slot", nargs="?", help="Optional explicit slot (defaults to PENDING_SLOT or ACTIVE_SLOT)")
++
++    sub.add_parser("rollback", help="Roll back pending slot to GOOD_SLOT (or flip to the other slot)")
++
++    pf = sub.add_parser("_boot-failed", help=argparse.SUPPRESS)
++    pf.add_argument("slot")
++    pf.add_argument("rc")
++
++    args = p.parse_args()
++    handlers = {
++        "status": cmd_status,
++        "inactive": cmd_inactive,
++        "get": cmd_get,
++        "init": cmd_init,
++        "set": cmd_set,
++        "switch": cmd_switch,
++        "mark-good": cmd_mark_good,
++        "rollback": cmd_rollback,
++        "_boot-failed": cmd_boot_failed,
++    }
++    return handlers[args.cmd](args)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/scripts/xnulinux-boot.test.sh b/tests/scripts/xnulinux-boot.test.sh
+index f8b98d6..b852434 100755
+--- a/tests/scripts/xnulinux-boot.test.sh
++++ b/tests/scripts/xnulinux-boot.test.sh
+@@ -29,6 +29,8 @@ stub make <<'EOF'
+ for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
+ EOF
+ stub modinfo <<'EOF'
++case " $* " in *" vermagic "*)	# prebuilt: the modules in the tree were built for the running kernel
++  [ ! -e "$T/prebuilt" ] || echo "$(uname -r) SMP preempt mod_unload aarch64"; exit 0;; esac
+ [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
+ EOF
+ stub nproc <<'EOF'
+@@ -123,7 +125,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
+   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
+   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
+   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
+-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled"; echo "${1:-run}" > "$T/scenario"
++  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled" "$T/prebuilt"; echo "${1:-run}" > "$T/scenario"
+   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
+ }
+ boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
+@@ -246,6 +248,10 @@ host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
+ check 'no Module.symvers: the start fails before any build, saying which file' \
+   [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
+ 
++host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; : > "$T/prebuilt"; boot; s=$?; boot stop
++check '... but with fki.ko and xnu.ko built earlier for the running kernel: the start reuses them, building nothing' \
++  [ $s = 0 -a "$(grep -c '^make ' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 01 ]
++
+ # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
+ FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
+ check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
+@@ -285,6 +291,44 @@ host; boot; s=$?; boot stop
+ check "a start has the input file, the framebuffer dump, and the disk's Preboot folder" eval \
+   '[ $s = 0 ] && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" && has preboot_uuid=66666666-7777-8888-9999-000000000000'
+ 
++# ---- A/B slots (scripts/xnulinux-slot's slots.conf)
++slots() {	# slots PENDING: a slots.conf whose B is armed for a trial boot when PENDING is B
++  cat > "$R/etc/slots.conf" <<EOS
++ACTIVE_SLOT=A
++GOOD_SLOT=A
++PENDING_SLOT=$1
++TRIES_LEFT=${1:+2}
++SLOT_A_VERSION=27.2
++SLOT_A_BUILD=26B123
++SLOT_A_IMAGE=xnu/slots/A/kc.bin
++SLOT_A_TRUSTCACHE=xnu/slots/A/trustcache.bin
++SLOT_A_SNAPSHOT=com.apple.os.update-xnulinux-A-26B123
++SLOT_A_CRYPTEX_UUID=11111111-1111-1111-1111-111111111111
++SLOT_B_VERSION=27.3
++SLOT_B_BUILD=26C62
++SLOT_B_IMAGE=xnu/slots/B/kc.bin
++SLOT_B_TRUSTCACHE=xnu/slots/B/trustcache.bin
++SLOT_B_SNAPSHOT=com.apple.os.update-xnulinux-B-26C62
++SLOT_B_CRYPTEX_UUID=22222222-2222-2222-2222-222222222222
++EOS
++  echo "SLOTS_CONF=$R/etc/slots.conf" > "$R/etc/xnulinux.conf"
++}
++host; slots B; boot; s=$?; boot stop
++check "a pending trial of slot B boots B's collection, trust cache, root snapshot and cryptex volume" eval \
++  '[ $s = 0 ] && has image=xnu/slots/B/kc.bin && has trustcache=xnu/slots/B/trustcache.bin &&
++   has root_snapshot=com.apple.os.update-xnulinux-B-26C62 && has cryptex_uuid=22222222-2222-2222-2222-222222222222'
++host; slots ''; boot; s=$?; boot stop
++check '... and without a trial, the active slot A' eval '[ $s = 0 ] && has image=xnu/slots/A/kc.bin && has root_snapshot=com.apple.os.update-xnulinux-A-26B123'
++host 'panic 1'; slots B; boot --wait; s=$?
++check '--wait, a panic of the trial slot: status 2, and the failed boot counted down in slots.conf' \
++  [ $s = 2 -a "$(grep -c '^TRIES_LEFT=1$' "$R/etc/slots.conf")" = 1 ]
++host; slots B; sed -i '/^SLOT_B_SNAPSHOT=/d' "$R/etc/slots.conf"; boot; s=$?
++check 'a slot with no snapshot recorded is not booted: status 2, naming the key' \
++  [ $s = 2 -a "$(grep -c 'has no SLOT_B_SNAPSHOT for slot B' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
++host; echo "SLOTS_CONF=$R/etc/none.conf" > "$R/etc/xnulinux.conf"; boot; s=$?
++check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
++  [ $s = 2 -a "$(grep -c 'SLOTS_CONF .* does not exist' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
++
+ # ---- the installer
+ host; : > "$T/sudo-asks"
+ /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?
+diff --git a/tests/scripts/xnulinux-slot.test.sh b/tests/scripts/xnulinux-slot.test.sh
+new file mode 100755
+index 0000000..779c972
+--- /dev/null
++++ b/tests/scripts/xnulinux-slot.test.sh
+@@ -0,0 +1,43 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0-only
++# scripts/xnulinux-slot: a trial boot of the other slot, its failed starts counted down to the rollback that
++# xnulinux-boot.sh's _boot-failed call makes, and mark-good keeping a slot that booted.
++. "$(dirname "$0")/lib.sh"
++S=$REPO/scripts/xnulinux-slot
++C=$T/slots.conf
++FW=$T/fw
++slot() { python3 "$S" --conf "$C" "$@" > "$T/out" 2>&1; }
++get() { python3 "$S" --conf "$C" get "$1"; }
++
++slot init --active A --version 27.2 --build 26B123 --snapshot com.apple.os.update-xnulinux-A-26B123 \
++  --cryptex-a 11111111-1111-1111-1111-111111111111 --cryptex-b 22222222-2222-2222-2222-222222222222
++check 'init makes A active and good' eval '[ "$(get ACTIVE_SLOT)$(get GOOD_SLOT)" = AA ]'
++check '... and B the inactive slot' eval '[ "$(python3 "$S" --conf "$C" inactive)" = B ]'
++
++slot switch B --try 2
++check 'switching to a slot that has no snapshot yet is refused' eval 'grep -q "refusing switch to Slot B" "$T/out" && [ -z "$(get PENDING_SLOT)" ]'
++
++slot set B --version 27.3 --build 26C62 --snapshot com.apple.os.update-xnulinux-B-26C62 --image "$FW/B/kc.bin" \
++  --trustcache "$FW/B/trustcache.bin"
++mkdir -p "$FW/B"; echo kc > "$FW/B/kc.bin"; echo tc > "$FW/B/trustcache.bin"	# an absolute path stands for /lib/firmware/...
++slot switch B --try 2
++check 'a slot with its build and files is armed for a trial boot' \
++  eval '[ "$(get PENDING_SLOT)" = B ] && [ "$(get TRIES_LEFT)" = 2 ] && [ "$(get ACTIVE_SLOT)" = A ]'
++
++slot _boot-failed B 3
++check 'a failed start of the trial slot counts down' eval '[ "$(get PENDING_SLOT)" = B ] && [ "$(get TRIES_LEFT)" = 1 ]'
++slot _boot-failed A 3
++check '... a failed start of another slot does not' eval '[ "$(get TRIES_LEFT)" = 1 ]'
++slot _boot-failed B 2
++check '... and the last one rolls back to the good slot' \
++  eval '[ -z "$(get PENDING_SLOT)" ] && [ "$(get ACTIVE_SLOT)" = A ] && grep -q "auto-rolled back to GOOD Slot A" "$T/out"'
++
++slot switch A --try 2
++check 'a trial boot of the good slot is refused' eval 'grep -q "Slot A is GOOD_SLOT" "$T/out" && [ -z "$(get PENDING_SLOT)" ]'
++
++slot switch B --try 2
++slot mark-good
++check 'mark-good keeps the trial slot' \
++  eval '[ "$(get ACTIVE_SLOT)$(get GOOD_SLOT)" = BB ] && [ -z "$(get PENDING_SLOT)" ] && [ "$(get TRIES_LEFT)" = 0 ]'
++check '... and keeps the other slot as it was' eval '[ "$(get SLOT_A_BUILD)" = 26B123 ]'
++finish
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 17c1d3c..636fb25 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -250,6 +250,19 @@ module_param(preboot_uuid, charp, 0444);
+ static char *root_uuid;
+ module_param(root_uuid, charp, 0444);
+ static char root_matching[256];
++/*
++ * root_snapshot: optional APFS snapshot name on the root System volume (/chosen root-snapshot-name).
++ * When set, XnuDisk advertises a PCI-Express interconnect so apfs.kext uses its native snapshot-rooting path
++ * (mounting /dev/diskNsMs1 with native ROSV, firmlinks and fsck) instead of mounting the live filesystem.
++ */
++static char *root_snapshot;
++module_param(root_snapshot, charp, 0444);
++/*
++ * cryptex_uuid: optional APFS volume UUID for the slot's Cryptex volume (/chosen xnulinux-cryptex-uuid),
++ * mounted read-only at /System/Volumes/Preboot/Cryptexes in bsd_init before launchd starts.
++ */
++static char *cryptex_uuid;
++module_param(cryptex_uuid, charp, 0444);
+ /* One of the three as XNU takes it (uuid_parse: kern.bootuuid, kern.apfsprebootuuid): 8-4-4-4-12 hexadecimal digits; an empty one is none */
+ static int uuid_ok(const char *s)
+ {
+@@ -1693,8 +1706,11 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 	}
+ 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
+ 	adt_node(&a, 23 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
++	    (root_snapshot && root_snapshot[0] ? 1 : 0) + (cryptex_uuid && cryptex_uuid[0] ? 1 : 0) +
+ 	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
+ 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
++	if (root_snapshot && root_snapshot[0]) adt_prop_str(&a, "root-snapshot-name", root_snapshot);
++	if (cryptex_uuid && cryptex_uuid[0]) adt_prop_str(&a, "xnulinux-cryptex-uuid", cryptex_uuid);
+ 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
+ 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+ 	adt_prop_str(&a, "name", "chosen");
+diff --git a/xnu-patches/0032-linux64-cryptex-slot.patch b/xnu-patches/0032-linux64-cryptex-slot.patch
+new file mode 100644
+index 0000000..5d5711d
+--- /dev/null
++++ b/xnu-patches/0032-linux64-cryptex-slot.patch
+@@ -0,0 +1,216 @@
++A/B slots (xnulinux-slot, docs/ab-upgrade.md): mount the slot's own APFS cryptex volume, named by
++/chosen/xnulinux-cryptex-uuid (xnu.ko cryptex_uuid=), read-only at /System/Volumes/Preboot/Cryptexes before launchd
++starts, so each slot has the OS and App cryptexes (with the dyld shared cache) of its own build and switching or rolling
++back a slot changes nothing on the disk. A volume that cannot be found or mounted panics the boot, which the host counts
++as a failed trial boot. The mount is marked a system volume (MNTK_SYSTEM), as Preboot is, so
++the shutdown's non-system unmount pass leaves it for the last one: forced off earlier, it took the dyld shared cache
++from under launchd's running threads (SIGBUS, "initproc exited"). kernel_mount takes the device path from kernel space for it (KERNEL_MOUNT_DEVPATH).
++
++fs_snapshot refuses revert, delete and root to MobileSoftwareUpdate's processes and softwareupdated: about 20 s after a
++boot, com.apple.MobileSoftwareUpdate.CleanupPreparePathService reverts the System volume and deletes the other slot's
++snapshot.
++
++diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
++--- a/bsd/kern/bsd_init.c
+++++ b/bsd/kern/bsd_init.c
++@@ -265,6 +265,8 @@
++ #endif
++ 
++ extern kern_return_t IOFindBSDRoot(char *, unsigned int, dev_t *, u_int32_t *);
+++extern int IOFindChosenString(const char *prop, char *buf, unsigned int bufSize);
+++extern int IOFindMediaByUUID(const char *uuid, char *bsdName, unsigned int bsdNameSize);
++ extern void IOSecureBSDRoot(const char * rootName);
++ extern kern_return_t IOKitBSDInit(void );
++ extern boolean_t IOSetRecoveryBoot(bsd_bootfail_mode_t, uuid_t, boolean_t);
++@@ -1252,6 +1254,54 @@
++ 						    prebootpath, (unsigned)pre_flags);
++ 					}
++ 				}
+++				/*
+++				 * LINUX64 (xnulinux): for A/B macOS slots, mount the slot's dedicated APFS Cryptex volume
+++				 * (Cryptex-A / Cryptex-B, holding OS/ and App/ with dyld_shared_cache) natively onto
+++				 * /System/Volumes/Preboot/Cryptexes before launchd starts. Pass APFS_MOUNT_FILESYSTEM (1)
+++				 * so apfs.kext attaches to the already-mounted container without calling bdevvp() again.
+++				 * Fail closed on error so a broken slot triggers host auto-rollback.
+++				 */
+++				char cx_uuid[64] = "";
+++				if (IOFindChosenString("xnulinux-cryptex-uuid", cx_uuid, sizeof(cx_uuid)) == 0 && cx_uuid[0]) {
+++					char bsdname[64] = "";
+++					int ferr = IOFindMediaByUUID(cx_uuid, bsdname, sizeof(bsdname));
+++					if (ferr != 0 || !bsdname[0]) {
+++						panic("LINUX64: cryptex slot volume %s not found: %d", cx_uuid, ferr);
+++					}
+++					char devpath[80];
+++					snprintf(devpath, sizeof(devpath), "/dev/%s", bsdname);
+++					struct {
+++						char *fspec;
+++						uint8_t apfs_tail[0x144];
+++					} cx_args;
+++					bzero(&cx_args, sizeof(cx_args));
+++					cx_args.fspec = devpath;
+++					*(uint16_t *)(cx_args.apfs_tail + 0x08) = 1; /* APFS_MOUNT_FILESYSTEM */
+++					*(int32_t *)(cx_args.apfs_tail + 0x13c) = -1; /* default uid */
+++					*(int32_t *)(cx_args.apfs_tail + 0x140) = -1; /* default gid */
+++					char cxpath[] = "/System/Volumes/Preboot/Cryptexes";
+++					int cerr = kernel_mount("apfs", NULLVP, NULLVP, cxpath, &cx_args, sizeof(cx_args),
+++					    MNT_RDONLY | MNT_DONTBROWSE, KERNEL_MOUNT_DEVPATH, vfs_context_kernel());
+++					if (cerr != 0) {
+++						panic("LINUX64: cannot mount cryptex slot %s (%s) at %s: %d",
+++						    cx_uuid, devpath, cxpath, cerr);
+++					}
+++					printf("LINUX64: mounted cryptex slot %s (%s) at %s\n",
+++					    cx_uuid, devpath, cxpath);
+++					/*
+++					 * A system volume, as Preboot is: vfs_unmountall's non-system pass would otherwise force it off
+++					 * while launchd's threads still run the dyld shared cache on it, and the next page they fault
+++					 * in fails (SIGBUS; launchd's ends the boot in "initproc exited"). On a real Mac the cryptex is
+++					 * grafted onto Preboot and goes with it in the last pass.
+++					 */
+++					vnode_t cxvp = NULLVP;
+++					if (vnode_lookup(cxpath, 0, &cxvp, vfs_context_kernel()) == 0) {
+++						vfs_setmntsystem(vnode_mount(cxvp));
+++						vnode_put(cxvp);
+++					} else {
+++						printf("LINUX64: cryptex slot at %s not found to mark it a system volume\n", cxpath);
+++					}
+++				}
++ 			}
++ 		}
++ 	}
++diff --git a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
++--- a/bsd/sys/mount_internal.h
+++++ b/bsd/sys/mount_internal.h
++@@ -488,6 +488,7 @@
++ #define KERNEL_MOUNT_DEVFS             0x100 /* kernel startup mount of devfs */
++ #define KERNEL_MOUNT_FMOUNT            0x200 /* is fmount() system call */
++ #define KERNEL_MOUNT_KMOUNT            0x400 /* is kernel_mount() call */
+++#define KERNEL_MOUNT_DEVPATH           0x800 /* LINUX64: mount kernel-space { char *fspec; ... } via VFC_VFSLOCALARGS */
++ 
++ /* mask for checking if any of the "mount volume by role" flags are set */
++ #define KERNEL_MOUNT_VOLBYROLE_MASK (KERNEL_MOUNT_DATAVOL | KERNEL_MOUNT_VMVOL | KERNEL_MOUNT_PREBOOTVOL | KERNEL_MOUNT_RECOVERYVOL)
++diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
++--- a/bsd/vfs/vfs_syscalls.c
+++++ b/bsd/vfs/vfs_syscalls.c
++@@ -1354,7 +1354,8 @@
++ 	 */
++ 	if (kernelmount && (vfsp->vfc_vfsflags & VFC_VFSLOCALARGS) &&
++ 	    ((internal_flags & KERNEL_MOUNT_VOLBYROLE_MASK) == 0) &&
++-	    ((internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) == 0)) {
+++	    ((internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) == 0) &&
+++	    ((internal_flags & KERNEL_MOUNT_DEVPATH) == 0)) {
++ 		error = EINVAL;  /* unsupported request */
++ 		goto out1;
++ 	}
++@@ -1522,6 +1523,14 @@
++ 			mp->mnt_supl_kern_flag |= MNTK_SUPL_BASESYSTEM;
++ 		}
++ #endif // CONFIG_BASESYSTEMROOT
+++		if (internal_flags & KERNEL_MOUNT_DEVPATH) {
+++			_Static_assert(sizeof(char **) == sizeof(fsmountargs), "fsmountargs should fit a (kernel) address");
+++			char **devnamepp = (char **)fsmountargs;
+++			char *devnamep = *devnamepp;
+++			devpath = CAST_USER_ADDR_T(devnamep);
+++			do_copyin_devpath = false;
+++			fsmountargs += sizeof(char *);
+++		}
++ 
++ 		/*
++ 		 * LINUX64 (xnulinux): the kernel-initiated MNT_UPDATE with NULL fsmountargs that
++@@ -1560,6 +1569,9 @@
++ 				seg = UIO_SYSSPACE;
++ 			}
++ #endif // CONFIG_BASESYSTEMROOT
+++			if (internal_flags & KERNEL_MOUNT_DEVPATH) {
+++				seg = UIO_SYSSPACE;
+++			}
++ 
++ 			NDINIT(&nd, LOOKUP, OP_MOUNT, FOLLOW, seg, devpath, ctx);
++ 			if (flags & MNT_NOFOLLOW) {
++@@ -15644,6 +15656,22 @@
++ 		}
++ 	}
++ 
+++	/*
+++	 * LINUX64 (xnulinux): protect A/B slot snapshots from macOS's OTA cleanup service
+++	 * (com.apple.MobileSoftwareUpdate.CleanupPreparePathService), which otherwise calls
+++	 * SNAPSHOT_OP_REVERT and SNAPSHOT_OP_DELETE ~20s after boot and destroys the inactive
+++	 * A/B slot's snapshot.
+++	 */
+++	if (uap->op == SNAPSHOT_OP_REVERT || uap->op == SNAPSHOT_OP_DELETE || uap->op == SNAPSHOT_OP_ROOT) {
+++		char comm[2 * MAXCOMLEN + 1] = "";
+++		proc_name(proc_pid(p), comm, sizeof(comm));
+++		if (strncmp(comm, "com.apple.Mobile", 16) == 0 ||
+++		    strncmp(comm, "softwareupdated", 15) == 0) {
+++			printf("LINUX64: blocked %s fs_snapshot op=%u to protect A/B slot snapshots\n", comm, uap->op);
+++			return EPERM;
+++		}
+++	}
+++
++ 	switch (uap->op) {
++ 	case SNAPSHOT_OP_CREATE:
++ 		error = snapshot_create(uap->dirfd, uap->name1, uap->flags, ctx);
++diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
++--- a/iokit/bsddev/IOKitBSDInit.cpp
+++++ b/iokit/bsddev/IOKitBSDInit.cpp
++@@ -1088,6 +1088,61 @@
++ 	return kIOReturnSuccess;
++ }
++ 
+++int
+++IOFindChosenString(const char *prop, char *buf, unsigned int bufSize)
+++{
+++	if (!prop || !prop[0] || !buf || bufSize == 0) {
+++		return EINVAL;
+++	}
+++	buf[0] = '\0';
+++	DTEntry chosen = NULL;
+++	if (kSuccess != SecureDTLookupEntry(NULL, "/chosen", &chosen) || !chosen) {
+++		return ENOENT;
+++	}
+++	const void *val = NULL;
+++	unsigned int sz = 0;
+++	if (kSuccess != SecureDTGetProperty(chosen, prop, &val, &sz) || !val || sz == 0) {
+++		return ENOENT;
+++	}
+++	unsigned int n = sz;
+++	if (n >= bufSize) {
+++		n = bufSize - 1;
+++	}
+++	memcpy(buf, val, n);
+++	buf[n] = '\0';
+++	return 0;
+++}
+++
+++int
+++IOFindMediaByUUID(const char *uuid, char *bsdName, unsigned int bsdNameSize)
+++{
+++	if (!uuid || !uuid[0] || !bsdName || bsdNameSize == 0) {
+++		return EINVAL;
+++	}
+++	OSDictionary *matching = IOService::serviceMatching("IOMedia");
+++	OSDictionary *props = OSDictionary::withCapacity(1);
+++	OSString *u = OSString::withCString(uuid);
+++	if (!matching || !props || !u) {
+++		OSSafeReleaseNULL(matching);
+++		OSSafeReleaseNULL(props);
+++		OSSafeReleaseNULL(u);
+++		return ENOMEM;
+++	}
+++	props->setObject("UUID", u);
+++	matching->setObject(gIOPropertyMatchKey, props);
+++	u->release();
+++	props->release();
+++	IOService *service = IOService::waitForMatchingService(matching, 10ULL * kSecondScale);
+++	matching->release();
+++	if (!service) {
+++		return ENOENT;
+++	}
+++	OSString *iostr = OSDynamicCast(OSString, service->getProperty(kIOBSDNameKey));
+++	int err = iostr ? (strlcpy(bsdName, iostr->getCStringNoCopy(), bsdNameSize), 0) : ENOENT;
+++	service->release();
+++	return err;
+++}
+++
++ void
++ IOSetImageBoot(void)
++ {

@@ -1,0 +1,19 @@
+# VNC server for the hosted macOS that reads its framebuffer directly (/dev/xnu-fb, a local fki.ko/xnu.ko change) and
+# types into xnu.ko's input_in: no macOS Screen Sharing in between. Started and stopped with xnulinux.service; until
+# xnu.ko exports the framebuffer it exits and is restarted. Binary: ~/code/sys/xnulinux/tools/hosted/xnu-vnc, installed to
+# /usr/local/bin. Connect with `mac-gui` (or `vncviewer localhost`). See docs/setup.md.
+# Password: /etc/xnulinux/vnc-password (plain text, root 0600; mac-gui keeps its own vncpasswd -f copy).
+[Unit]
+Description=xnulinux: VNC server on the hosted macOS framebuffer
+After=xnulinux.service
+BindsTo=xnulinux.service
+RequiresMountsFor=/var/tmp
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/xnu-vnc -listen 127.0.0.1 -port 5900 -passwd-file /etc/xnulinux/vnc-password -swap-alt-cmd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=xnulinux.service

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 23 Dec 2026 01:42:18 -0800
+Subject: [PATCH 53/57] feat(tools): settings for Parallels' virtual machines
+
+xnu-bless-pvm gives each Parallels virtual machine the flag that it
+needs to run on KVM, and 3D acceleration. A launchd agent runs it when
+Parallels' list of machines changes, so new ones get them as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ docs/hosted-service.md                        |  1 +
+ tools/hosted/xnu-parallels/README.md          | 21 +++++++
+ tools/hosted/xnu-parallels/xnu-bless-pvm      | 59 +++++++++++++++++++
+ .../xnu-parallels/xnulinux.bless-pvm.plist    | 23 ++++++++
+ 4 files changed, 104 insertions(+)
+ create mode 100644 tools/hosted/xnu-parallels/README.md
+ create mode 100755 tools/hosted/xnu-parallels/xnu-bless-pvm
+ create mode 100644 tools/hosted/xnu-parallels/xnulinux.bless-pvm.plist
+
+diff --git a/docs/hosted-service.md b/docs/hosted-service.md
+index 58c44b4..a56633b 100644
+--- a/docs/hosted-service.md
++++ b/docs/hosted-service.md
+@@ -31,6 +31,7 @@ None of it is Apple's, and every artifact comes with its source.
+ | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+ | A/B slots and disk tools | `scripts/xnulinux-slot`, `xnulinux-upgrade`, `xnulinux-mkimage`, `xnulinux-powerwash`, `xnulinux-export`, `build-slot.sh`, `ipsw-tool.py`; `tools/hosted/xnu-stage-slot.py`, `xnu-mkimage-guest.py`, `xnu_guest_fs.py`, `xnu-apfs/` | GPL-2.0-only | slot switching with a trial boot and rollback, in-place macOS upgrades, new disks, factory resets and export bundles (`docs/ab-upgrade.md`); the IPSW they read is Apple's and is downloaded by the user |
+ | host shares | `tools/hosted/xnu-nfsd/` | MIT | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
++| Parallels settings | `tools/hosted/xnu-parallels/` | GPL-2.0-only | gives Parallels Desktop's virtual machines the flag they need on KVM (optional) |
+ | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
+ | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
+ 
+diff --git a/tools/hosted/xnu-parallels/README.md b/tools/hosted/xnu-parallels/README.md
+new file mode 100644
+index 0000000..6c87d1c
+--- /dev/null
++++ b/tools/hosted/xnu-parallels/README.md
+@@ -0,0 +1,21 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++# Parallels Desktop's virtual machines in the hosted macOS
++
++There is no EL2 for Hypervisor.framework here. Parallels Desktop runs its machines when a library in its VM process
++(`prl_vm_app`) carries the framework's calls to the host's KVM; that bridge is not part of this repository.
++
++A virtual machine then needs one setting: `devices.gic.hv_support=1` in its system flags has Parallels use the framework's
++interrupt controller, which the bridge backs with KVM's. Parallels emulates its own by default, and KVM does not give it
++the guest's accesses to it: the machine stops in its firmware (`ArmGicDxe.dll`, `gic version=3 (emulated)` in the
++machine's `parallels.log`).
++
++`xnu-bless-pvm` gives the setting, and 3D acceleration along with it, to each registered machine of the user that lacks
++the flag. Other flags are kept, and a machine that has the flag is not touched again. `--check` changes nothing.
++`xnulinux.bless-pvm.plist` runs it when Parallels' list of machines changes. In the guest, as root:
++
++    install -m 755 xnu-bless-pvm /usr/local/bin/
++    install -m 644 xnulinux.bless-pvm.plist /Library/LaunchAgents/
++    launchctl bootstrap gui/501 /Library/LaunchAgents/xnulinux.bless-pvm.plist    # 501: the logged-in user
++
++A new machine has its settings within a second. One started before that stops in its firmware once and runs the next time.
++What was changed is in `/tmp/xnu-bless-pvm.log`. The script needs `python3` (Xcode's command line tools).
+diff --git a/tools/hosted/xnu-parallels/xnu-bless-pvm b/tools/hosted/xnu-parallels/xnu-bless-pvm
+new file mode 100755
+index 0000000..ab9d44f
+--- /dev/null
++++ b/tools/hosted/xnu-parallels/xnu-bless-pvm
+@@ -0,0 +1,59 @@
++#!/usr/bin/python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""In the hosted macOS, as the user who owns the virtual machines: gives every Parallels virtual machine of this user the
++settings it needs to run on KVM (README.md). xnulinux.bless-pvm.plist runs it whenever Parallels' list of virtual
++machines changes; run by hand it does the same. --check only says which machines lack the settings."""
++import argparse
++import json
++import subprocess
++import sys
++import xml.etree.ElementTree as ET
++
++PRLCTL = "/usr/local/bin/prlctl"
++FLAG = "devices.gic.hv_support"
++
++
++def prlctl(*args: str) -> str:
++    r = subprocess.run([PRLCTL, *args], capture_output=True, text=True)
++    if r.returncode:
++        raise RuntimeError(f"prlctl {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
++    return r.stdout
++
++
++def system_flags(config: str) -> list[str]:
++    # prlctl can set the flags but does not list them
++    return (ET.parse(config).getroot().findtext(".//SystemFlags") or "").split()
++
++
++def bless(vm: dict, check: bool) -> bool:
++    """True if the machine had to be changed."""
++    flags = system_flags(vm["Home path"])
++    if f"{FLAG}=1" in flags:
++        return False
++    if not check:
++        flags = [f for f in flags if f.partition("=")[0] != FLAG] + [f"{FLAG}=1"]
++        # 3D only along with the flag: a machine that has the flag is not touched again, so its owner can turn 3D off
++        prlctl("set", vm["ID"], "--system-flags", "\n".join(flags), "--3d-accelerate", "highest")
++    return True
++
++
++def main() -> int:
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--check", action="store_true", help="change nothing; exit 1 if a machine lacks the settings")
++    check = p.parse_args().check
++    changed = failed = 0
++    for vm in json.loads(prlctl("list", "--all", "--info", "--json")):
++        name = vm.get("Name", vm.get("ID"))
++        try:
++            if bless(vm, check):
++                changed += 1
++                print(f"{name}: {'lacks the settings' if check else 'set'}"
++                      f"{'; takes effect at its next start' if not check and vm['State'] != 'stopped' else ''}", flush=True)
++        except (RuntimeError, OSError, ET.ParseError, KeyError) as e:
++            failed += 1
++            print(f"{name}: {e!r}", file=sys.stderr, flush=True)
++    return 1 if failed or (check and changed) else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/hosted/xnu-parallels/xnulinux.bless-pvm.plist b/tools/hosted/xnu-parallels/xnulinux.bless-pvm.plist
+new file mode 100644
+index 0000000..d07f413
+--- /dev/null
++++ b/tools/hosted/xnu-parallels/xnulinux.bless-pvm.plist
+@@ -0,0 +1,23 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++<plist version="1.0">
++<dict>
++	<key>Label</key>
++	<string>xnulinux.bless-pvm</string>
++	<key>ProgramArguments</key>
++	<array>
++		<string>/usr/local/bin/xnu-bless-pvm</string>
++	</array>
++	<key>WatchPaths</key>
++	<array>
++		<string>/Library/Preferences/Parallels/vmdirectorylist.desktop.xml</string>
++	</array>
++	<key>ThrottleInterval</key>
++	<integer>1</integer>
++	<key>StandardOutPath</key>
++	<string>/tmp/xnu-bless-pvm.log</string>
++	<key>StandardErrorPath</key>
++	<string>/tmp/xnu-bless-pvm.log</string>
++</dict>
++</plist>

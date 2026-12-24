@@ -1,0 +1,10 @@
+[Unit]
+Description=xnulinux: the host's Docker for the hosted macOS (API and published ports)
+
+[Service]
+ExecStart=%h/.local/bin/xnu-docker host
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

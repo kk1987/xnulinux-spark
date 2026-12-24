@@ -1,0 +1,1684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 23 Dec 2026 02:16:20 -0800
+Subject: [PATCH 46/57] feat(xnu-cpu-metal): command buffers in Metal's order,
+ with times
+
+- GPUStartTime, GPUEndTime and the kernel's times, also for the HUD.
+- -enqueue holds the place of a command buffer: one committed ahead of
+  others that were enqueued before it waits for them.
+- Completion handlers of a queue run one after the other, in the order
+  of the commits. They ran at once, and Parallels logged each as an
+  "execution order error". Waits for the GPU's work alone are not held
+  up by them.
+- A shared event is signalled after the copies back into memory that
+  could not be mapped. llama.cpp reads its tensors that way and got old
+  bytes: with batches of 32 tokens or more it agreed with the CPU on the
+  next token for 2% at most, now for 96% or more.
+- A refused commit ends with an error, signals its events and runs its
+  handlers; waitUntilCompleted hung on it.
+- maxBufferLength is 1 GiB, the most that XnuDrm makes. A no-copy buffer
+  of just that size no longer takes a page more.
+- Encoders made with a pass descriptor, sampler LOD clamps, stage-in
+  regions, residency sets, real heap sizes. A public method that is
+  still missing is logged and does not crash.
+
+llama_compare.sh and mlx_compare.py compare both programs' results on
+the GPU with those on the CPU.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ .../scripts/build-plugin-guest.sh             |  29 +
+ .../xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm | 585 ++++++++++++++++--
+ .../xnu-cpu-metal-bundle/XnuCpuMetalShim.h    |  33 +-
+ .../src/xnu-m2v-bridge/include/xnu_m2v.h      |   5 +
+ .../src/xnu-m2v-bridge/src/lib.rs             |  95 ++-
+ gpu/xnu-cpu-metal/test/llama_compare.sh       |  22 +
+ gpu/xnu-cpu-metal/test/mlx_compare.py         |  60 ++
+ gpu/xnu-cpu-metal/test/protocol_coverage.mm   |  63 ++
+ gpu/xnu-cpu-metal/test/test_command_buffer.mm | 255 ++++++++
+ 9 files changed, 1072 insertions(+), 75 deletions(-)
+ create mode 100755 gpu/xnu-cpu-metal/scripts/build-plugin-guest.sh
+ create mode 100755 gpu/xnu-cpu-metal/test/llama_compare.sh
+ create mode 100644 gpu/xnu-cpu-metal/test/mlx_compare.py
+ create mode 100644 gpu/xnu-cpu-metal/test/protocol_coverage.mm
+ create mode 100644 gpu/xnu-cpu-metal/test/test_command_buffer.mm
+
+diff --git a/gpu/xnu-cpu-metal/scripts/build-plugin-guest.sh b/gpu/xnu-cpu-metal/scripts/build-plugin-guest.sh
+new file mode 100755
+index 0000000..56be31d
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/scripts/build-plugin-guest.sh
+@@ -0,0 +1,29 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0-or-later
++# In the guest: the plug-in for arm64 and arm64e against a libxnu_m2v.dylib of both, and with --install both into
++# /Library/GPUBundles/XnuCpuMetal.bundle (as root; what was there is kept in /var/root/metal-<label>).
++# build-plugin-guest.sh TREE [--install LABEL]: TREE has src/ (this one) and out/libxnu_m2v.dylib.
++set -euo pipefail
++R=$1; O=$R/out; B=/Library/GPUBundles/XnuCpuMetal.bundle; SDK=$(xcrun --show-sdk-path)
++if [ "${2:-}" != --install ]; then
++  rm -f "$O/XnuCpuMetal" "$O/XnuCpuMetal.arm64" "$O/XnuCpuMetal.arm64e"   # an earlier run as root left files this one cannot write
++  for a in arm64 arm64e; do
++    clang++ -arch $a -bundle -O2 -Wno-deprecated-declarations -std=c++20 -fobjc-arc -isysroot "$SDK" -F"$SDK/System/Library/PrivateFrameworks" \
++      -I"$R/src/xnu-m2v-bridge/include" -I"$R/src/xnu-cpu-metal-bundle" "$R/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm" \
++      -L"$O" -lxnu_m2v -Wl,-rpath,@loader_path/../Frameworks -framework Foundation -framework Metal -framework IOKit \
++      -framework IOSurface -framework IOGPU -o "$O/XnuCpuMetal.$a" &
++    pids="${pids:-} $!"
++  done
++  for p in $pids; do wait "$p"; done
++  lipo -create "$O/XnuCpuMetal.arm64" "$O/XnuCpuMetal.arm64e" -output "$O/XnuCpuMetal"
++  codesign -s - --force "$O/XnuCpuMetal"; lipo -info "$O/XnuCpuMetal"
++  exit 0
++fi
++K=/var/root/metal-$3
++[ ! -e "$K" ] || { echo "$K is there already" >&2; exit 1; }
++cp -R "$B" "$K"
++# Moved into place: the running processes keep the files they have mapped
++for f in "Frameworks/libxnu_m2v.dylib" "MacOS/XnuCpuMetal"; do
++  cp "$O/$(basename "$f")" "$B/Contents/$f.new"; mv -f "$B/Contents/$f.new" "$B/Contents/$f"
++done
++codesign -s - --force "$B"; echo "installed; the old one is in $K"
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index 72b5438..98163f6 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -23,6 +23,8 @@
+ #include <atomic>
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
++#include <mach/mach_time.h>
++#include <time.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -33,6 +35,7 @@
+ #include <deque>
+ #include <functional>
+ #include <memory>
++#include <condition_variable>
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
+@@ -920,6 +923,7 @@ static id xcmIOSurfaceWriterThrough(IOSurfaceRef surf, id texture) {
+ }
+ 
+ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf);
++static void xcmFinishCommandBuffer(id cmdBuf);
+ 
+ static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
+     if (!surf) return;
+@@ -941,12 +945,8 @@ static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
+             if (w) [writers addObject:w];
+         }
+     }
+-    for (id writer in writers) {
+-        if ([writer respondsToSelector:@selector(waitUntilCompleted)] &&
+-            [(id<MTLCommandBuffer>)writer status] >= MTLCommandBufferStatusCommitted) {
+-            [(id<MTLCommandBuffer>)writer waitUntilCompleted];
+-        }
+-    }
++    // Not for their completion handlers: this is called while the app encodes, and it may hold a lock that they take
++    for (id writer in writers) xcmFinishCommandBuffer(writer);
+     if (writers.count > 1) {
+         std::lock_guard<std::mutex> lk(gIOSurfaceWriterLock);
+         auto e = gIOSurfaceEarlierWriters.find(sid);
+@@ -1423,6 +1423,8 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td)
+ - (id<MTLDevice>)device { return _device; }
+ - (NSString *)name { return _name; }
+ - (MTLFunctionType)functionType { return _functionType; }
++- (MTLPatchType)patchType { return MTLPatchTypeNone; }
++- (NSInteger)patchControlPointCount { return -1; }
+ - (NSArray *)vertexAttributes { return @[]; }
+ - (NSArray *)stageInputAttributes { return @[]; }
+ - (NSDictionary *)functionConstantsDictionary { return @{}; }
+@@ -2286,6 +2288,7 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
+ }
+ - (void)dealloc { if (_handle) { xm2v_depth_stencil_release(_handle); _handle = nullptr; } }
+ - (id<MTLDevice>)device { return _device; }
++- (MTLResourceID)gpuResourceID { return MTLResourceID{}; }   // argument buffers of depth-stencil states are not built
+ @end
+ 
+ @interface XcmEvent : XcmObject {
+@@ -2321,11 +2324,21 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
+ - (NSString *)label { return _label; }
+ @end
+ 
++static void xcmFinishFallbackCopies(XcmCommandBuffer *cb);
++static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb);
++
++// The GPU signals an event when its own work is done. What it wrote to memory that is copied (-[XcmBuffer
++// mirrorsHostMemory]) is then still on its way to the app, which may read it as soon as it sees the value: whoever asks
++// for the value first finishes the copies of the command buffers that ran before the signal.
+ @interface XcmSharedEvent : XcmObject {
+ @public
+     Xm2vSharedEvent *_handle;
++    id _device;
++    NSMutableArray<NSArray *> *_copiesOwed;   // [value, command buffers]
+ }
+-- (instancetype)initWithHandle:(Xm2vSharedEvent *)h;
++- (instancetype)initWithHandle:(Xm2vSharedEvent *)h device:(id)dev;
++- (void)oweCopiesOf:(NSArray<XcmCommandBuffer *> *)buffers atValue:(uint64_t)value;
++- (void)finishCopiesUpTo:(uint64_t)value;
+ @end
+ 
+ static void xcmSharedEventNotified(void *context, uint64_t value) {
+@@ -2333,22 +2346,51 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+     id<MTLSharedEvent> event = job[0];
+     dispatch_queue_t queue = job[1];
+     MTLSharedEventNotificationBlock block = job[2];
+-    dispatch_async(queue, ^{ block(event, value); });
++    dispatch_async(queue, ^{
++        [(XcmSharedEvent *)event finishCopiesUpTo:value];
++        block(event, value);
++    });
+ }
+ 
+ @implementation XcmSharedEvent
+-- (instancetype)initWithHandle:(Xm2vSharedEvent *)h {
+-    if ((self = [super init])) { _handle = h; }
++- (instancetype)initWithHandle:(Xm2vSharedEvent *)h device:(id)dev {
++    if ((self = [super init])) { _handle = h; _device = dev; }
+     return self;
+ }
+ - (void)dealloc { if (_handle) { xm2v_shared_event_release(_handle); _handle = nullptr; } }
+-- (id<MTLDevice>)device { return nil; }
+-- (uint64_t)signaledValue { return _handle ? xm2v_shared_event_signaled_value(_handle) : 0; }
++- (id<MTLDevice>)device { return _device; }
++- (void)oweCopiesOf:(NSArray<XcmCommandBuffer *> *)buffers atValue:(uint64_t)value {
++    @synchronized(self) {
++        if (!_copiesOwed) _copiesOwed = [NSMutableArray array];
++        // Those the completion thread has done meanwhile: an event only the GPU waits for would collect them
++        [_copiesOwed filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSArray *owed, NSDictionary *) {
++            for (XcmCommandBuffer *cb in owed[1]) if (!xcmFallbackCopiesDone(cb)) return YES;
++            return NO;
++        }]];
++        [_copiesOwed addObject:@[@(value), buffers]];
++    }
++}
++- (void)finishCopiesUpTo:(uint64_t)value {
++    NSArray<NSArray *> *owed = nil;
++    @synchronized(self) { owed = _copiesOwed.count ? [_copiesOwed copy] : nil; }
++    for (NSArray *o in owed) {
++        if ([o[0] unsignedLongLongValue] > value) continue;
++        for (XcmCommandBuffer *cb in o[1]) xcmFinishFallbackCopies(cb);
++        @synchronized(self) { [_copiesOwed removeObjectIdenticalTo:o]; }
++    }
++}
++- (uint64_t)signaledValue {
++    const uint64_t value = _handle ? xm2v_shared_event_signaled_value(_handle) : 0;
++    [self finishCopiesUpTo:value];
++    return value;
++}
+ - (void)setSignaledValue:(uint64_t)value {
+     if (_handle) xm2v_shared_event_set_signaled_value(_handle, value);
+ }
+ - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {
+-    return _handle ? (xm2v_shared_event_wait_until(_handle, value, milliseconds) ? YES : NO) : NO;
++    if (!_handle || !xm2v_shared_event_wait_until(_handle, value, milliseconds)) return NO;
++    [self finishCopiesUpTo:value];
++    return YES;
+ }
+ - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
+     if (!_handle || !block) return;
+@@ -2457,8 +2499,67 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+ }
+ @end
+ 
++// A residency set. Every Vulkan allocation is resident from when it is made to when it is freed, so there is nothing to
++// ask of the GPU: it keeps what the app adds alive and answers for it. Additions and removals count from -commit on.
++@interface XcmResidencySet : XcmObject {
++@public
++    id _device;
++    NSMutableSet *_pending, *_committed;
++}
++- (instancetype)initWithDevice:(id)dev label:(NSString *)label capacity:(NSUInteger)capacity;
++@end
++
++@implementation XcmResidencySet
++- (instancetype)initWithDevice:(id)dev label:(NSString *)label capacity:(NSUInteger)capacity {
++    if ((self = [super init])) {
++        _device = dev;
++        self.label = label;
++        _pending = [NSMutableSet setWithCapacity:capacity];
++        _committed = [NSMutableSet setWithCapacity:capacity];
++    }
++    return self;
++}
++- (id<MTLDevice>)device { return _device; }
++- (void)requestResidency {}
++- (void)endResidency {}
++- (void)addAllocation:(id<MTLAllocation>)allocation {
++    if (allocation) @synchronized(self) { [_pending addObject:allocation]; }
++}
++- (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
++    for (NSUInteger i = 0; i < count; i++) [self addAllocation:allocations[i]];
++}
++- (void)removeAllocation:(id<MTLAllocation>)allocation {
++    if (allocation) @synchronized(self) { [_pending removeObject:allocation]; }
++}
++- (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
++    for (NSUInteger i = 0; i < count; i++) [self removeAllocation:allocations[i]];
++}
++- (void)removeAllAllocations { @synchronized(self) { [_pending removeAllObjects]; } }
++- (BOOL)containsAllocation:(id<MTLAllocation>)allocation {
++    @synchronized(self) { return allocation && [_pending containsObject:allocation]; }
++}
++- (NSArray *)allAllocations { @synchronized(self) { return _pending.allObjects; } }
++- (NSUInteger)allocationCount { @synchronized(self) { return _pending.count; } }
++- (uint64_t)allocatedSize {
++    uint64_t size = 0;
++    @synchronized(self) { for (id<MTLAllocation> a in _committed) size += a.allocatedSize; }
++    return size;
++}
++- (void)commit { @synchronized(self) { [_committed setSet:_pending]; } }
++@end
++
+ /* ======================== Forward declaration for CommandBuffer ======================== */
+ 
++// The place of a command buffer in its queue's order, from -enqueue (or a commit behind one that has only been enqueued)
++@interface XcmOrderSlot : NSObject {
++@public
++    XcmCommandBuffer *_ready;   // committed, and waiting for those before it
++    BOOL _abandoned;            // released without a commit: nothing to wait for
++}
++@end
++@implementation XcmOrderSlot
++@end
++
+ @interface XcmCommandBuffer : XcmObject {
+ @public
+     Xm2vCommandBuffer *_handle;
+@@ -2476,15 +2577,33 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+     BOOL _iosurfaceFlushed;
+     BOOL _retainedReleased;
+     BOOL _displayOnly;   // every surface it draws is a framebuffer the display waits for by itself (-[XcmTexture displayFenced])
++    BOOL _drewSurfaces;  // it draws IOSurfaces (set at the commit)
++    std::atomic<bool> _refused;   // the runtime took the commit back: it ends with an error, not submitted
++    NSString *_refusal;           // its text, set before _refused
++    NSMutableArray *_signals;     // the shared events it signals as it ends, each with its value
++    NSUInteger _signalsBeforeWait;   // how many of them come before a wait for an event in it
++    XcmOrderSlot *_slot;          // under gOrderLock
++    std::atomic<bool> _held;      // committed by the app, not yet given to the runtime (_slot)
++    NSMutableArray *_usedSurfaces;   // video frames it reads, in use from the commit to its end
++    BOOL _pacingOpen;             // reported to FramePacing (the Metal performance HUD) as created, not yet as completed
+     NSUInteger _protectionOptions;
++    BOOL _ordered, _ended, _delivered;   // has handlers and is in its queue's _undelivered; its work is done; they have run.
++                                         // Under the queue's _deliveryLock
+ }
+ - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q;
+ - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex;
+ - (void)markDirtyFallbackBuffer:(XcmBuffer *)buf;
+ - (void)finishFallbackCopies;
+ - (void)retainResource:(id)obj;
++- (void)_commitNow;
++- (void)_deliver;
+ @end
+ 
++static std::mutex gOrderLock;
++static std::condition_variable gOrderChanged;   // a held command buffer went to the runtime
++static std::mutex gCopiesLock;
++static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with GPU writes to copied memory; in commit order
++
+ /* ======================== Encoders ======================== */
+ 
+ @interface XcmComputeEncoder : XcmObject {
+@@ -2573,6 +2692,25 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+     for (NSUInteger i = 0; i < range.length; i++)
+         [self setSamplerState:samplers[i] atIndex:range.location + i];
+ }
++- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {
++    if (!_handle) return;
++    Xm2vSampler *sh = nullptr;
++    if (sampler && [(id)sampler isKindOfClass:[XcmSampler class]]) {
++        [_cmdBuf retainResource:sampler];
++        sh = ((XcmSampler *)sampler)->_handle;
++    }
++    xm2v_compute_encoder_set_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index);
++}
++- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins lodMaxClamps:(const float *)lodMaxs
++               withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; i++)
++        [self setSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
++}
++- (void)setStageInRegion:(MTLRegion)region {
++    const uint32_t origin[3] = {(uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z};
++    const uint32_t size[3] = {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth};
++    if (_handle) xm2v_compute_encoder_set_stage_in_region(_handle, origin, size);
++}
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+     if (_handle) xm2v_compute_encoder_set_threadgroup_memory_length(_handle, (uint32_t)length, (uint32_t)index);
+ }
+@@ -2598,6 +2736,9 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+ }
+ - (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+ - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
++// Every encoder is a serial one, whose dispatches the runtime orders by the resources they use
++- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
++- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count { (void)resources; (void)count; }
+ - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+     if (!_handle || ![(id)indirectBuffer isKindOfClass:[XcmBuffer class]]) return;
+@@ -2820,6 +2961,16 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+     }
+     xm2v_render_encoder_set_vertex_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index);
+ }
++- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins
++                    lodMaxClamps:(const float *)lodMaxs withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; i++)
++        [self setFragmentSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
++}
++- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins
++                  lodMaxClamps:(const float *)lodMaxs withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; i++)
++        [self setVertexSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
++}
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)texIdx
+               samplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
+             atSamplerIndex:(NSUInteger)sampIdx {
+@@ -3221,12 +3372,116 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
+ static std::mutex gDisplayFrameLock;
+ static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
+ 
++// FramePacing.framework counts a process's command buffers and GPU time for the Metal performance HUD (MTL_HUD_ENABLED=1).
++// Metal reports its own drivers' command buffers there through four C functions, looked up where the framework is loaded.
++// Times are mach_absolute_time ticks. After the OnePlus port's FramePacing.h (MIT).
++struct XcmFramePacing {
++    void (*created)(void *token, uint64_t time);
++    void (*committed)(void *token);
++    void (*scheduled)(void *token, uint64_t kernelStart, uint64_t kernelEnd);
++    void (*completed)(void *token, uint64_t gpuStart, uint64_t gpuEnd);
++};
++static const XcmFramePacing *xcmFramePacing() {
++    static XcmFramePacing hooks;
++    static bool present;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        if (!strcmp(getprogname(), "WindowServer")) return;
++        hooks.created = (void (*)(void *, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCreated");
++        hooks.committed = (void (*)(void *))dlsym(RTLD_DEFAULT, "FPCommandBufferCommitted");
++        hooks.scheduled = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferScheduled");
++        hooks.completed = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCompleted");
++        present = hooks.created && hooks.committed && hooks.scheduled && hooks.completed;
++    });
++    return present ? &hooks : nullptr;
++}
++static uint64_t xcmMachTicks(uint64_t nanoseconds) {
++    static mach_timebase_info_data_t base;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ mach_timebase_info(&base); });
++    return (uint64_t)((unsigned __int128)nanoseconds * base.denom / base.numer);
++}
++
+ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
+     XcmCommandBuffer *cb = (XcmCommandBuffer *)cmdBuf;
+     @synchronized(cb) { return cb->_iosurfaceFlushed; }
+ }
+ 
++static void xcmFinishCommandBuffer(id cmdBuf) {
++    if ([cmdBuf isKindOfClass:[XcmCommandBuffer class]] && [(id<MTLCommandBuffer>)cmdBuf status] >= MTLCommandBufferStatusCommitted)
++        [(XcmCommandBuffer *)cmdBuf finishFallbackCopies];
++}
++
++@interface XcmQueue : XcmObject {
++@public
++    Xm2vQueue *_handle;
++    id _device;
++    NSUInteger _gpuPriority;
++    NSUInteger _bgGpuPriority;
++    dispatch_queue_t _submissionQueue;
++    dispatch_queue_t _completionQueue;
++    NSMutableArray<XcmOrderSlot *> *_order;   // enqueued and not yet with the runtime; under gOrderLock
++    BOOL _committing;                         // a thread is giving the first of them to it
++    std::mutex _commitLock;                   // the order of the runtime's commits is that of _undelivered
++    std::mutex _deliveryLock;
++    std::condition_variable _deliveredOne;
++    NSMutableArray<XcmCommandBuffer *> *_undelivered;   // committed, with handlers that have not run
++    pthread_t _deliverer;                     // the thread that runs handlers now
++}
++- (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev;
++@end
++
++// The handlers of a queue's command buffers run one command buffer after the other, in the order of the commits, as Metal's
++// do (Parallels checks). The work of several is waited for at once, each on its own thread; whichever ends, a thread that
++// finds the first in line ended runs the handlers of all that have. With `last`, it runs them up to that one, also from
++// within a handler of the same queue.
++static void xcmDeliverInOrder(XcmQueue *q, XcmCommandBuffer *last) {
++    const pthread_t me = pthread_self();
++    std::unique_lock<std::mutex> lk(q->_deliveryLock);
++    const BOOL nested = q->_deliverer && pthread_equal(q->_deliverer, me);
++    if (nested ? !last : q->_deliverer != nullptr) return;   // the thread that is at it goes on with what has ended now
++    q->_deliverer = me;
++    while (!(nested && last->_delivered)) {
++        XcmCommandBuffer *next = q->_undelivered.firstObject;
++        if (!next || !next->_ended) break;
++        [q->_undelivered removeObjectAtIndex:0];
++        lk.unlock();
++        @autoreleasepool { [next _deliver]; }
++        lk.lock();
++        next->_delivered = YES;
++        q->_deliveredOne.notify_all();
++    }
++    if (!nested) q->_deliverer = nullptr;
++}
++
++// Gives the runtime the command buffers at the head of the queue's order that the app has committed
++static void xcmCommitInOrder(XcmQueue *q) {
++    for (;;) {
++        XcmCommandBuffer *next = nil;
++        XcmOrderSlot *head = nil;
++        {
++            std::lock_guard<std::mutex> lk(gOrderLock);
++            if (q->_committing) return;   // that thread goes on with what is ready now
++            while ((head = q->_order.firstObject) && head->_abandoned) [q->_order removeObjectAtIndex:0];
++            if (!head || !head->_ready) return;
++            next = head->_ready;
++            head->_ready = nil;
++            [q->_order removeObjectAtIndex:0];
++            q->_committing = YES;
++        }
++        [next _commitNow];
++        {
++            std::lock_guard<std::mutex> lk(gOrderLock);
++            q->_committing = NO;
++            next->_held.store(false, std::memory_order_release);
++        }
++        gOrderChanged.notify_all();
++    }
++}
++static void xcmFinishFallbackCopies(XcmCommandBuffer *cb) { [cb finishFallbackCopies]; }
++static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { return cb->_iosurfaceFlushed; } }
++
+ @implementation XcmCommandBuffer
+ - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q {
+     if ((self = [super init])) {
+@@ -3238,16 +3493,45 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         _dirtyIOSurfaceTextures = [NSMutableArray array];
+         _retainedResources = [NSMutableArray array];
+         _handlersGroup = dispatch_group_create();
++        if (const XcmFramePacing *pacing = xcmFramePacing()) {
++            _pacingOpen = YES;
++            pacing->created((__bridge void *)self, mach_absolute_time());
++        }
+     }
+     return self;
+ }
+-- (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
++- (void)dealloc {
++    if (_slot && !_committed) {
++        { std::lock_guard<std::mutex> lk(gOrderLock); _slot->_abandoned = YES; }
++        xcmCommitInOrder((XcmQueue *)_queue);
++    }
++    if (_pacingOpen) xcmFramePacing()->completed((__bridge void *)self, 0, 0);
++    [self _dropUsedSurfaces];
++    if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; }
++}
+ - (void)retainResource:(id)obj {
+     if (!obj) return;
+     @synchronized(self) {
+         if (!_retainedReleased) [_retainedResources addObject:obj];
+     }
+ }
++// The GPU reads a video frame (a surface of several planes) where the decoder wrote it. Its pool takes a surface back when
++// nobody uses it, and an app may drop its frame right after the commit: the use count says the frame is still read.
++- (void)_useSurface:(IOSurfaceRef)surface {
++    if (!surface || IOSurfaceGetPlaneCount(surface) < 2) return;
++    @synchronized(self) {
++        if (!_usedSurfaces) _usedSurfaces = [NSMutableArray array];
++        if ([_usedSurfaces indexOfObjectIdenticalTo:(__bridge id)surface] != NSNotFound) return;
++        [_usedSurfaces addObject:(__bridge id)surface];
++        IOSurfaceIncrementUseCount(surface);
++    }
++}
++- (void)_dropUsedSurfaces {
++    @synchronized(self) {
++        for (id surface in _usedSurfaces) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
++        _usedSurfaces = nil;
++    }
++}
+ - (void)markDirtyFallbackBuffer:(XcmBuffer *)buf {
+     if (!buf || ![buf mirrorsHostMemory]) return;
+     @synchronized(self) {
+@@ -3272,11 +3556,34 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+ - (BOOL)retainedReferences { return YES; }
+ - (NSUInteger)protectionOptions { return _protectionOptions; }
+ - (void)setProtectionOptions:(NSUInteger)opts { _protectionOptions = opts; }
+-- (CFTimeInterval)GPUStartTime { return 0.0; }
+-- (CFTimeInterval)GPUEndTime { return 0.0; }
+-- (CFTimeInterval)kernelStartTime { return 0.0; }
+-- (CFTimeInterval)kernelEndTime { return 0.0; }
++// The runtime's times (kernel start and end, GPU start and end) on Metal's clock, which stands still while the system
++// sleeps where the runtime's (CLOCK_MONOTONIC_RAW) goes on. Nanoseconds; 0 for one not known yet.
++- (void)_times:(uint64_t[4])out {
++    memset(out, 0, 4 * sizeof(uint64_t));
++    if (!_handle || !xm2v_command_buffer_times(_handle, out)) return;
++    const uint64_t raw = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), up = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t slept = raw > up ? raw - up : 0;
++    for (int i = 0; i < 4; i++)
++        if (out[i]) out[i] = out[i] > slept ? out[i] - slept : 0;
++}
++- (CFTimeInterval)kernelStartTime { uint64_t t[4]; [self _times:t]; return (double)t[0] * 1e-9; }
++- (CFTimeInterval)kernelEndTime { uint64_t t[4]; [self _times:t]; return (double)t[1] * 1e-9; }
++- (CFTimeInterval)GPUStartTime { uint64_t t[4]; [self _times:t]; return (double)t[2] * 1e-9; }
++- (CFTimeInterval)GPUEndTime { uint64_t t[4]; [self _times:t]; return (double)t[3] * 1e-9; }
++- (void)_reportPacingOnce {
++    @synchronized(self) {
++        if (!_pacingOpen) return;
++        _pacingOpen = NO;
++    }
++    uint64_t t[4];
++    [self _times:t];
++    const XcmFramePacing *pacing = xcmFramePacing();
++    pacing->scheduled((__bridge void *)self, xcmMachTicks(t[0]), xcmMachTicks(t[1]));
++    pacing->completed((__bridge void *)self, xcmMachTicks(t[2]), xcmMachTicks(t[3]));
++}
+ - (MTLCommandBufferStatus)status {
++    if (_refused.load(std::memory_order_acquire)) return MTLCommandBufferStatusError;
++    if (_held.load(std::memory_order_acquire)) return MTLCommandBufferStatusCommitted;
+     return _handle ? (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) : MTLCommandBufferStatusError;
+ }
+ - (NSError *)error {
+@@ -3285,7 +3592,8 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         // call failed last on this thread (a function a library does not have, long ago), not this failure.
+         char buf[512] = {};
+         NSString *text = nil;
+-        if (_handle && xm2v_command_buffer_error(_handle, buf, sizeof(buf)) > 0) {
++        if (_refused.load(std::memory_order_acquire)) text = _refusal;
++        else if (_handle && xm2v_command_buffer_error(_handle, buf, sizeof(buf)) > 0) {
+             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: command buffer error (cb=%p): %{public}s", (__bridge void *)self, buf);
+             text = [NSString stringWithUTF8String:buf];
+         }
+@@ -3294,7 +3602,21 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     }
+     return nil;
+ }
+-- (void)enqueue {}
++// Command buffers run in the order they were enqueued, a commit enqueuing one that was not. The runtime's order is that
++// of its commits: one committed before those enqueued ahead of it is held until they are.
++- (void)enqueue {
++    XcmQueue *q = (XcmQueue *)_queue;
++    std::lock_guard<std::mutex> lk(gOrderLock);
++    if (_slot || _committed || !q) return;
++    _slot = [XcmOrderSlot new];
++    if (!q->_order) q->_order = [NSMutableArray array];
++    [q->_order addObject:_slot];
++}
++- (void)_waitUntilCommitted {
++    if (!_held.load(std::memory_order_acquire)) return;
++    std::unique_lock<std::mutex> lk(gOrderLock);
++    gOrderChanged.wait(lk, [&] { return !_held.load(std::memory_order_acquire); });
++}
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+     if (!block) return;
+     @synchronized(self) {
+@@ -3325,6 +3647,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     @synchronized(self) {
+         if (_iosurfaceFlushed) return;
+         _iosurfaceFlushed = YES;
++        [self _dropUsedSurfaces];
+         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
+             [tex syncToIOSurface];
+             if (_displayOnly) [tex displayWriteDone];
+@@ -3337,12 +3660,17 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+                 if (buf->_pendingFallbackCB == self) buf->_pendingFallbackCB = nil;
+             }
+         }
+-        [_dirtyFallbackBuffers removeAllObjects];
++        if (_dirtyFallbackBuffers.count) {
++            [_dirtyFallbackBuffers removeAllObjects];
++            std::lock_guard<std::mutex> lk(gCopiesLock);
++            [gCopiesPending removeObjectIdenticalTo:self];
++        }
+     }
+ }
+ - (void)_fireHandlersOnce {
+     NSArray<MTLCommandBufferHandler> *sched = nil;
+     NSArray<MTLCommandBufferHandler> *comp = nil;
++    NSArray *signals = nil;
+     BOOL shouldRun = NO;
+     @synchronized(self) {
+         if (!_handlersFired) {
+@@ -3351,7 +3679,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+             comp = [_completedHandlers copy];
+             [_scheduledHandlers removeAllObjects];
+             [_completedHandlers removeAllObjects];
+-            if (sched.count || comp.count) {
++            // No GPU work will signal a refused command buffer's shared events, and whoever waits for one would wait
++            // forever: they are signalled here (as the OPPO port does, UniXNU cba2db9).
++            if (_refused.load(std::memory_order_acquire)) signals = _signals;
++            _signals = nil;
++            if (sched.count || comp.count || signals.count) {
+                 shouldRun = YES;
+                 _handlersThread = pthread_self();
+                 dispatch_group_enter(_handlersGroup);
+@@ -3360,6 +3692,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     }
+     if (shouldRun) {
+         for (MTLCommandBufferHandler h in sched) h((id<MTLCommandBuffer>)self);
++        for (NSArray *signal in signals) {
++            XcmSharedEvent *event = signal[0];
++            const uint64_t value = [signal[1] unsignedLongLongValue];
++            if (event.signaledValue < value) event.signaledValue = value;
++        }
+         for (MTLCommandBufferHandler h in comp) h((id<MTLCommandBuffer>)self);
+         @synchronized(self) {
+             _handlersThread = nullptr;
+@@ -3402,20 +3739,39 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+ // For the next command buffer's commit: the GPU's bytes are back in the app's memory. The completion handlers are left
+ // to their own thread; the app may hold a lock here that they take.
+ - (void)finishFallbackCopies {
+-    if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
++    [self _waitUntilCommitted];
++    if (_handle && !_refused.load(std::memory_order_acquire)) xm2v_command_buffer_wait_until_completed(_handle, 0);
+     [self _flushIOSurfacesOnce];
+ }
+ - (void)commit {
++    XcmQueue *q = (XcmQueue *)_queue;
++    @synchronized(self) {
++        if (_committed) return;
++        _committed = YES;
++    }
++    BOOL inOrder = NO;   // not _held, which another thread clears once it has given this one to the runtime
++    {
++        std::lock_guard<std::mutex> lk(gOrderLock);
++        if (q && (q->_order.count || q->_committing)) {
++            if (!_slot) { _slot = [XcmOrderSlot new]; [q->_order addObject:_slot]; }
++            _slot->_ready = self;
++            _held.store(true, std::memory_order_release);
++            inOrder = YES;
++        }
++    }
++    if (inOrder) xcmCommitInOrder(q);
++    else [self _commitNow];
++}
++- (void)_commitNow {
++    XcmQueue *q = (XcmQueue *)_queue;
+     BOOL needsWait = NO;
+     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
+     NSArray *retSnapshot = nil;
+     @synchronized(self) {
+-        if (_committed) return;
+-        _committed = YES;
+         nSched = _scheduledHandlers.count;
+         nComp = _completedHandlers.count;
+         nDirty = _dirtyIOSurfaceTextures.count;
+-        _displayOnly = nDirty > 0;
++        _displayOnly = _drewSurfaces = nDirty > 0;
+         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
+             if (![tex displayFenced]) { _displayOnly = NO; break; }
+         }
+@@ -3427,6 +3783,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         needsWait = (nSched || nComp || nDirty || nRet);
+     }
+     for (id res in retSnapshot) {
++        if ([res isKindOfClass:[XcmTexture class]]) [self _useSurface:((XcmTexture *)res)->_iosurface];
+         XcmBuffer *xb = [res isKindOfClass:[XcmBuffer class]] ? (XcmBuffer *)res
+                       : [res isKindOfClass:[XcmTexture class]] ? ((XcmTexture *)res)->_buffer : nil;
+         if (!xb || ![xb mirrorsHostMemory]) continue;
+@@ -3435,18 +3792,57 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         if (prev && prev != self) [prev finishFallbackCopies];
+         [xb syncFromFallbackHostMemory];
+     }
++    NSArray *signals = nil;
++    NSUInteger beforeWait = 0;
++    BOOL copies = NO;
+     @synchronized(self) {
+         for (XcmBuffer *xb in _dirtyFallbackBuffers) {
+             [xb takeFallbackShadow];
+             @synchronized(xb) { xb->_pendingFallbackCB = self; }
+         }
++        copies = _dirtyFallbackBuffers.count > 0;
++        signals = [_signals copy];
++        beforeWait = _signalsBeforeWait;
++    }
++    if (copies) needsWait = YES;
++    if (copies || signals.count) {
++        NSMutableArray<XcmCommandBuffer *> *before = [NSMutableArray array];
++        {
++            std::lock_guard<std::mutex> lk(gCopiesLock);
++            for (XcmCommandBuffer *cb in gCopiesPending) if (cb->_queue == _queue) [before addObject:cb];
++            if (copies) {
++                if (!gCopiesPending) gCopiesPending = [NSMutableArray array];
++                [gCopiesPending addObject:self];
++            }
++        }
++        for (NSUInteger i = 0; i < signals.count; i++) {
++            // One that waits for an event after the signal may end only when the app, having seen the signal, goes on
++            NSArray *owed = copies && i >= beforeWait ? [before arrayByAddingObject:self] : [before copy];
++            if (owed.count) [(XcmSharedEvent *)signals[i][0] oweCopiesOf:owed atValue:[signals[i][1] unsignedLongLongValue]];
++        }
+     }
+     if (xcmTraceOn()) fprintf(stderr, "XCM commit cb=%p sched=%lu comp=%lu dirty=%lu ret=%lu\n",
+                               (__bridge void *)self, (unsigned long)nSched,
+                               (unsigned long)nComp, (unsigned long)nDirty, (unsigned long)nRet);
+     if (_handle) {
+-        bool ok = xm2v_command_buffer_commit(_handle);
+-        if (!ok) fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, xm2v_last_error());
++        if (_pacingOpen) xcmFramePacing()->committed((__bridge void *)self);
++        std::unique_lock<std::mutex> order;
++        if (q) order = std::unique_lock<std::mutex>(q->_commitLock);
++        const bool taken = xm2v_command_buffer_commit(_handle);
++        if (!taken) {
++            const char *why = xm2v_last_error();
++            fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, why);
++            _refusal = [NSString stringWithUTF8String:why ?: ""] ?: @"commit refused";
++            _refused.store(true, std::memory_order_release);
++            needsWait = YES;   // its events and handlers
++        }
++        if (q && (nSched || nComp || (!taken && signals.count))) {
++            std::lock_guard<std::mutex> lk(q->_deliveryLock);
++            if (!q->_undelivered) q->_undelivered = [NSMutableArray array];
++            [q->_undelivered addObject:self];
++            _ordered = YES;
++        }
++        if (_pacingOpen) needsWait = YES;
+     }
+     if (_displayOnly) {
+         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+@@ -3458,7 +3854,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         static dispatch_once_t once;
+         dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait", DISPATCH_QUEUE_CONCURRENT); });
+         dispatch_async(waitQ, ^{
+-            if (_handle) {
++            if (_handle && !_refused.load(std::memory_order_acquire)) {
+                 bool wok = xm2v_command_buffer_wait_until_completed(_handle, 0);
+                 uint32_t st = xm2v_command_buffer_status(_handle);
+                 if (!wok || xcmTraceOn()) {
+@@ -3469,23 +3865,37 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+                 }
+             }
+             [self _flushIOSurfacesOnce];
+-            [self _fireHandlersOnce];
+-            [self _releaseRetainedResourcesOnce];
++            [self _end];
+         });
+     }
+ }
+-- (void)commitAndWaitUntilSubmitted {
++// SkyLight commits a capture of the screen this way and reads the surface next. As -waitUntilScheduled, a surface another
++// process may read is waited for to the end, but without the completion handlers: they may need this thread.
++- (BOOL)commitAndWaitUntilSubmitted {
+     [self commit];
+-}
++    [self _waitUntilCommitted];
++    BOOL wait = NO, displayOnly = NO;
++    @synchronized(self) { displayOnly = _displayOnly; wait = _drewSurfaces && !_displayOnly; }
++    if (wait) [self finishFallbackCopies];
++    else if (displayOnly) [self waitUntilScheduled];
++    return self.status != MTLCommandBufferStatusError;
++}
++// The deadline is a hint for the GPU's scheduler
++- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline { (void)deadline; return [self commitAndWaitUntilSubmitted]; }
++- (void)commitWithDeadline:(uint64_t)deadline { (void)deadline; [self commit]; }
+ // WindowServer asks this of each frame before it swaps the framebuffer. A frame that draws nothing but framebuffers the
+ // display waits for is scheduled once committed; it waits for the frame before it instead, so that the frames in flight
+ // stay at two. Anything else that draws a surface is still waited for to the end: its reader may be another process,
+ // which has only the surface's memory.
+ - (void)waitUntilScheduled {
++    [self _waitUntilCommitted];
+     BOOL displayOnly = NO;
+     @synchronized(self) { displayOnly = _committed && _displayOnly; }
+     if (!displayOnly) {
+-        [self waitUntilCompleted];
++        BOOL handlers = NO;
++        @synchronized(self) { handlers = _scheduledHandlers.count > 0; }
++        if (handlers) [self waitUntilCompleted];   // they run along with the completion handlers
++        else [self finishFallbackCopies];
+         return;
+     }
+     XcmCommandBuffer *previous = nil;
+@@ -3493,14 +3903,50 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+         if (gDisplayFrameLast == self) previous = gDisplayFramePrevious;
+     }
+-    if (previous) [previous waitUntilCompleted];
++    if (previous) [previous finishFallbackCopies];
+ }
+-- (void)waitUntilCompleted {
+-    if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
+-    [self _flushIOSurfacesOnce];
++- (void)_deliver {
++    [self _reportPacingOnce];
+     [self _fireHandlersOnce];
+     [self _releaseRetainedResourcesOnce];
+ }
++// The work is done and in the app's memory: its handlers run when those of the command buffers before it have
++- (void)_end {
++    XcmQueue *q = (XcmQueue *)_queue;
++    if (!_ordered) { [self _deliver]; return; }
++    {
++        std::lock_guard<std::mutex> lk(q->_deliveryLock);
++        _ended = YES;
++    }
++    xcmDeliverInOrder(q, nil);
++}
++// Returns when the handlers have run, and so have those of the command buffers before it. It does not count on the threads
++// of -_commitNow: an app that waits on all the threads it may have leaves none for them.
++- (void)waitUntilCompleted {
++    [self finishFallbackCopies];
++    if (_ordered) {
++        XcmQueue *q = (XcmQueue *)_queue;
++        NSArray<XcmCommandBuffer *> *before = nil;
++        {
++            std::lock_guard<std::mutex> lk(q->_deliveryLock);
++            const NSUInteger at = [q->_undelivered indexOfObjectIdenticalTo:self];
++            if (at != NSNotFound) before = [q->_undelivered subarrayWithRange:NSMakeRange(0, at + 1)];
++        }
++        for (XcmCommandBuffer *cb in before) [cb finishFallbackCopies];
++        BOOL nested = NO;
++        {
++            std::lock_guard<std::mutex> lk(q->_deliveryLock);
++            for (XcmCommandBuffer *cb in before) cb->_ended = YES;
++            nested = q->_deliverer && pthread_equal(q->_deliverer, pthread_self());
++        }
++        if (before) xcmDeliverInOrder(q, self);   // else its handlers have run, or run now
++        if (!nested) {
++            std::unique_lock<std::mutex> lk(q->_deliveryLock);
++            q->_deliveredOne.wait(lk, [&] { return _delivered; });
++        }
++    }
++    [self _deliver];
++}
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+     if (!_handle) return nil;
+     Xm2vComputeEncoder *eh = xm2v_compute_encoder_new(_handle);
+@@ -3511,6 +3957,14 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     (void)dispatchType;
+     return [self computeCommandEncoder];
+ }
++// Of the descriptor, the counter samples are not taken: the device has no counter sets
++- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)desc {
++    return [self computeCommandEncoderWithDispatchType:desc ? desc.dispatchType : MTLDispatchTypeSerial];
++}
++- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
++    (void)desc;
++    return [self blitCommandEncoder];
++}
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+     if (!_handle || !desc) return nil;
+     Xm2vRenderPassDesc rd = {};
+@@ -3591,12 +4045,19 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     Xm2vBlitEncoder *eh = xm2v_blit_encoder_new(_handle);
+     return eh ? (id<MTLBlitCommandEncoder>)[[XcmBlitEncoder alloc] initWithHandle:eh device:_device commandBuffer:self] : nil;
+ }
++- (void)_signalsAtEnd:(id)event value:(uint64_t)value {
++    @synchronized(self) {
++        if (!_signals) _signals = [NSMutableArray array];
++        [_signals addObject:@[event, @(value)]];
++    }
++}
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (!_handle || !event) return;
+     [self retainResource:event];
+     if ([event isKindOfClass:[XcmSharedEvent class]]) {
+         if (!xm2v_command_buffer_encode_signal_shared_event(_handle, ((XcmSharedEvent *)event)->_handle, value))
+             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: encodeSignalEvent(shared) failed: %{public}s", xm2v_last_error() ?: "?");
++        else [self _signalsAtEnd:event value:value];
+     } else if ([event isKindOfClass:[XcmEvent class]]) {
+         if (!xm2v_command_buffer_encode_signal_event(_handle, ((XcmEvent *)event)->_handle, value))
+             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: encodeSignalEvent failed: %{public}s", xm2v_last_error() ?: "?");
+@@ -3606,13 +4067,15 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+     if (!_handle || !event) return;
+     [self retainResource:event];
+     if ([event isKindOfClass:[XcmSharedEvent class]]) {
+-        xm2v_command_buffer_encode_signal_shared_event_scheduled(_handle, ((XcmSharedEvent *)event)->_handle, value);
++        if (xm2v_command_buffer_encode_signal_shared_event_scheduled(_handle, ((XcmSharedEvent *)event)->_handle, value))
++            [self _signalsAtEnd:event value:value];
+     } else if ([event isKindOfClass:[XcmEvent class]]) {
+         xm2v_command_buffer_encode_signal_event_scheduled(_handle, ((XcmEvent *)event)->_handle, value);
+     }
+ }
+ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (!_handle || !event) return;
++    @synchronized(self) { _signalsBeforeWait = _signals.count; }
+     [self retainResource:event];
+     if ([event isKindOfClass:[XcmSharedEvent class]]) {
+         if (!xm2v_command_buffer_encode_wait_shared_event(_handle, ((XcmSharedEvent *)event)->_handle, value))
+@@ -3626,17 +4089,6 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
+ - (void)popDebugGroup {}
+ @end
+ 
+-@interface XcmQueue : XcmObject {
+-@public
+-    Xm2vQueue *_handle;
+-    id _device;
+-    NSUInteger _gpuPriority;
+-    NSUInteger _bgGpuPriority;
+-    dispatch_queue_t _submissionQueue;
+-    dispatch_queue_t _completionQueue;
+-}
+-- (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev;
+-@end
+ 
+ @implementation XcmQueue
+ - (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev {
+@@ -3714,10 +4166,13 @@ static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
+ static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
+ static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
+ static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
+-static NSUInteger xcmDev_maxBufferLength(id, SEL) {
++static NSUInteger xcmBridgeMaxBufferLength(void) {
+     if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
+     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
+ }
++// XnuDrm makes no resource of more than 1 GiB, whatever the host's driver allows. An app that is told so divides its data
++// (llama.cpp a model, by this length).
++static NSUInteger xcmDev_maxBufferLength(id, SEL) { return MIN(xcmBridgeMaxBufferLength(), (NSUInteger)1 << 30); }
+ static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
+     uint64_t v[3] = {256, 256, 256};
+     if (gCapsKnown) memcpy(v, gCaps.threads, sizeof(v));
+@@ -5255,20 +5710,18 @@ static id xcmDev_newEvent(id self, SEL) {
+     return ev ? [[XcmEvent alloc] initWithHandle:ev device:self] : nil;
+ }
+ static id xcmDev_newSharedEvent(id self, SEL) {
+-    (void)self;
+     if (!gXm2vDevice) return nil;
+     Xm2vSharedEvent *ev = xm2v_shared_event_new(gXm2vDevice);
+-    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
++    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev device:self] : nil;
+ }
+ static id xcmDev_newSharedEventOpts(id self, SEL, NSUInteger options) {
+     (void)options;
+     return xcmDev_newSharedEvent(self, nullptr);
+ }
+ static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *handle) {
+-    (void)self;
+     if (!gXm2vDevice || !handle || ![(id)handle isKindOfClass:[XcmSharedEventHandle class]]) return nil;
+     Xm2vSharedEvent *ev = xm2v_shared_event_new_with_handle(gXm2vDevice, ((XcmSharedEventHandle *)handle)->_handle);
+-    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
++    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev device:self] : nil;
+ }
+ static id xcmDev_newFence(id self, SEL) {
+     if (!gXm2vDevice) return nil;
+@@ -5280,12 +5733,23 @@ static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *desc) {
+     if (!desc) return nil;
+     return [[XcmHeap alloc] initWithDevice:self descriptor:desc];
+ }
++static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) NS_RETURNS_RETAINED;
++static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) {
++    if (error) *error = nil;
++    return [[XcmResidencySet alloc] initWithDevice:self label:desc.label capacity:desc.initialCapacity];
++}
+ static MTLSizeAndAlign xcmDev_heapTexSizeAndAlign(id, SEL, MTLTextureDescriptor *desc) {
+-    NSUInteger w = desc ? MAX(1ul, desc.width) : 1;
+-    NSUInteger h = desc ? MAX(1ul, desc.height) : 1;
+-    NSUInteger d = desc ? MAX(1ul, desc.depth) : 1;
+-    NSUInteger sz = ((w * h * d * 16 + 255) & ~255ul);
+-    return MTLSizeAndAlign{sz, 256};
++    if (!desc) return MTLSizeAndAlign{0, 256};
++    Xm2vTextureDesc td;
++    xcmFillTextureDesc(desc, td);
++    uint64_t size = 0, align = 0;
++    if (gXm2vDevice && xm2v_heap_texture_size_and_align(gXm2vDevice, &td, &size, &align)) return MTLSizeAndAlign{size, align};
++    // A texture the device gives memory of its own: 16 bytes a texel, and a third more for the smaller mipmaps
++    const NSUInteger faces = desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray ? 6 : 1;
++    size = MAX(1ul, desc.width) * MAX(1ul, desc.height) * MAX(1ul, desc.depth) * 16 * MAX(1ul, desc.arrayLength) * faces *
++           MAX(1ul, desc.sampleCount);
++    if (desc.mipmapLevelCount > 1) size += size / 3 + 16 * desc.mipmapLevelCount;
++    return MTLSizeAndAlign{(size + 65535) & ~65535ull, 65536};
+ }
+ static MTLSizeAndAlign xcmDev_heapBufSizeAndAlign(id, SEL, NSUInteger len, MTLResourceOptions) { return MTLSizeAndAlign{len, 256}; }
+ 
+@@ -5498,6 +5962,7 @@ static Class createBackendDeviceClass(void) {
+             {"newSharedEventWithHandle:", (IMP)xcmDev_newSharedEventWithHandle, "@24@0:8@16"},
+             {"newFence", (IMP)xcmDev_newFence, "@16@0:8"},
+             {"newHeapWithDescriptor:", (IMP)xcmDev_newHeap, "@24@0:8@16"},
++            {"newResidencySetWithDescriptor:error:", (IMP)xcmDev_newResidencySet, "@32@0:8@16^@24"},
+             {"heapTextureSizeAndAlignWithDescriptor:", (IMP)xcmDev_heapTexSizeAndAlign, "{?=QQ}24@0:8@16"},
+             {"heapBufferSizeAndAlignWithLength:options:", (IMP)xcmDev_heapBufSizeAndAlign, "{?=QQ}32@0:8Q16Q24"},
+         };
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h
+index 08c517f..88b06f0 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h
+@@ -61,15 +61,42 @@ static Class referenceClass(Class cls) {
+     return objc_getClass("IOGPUMetalDevice");
+ }
+ 
++// The type encoding of a method of `proto` or of a protocol it takes in.
++static const char *protocolMethodTypes(Protocol *proto, SEL selector) {
++    if (!proto) return nullptr;
++    for (BOOL required : {YES, NO})
++        if (const char *types = protocol_getMethodDescription(proto, selector, required, YES).types) return types;
++    return nullptr;   // protocol_getMethodDescription searches the protocols taken in as well
++}
++
++// What IOGPU's classes leave to a driver's own subclass (tiles, tessellation, samplers with LOD clamps...) is only in the
++// public protocol. A Metal call this device does not have is then logged and ignored, not an "unrecognized selector".
++static const char *publicMethodTypes(Class cls, SEL selector) {
++    static const struct { const char *frontend, *protocol; } classes[] = {
++        {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"}, {"XcmHeap", "MTLHeap"}, {"XcmQueue", "MTLCommandQueue"},
++        {"XcmCommandBuffer", "MTLCommandBuffer"}, {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
++        {"XcmComputeEncoder", "MTLComputeCommandEncoder"}, {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
++        {"XcmArgumentEncoder", "MTLArgumentEncoder"}, {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
++        {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmComputePipeline", "MTLComputePipelineState"},
++        {"XcmDepthStencil", "MTLDepthStencilState"}, {"XcmSampler", "MTLSamplerState"}, {"XcmEvent", "MTLEvent"},
++        {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"}, {"XcmResidencySet", "MTLResidencySet"},
++    };
++    for (Class c = cls; c; c = class_getSuperclass(c))
++        for (const auto &entry : classes)
++            if (!strcmp(class_getName(c), entry.frontend)) return protocolMethodTypes(objc_getProtocol(entry.protocol), selector);
++    return nullptr;
++}
++
+ static BOOL resolveStub(id cls, SEL, SEL selector) {
+     Class ref = referenceClass((Class)cls);
+     Method method = ref ? class_getInstanceMethod(ref, selector) : nullptr;
+-    if (!method) return NO;
++    const char *types = method ? method_getTypeEncoding(method) : publicMethodTypes((Class)cls, selector);
++    if (!types) return NO;
+     fprintf(stderr, "XnuCpuMetal: %s: stubbed %s %s\n", getprogname(), class_getName((Class)cls), sel_getName(selector));
+     // WindowServer's stderr goes nowhere: a stub it calls would otherwise leave no trace of what returned nil
+     os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: stubbed %{public}s %{public}s", class_getName((Class)cls),
+                  sel_getName(selector));
+-    return class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method));
++    return class_addMethod((Class)cls, selector, (IMP)stub, types);
+ }
+ 
+ static char kPriorityKey, kBackgroundPriorityKey;
+@@ -210,7 +237,7 @@ static void install(id device, io_service_t port) {
+         {"XcmRenderPipeline", "MTLRenderPipelineState"},
+         {"XcmSampler", "MTLSamplerState"}, {"XcmDepthStencil", "MTLDepthStencilState"},
+         {"XcmEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"},
+-        {"XcmHeap", "MTLHeap"},
++        {"XcmHeap", "MTLHeap"}, {"XcmResidencySet", "MTLResidencySet"},
+         {"XcmQueue", "MTLCommandQueue"}, {"XcmCommandBuffer", "MTLCommandBuffer"},
+         {"XcmComputeEncoder", "MTLComputeCommandEncoder"},
+         {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
+diff --git a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h
+index 9445182..a97cf89 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h
++++ b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/xnu_m2v.h
+@@ -310,6 +310,7 @@ Xm2vRenderPipeline *xm2v_render_pipeline_new_reflected(Xm2vDevice *dev, const Xm
+ void xm2v_string_free(char *s);
+ void xm2v_render_pipeline_release(Xm2vRenderPipeline *pso);
+ 
++bool xm2v_heap_texture_size_and_align(Xm2vDevice *dev, const Xm2vTextureDesc *desc, uint64_t *size, uint64_t *align);
+ Xm2vSampler *xm2v_sampler_new(Xm2vDevice *dev, const Xm2vSamplerDesc *desc);
+ void xm2v_sampler_release(Xm2vSampler *s);
+ uint64_t xm2v_sampler_gpu_resource_id(const Xm2vSampler *s);
+@@ -327,6 +328,8 @@ bool xm2v_command_buffer_commit(Xm2vCommandBuffer *cb);
+ bool xm2v_command_buffer_wait_until_completed(Xm2vCommandBuffer *cb, uint64_t timeout_ms);
+ uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *cb);
+ size_t xm2v_command_buffer_error(const Xm2vCommandBuffer *cb, char *out, size_t size);
++// kernel start, kernel end, GPU start, GPU end: nanoseconds of CLOCK_MONOTONIC_RAW, 0 where not known (yet)
++bool xm2v_command_buffer_times(const Xm2vCommandBuffer *cb, uint64_t out[4]);
+ bool xm2v_command_buffer_encode_signal_event(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
+ bool xm2v_command_buffer_encode_signal_event_scheduled(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
+ bool xm2v_command_buffer_encode_wait_event(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
+@@ -341,6 +344,8 @@ bool xm2v_compute_encoder_set_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, u
+ bool xm2v_compute_encoder_set_bytes(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint32_t index);
+ bool xm2v_compute_encoder_set_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint32_t index);
+ bool xm2v_compute_encoder_set_sampler(Xm2vComputeEncoder *enc, Xm2vSampler *samp, uint32_t index);
++bool xm2v_compute_encoder_set_sampler_lod(Xm2vComputeEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
++bool xm2v_compute_encoder_set_stage_in_region(Xm2vComputeEncoder *enc, const uint32_t origin[3], const uint32_t size[3]);
+ bool xm2v_compute_encoder_set_threadgroup_memory_length(Xm2vComputeEncoder *enc, uint32_t length, uint32_t index);
+ bool xm2v_compute_encoder_use_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, uint64_t usage);
+ bool xm2v_compute_encoder_use_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint64_t usage);
+diff --git a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
+index e564681..597e7f8 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
++++ b/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/src/lib.rs
+@@ -610,6 +610,13 @@ pub extern "C" fn xm2v_device_supports_texture_sample_count(
+ 
+ /* ---- Buffers ---- */
+ 
++/// The block to take for `length` bytes that begin on a page: a page more than they need, for a block that begins inside
++/// one. XnuDrm makes no resource of more than 1 GiB, and one of that size begins on a page by itself.
++fn aligned_take(length: u64, page: u64) -> u64 {
++    let whole = length.next_multiple_of(page);
++    if whole + page > 1 << 30 { whole } else { whole + page }
++}
++
+ fn make_buffer(
+     dev: &Arc<DeviceInner>,
+     length: u64,
+@@ -625,12 +632,7 @@ fn make_buffer(
+ 
+     match storage {
+         StorageMode::Shared => {
+-            let take_len = if page_align {
+-                let aligned_len = (length.saturating_add(page - 1)) & !(page - 1);
+-                aligned_len.saturating_add(page)
+-            } else {
+-                length
+-            };
++            let take_len = if page_align { aligned_take(length, page) } else { length };
+             let blk = dev
+                 .device
+                 .take_block(MemoryClass::Shared, take_len)
+@@ -672,12 +674,7 @@ fn make_buffer(
+             })
+         }
+         StorageMode::Managed => {
+-            let take_len = if page_align {
+-                let aligned_len = (length.saturating_add(page - 1)) & !(page - 1);
+-                aligned_len.saturating_add(page)
+-            } else {
+-                length
+-            };
++            let take_len = if page_align { aligned_take(length, page) } else { length };
+             let sblk = dev
+                 .device
+                 .take_block(MemoryClass::Shared, take_len)
+@@ -1071,6 +1068,27 @@ pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_ycbcr(
+     })
+ }
+ 
++/// What a texture of `desc` takes in a heap: its mipmaps, slices and samples counted, as the device lays them out.
++#[no_mangle]
++pub extern "C" fn xm2v_heap_texture_size_and_align(
++    dev: *mut Xm2vDevice,
++    desc: *const Xm2vTextureDesc,
++    size: *mut u64,
++    align: *mut u64,
++) -> bool {
++    guard(false, || {
++        let td = build_texture_descriptor(get(desc)?)?;
++        let fit = (get(dev)?.inner.device)
++            .heap_texture_size_and_align(&td)
++            .map_err(|e| format!("heap_texture_size_and_align({:?}): {e:?}", td.pixel_format))?;
++        unsafe {
++            *size.as_mut().ok_or("null size")? = fit.size;
++            *align.as_mut().ok_or("null align")? = fit.align;
++        }
++        Ok(true)
++    })
++}
++
+ #[no_mangle]
+ pub extern "C" fn xm2v_texture_new(
+     dev: *mut Xm2vDevice,
+@@ -2387,6 +2405,23 @@ pub extern "C" fn xm2v_command_buffer_status(cb: *const Xm2vCommandBuffer) -> u3
+     })
+ }
+ 
++/// The command buffer's times (`kernelStartTime`, `kernelEndTime`, `GPUStartTime`, `GPUEndTime`) in
++/// nanoseconds of the runtime's host clock (`CLOCK_MONOTONIC_RAW` on macOS), 0 for one not known yet.
++#[no_mangle]
++pub extern "C" fn xm2v_command_buffer_times(cb: *const Xm2vCommandBuffer, out: *mut [u64; 4]) -> bool {
++    guard(false, || {
++        let cb = &get(cb)?.cb;
++        let out = unsafe { out.as_mut() }.ok_or("null out")?;
++        *out = [
++            cb.kernel_start_time(),
++            cb.kernel_end_time(),
++            cb.gpu_start_time(),
++            cb.gpu_end_time(),
++        ];
++        Ok(true)
++    })
++}
++
+ #[no_mangle]
+ pub extern "C" fn xm2v_command_buffer_error(
+     cb: *const Xm2vCommandBuffer,
+@@ -2600,6 +2635,42 @@ pub extern "C" fn xm2v_compute_encoder_set_sampler(
+     })
+ }
+ 
++#[no_mangle]
++pub extern "C" fn xm2v_compute_encoder_set_sampler_lod(
++    enc: *mut ComputeCommandEncoder,
++    samp: *mut Xm2vSampler,
++    lod_min: f32,
++    lod_max: f32,
++    index: u32,
++) -> bool {
++    guard(false, || {
++        let s = if samp.is_null() {
++            None
++        } else {
++            Some(&get(samp)?.sampler)
++        };
++        get_mut(enc)?
++            .set_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
++            .map_err(|e| format!("set_sampler_lod: {e:?}"))?;
++        Ok(true)
++    })
++}
++
++#[no_mangle]
++pub extern "C" fn xm2v_compute_encoder_set_stage_in_region(
++    enc: *mut ComputeCommandEncoder,
++    origin: *const [u32; 3],
++    size: *const [u32; 3],
++) -> bool {
++    guard(false, || {
++        get_mut(enc)?.set_stage_in_region(Region {
++            origin: *get(origin)?,
++            size: *get(size)?,
++        });
++        Ok(true)
++    })
++}
++
+ #[no_mangle]
+ pub extern "C" fn xm2v_compute_encoder_set_threadgroup_memory_length(
+     enc: *mut ComputeCommandEncoder,
+diff --git a/gpu/xnu-cpu-metal/test/llama_compare.sh b/gpu/xnu-cpu-metal/test/llama_compare.sh
+new file mode 100755
+index 0000000..ce20be0
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/llama_compare.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0-or-later
++# llama.cpp on the Metal plug-in against its CPU backend, by the probabilities each gives every next token of a text.
++# In the guest: llama_compare.sh LLAMA_DIR TEXT MODEL.gguf...   (LLAMA_DIR: a macOS arm64 release of llama.cpp)
++# Generated text is no test: a short prompt never takes the path of a batch, and reads well when that one is wrong.
++# Rounding moves the first choice for a few tokens in a hundred with a 4 bit model, and for none with a 16 bit one.
++set -u
++L=$1 TEXT=$2; shift 2
++T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++failed=0
++for m in "$@"; do
++  run() { "$L/llama-perplexity" -m "$m" -f "$TEXT" -c 512 --chunks 2 -t 8 "$@" 2>&1; }
++  run -ngl 0 --save-all-logits "$T/cpu" > "$T/log" && [ -s "$T/cpu" ] || { tail -5 "$T/log"; exit 1; }
++  for fa in off on; do
++    run -ngl 99 -fa $fa --kl-divergence-base "$T/cpu" --kl-divergence > "$T/log"
++    same=$(sed -n 's/^Same top p: *\([0-9.]*\).*/\1/p' "$T/log")
++    if [ -n "$same" ] && awk "BEGIN { exit !($same >= 90) }"; then r="ok  "; else r=FAIL; failed=$((failed + 1)); fi
++    echo "$r  $(basename "$m"), flash attention $fa: the same first choice for ${same:-?}% of the tokens"
++    [ -n "$same" ] || tail -5 "$T/log"
++  done
++done
++echo "$failed failures"; [ $failed = 0 ]
+diff --git a/gpu/xnu-cpu-metal/test/mlx_compare.py b/gpu/xnu-cpu-metal/test/mlx_compare.py
+new file mode 100644
+index 0000000..e79daaa
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/mlx_compare.py
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""MLX on the Metal plug-in against MLX on the CPU: the same operation on the same input, by the largest relative
++difference. In the guest, with `pip install mlx numpy`: python3 mlx_compare.py"""
++import sys
++import mlx.core as mx
++import numpy as np
++
++rng = np.random.default_rng(1)
++f32, f16, bf16 = mx.float32, mx.float16, mx.bfloat16
++
++
++def arr(shape, dtype=f32):
++    return mx.array(rng.standard_normal(shape).astype(np.float32)).astype(dtype)
++
++
++cases = {}
++for dt, name in ((f32, "f32"), (f16, "f16"), (bf16, "bf16")):
++    for n in (1, 7, 32, 33, 64, 200, 512):
++        a, b = arr((n, 96), dt), arr((96, n), dt)
++        cases[f"matmul {name} {n}x96x{n}"] = lambda s, a=a, b=b: mx.matmul(a, b, stream=s)
++    a = arr((130, 257), dt)
++    cases[f"softmax {name}"] = lambda s, a=a: mx.softmax(a, axis=-1, stream=s)
++    cases[f"sum {name}"] = lambda s, a=a: mx.sum(a, axis=0, stream=s)
++    cases[f"cumsum {name}"] = lambda s, a=a: mx.cumsum(a, axis=1, stream=s)
++    cases[f"exp {name}"] = lambda s, a=a: mx.exp(a, stream=s)
++    cases[f"tanh {name}"] = lambda s, a=a: mx.tanh(a, stream=s)
++    cases[f"sort {name}"] = lambda s, a=a: mx.sort(a, axis=1, stream=s)
++    cases[f"layer_norm {name}"] = lambda s, a=a: mx.fast.layer_norm(a, None, None, 1e-5, stream=s)
++    r = arr((1, 4, 40, 64), dt)
++    cases[f"rope {name}"] = lambda s, r=r: mx.fast.rope(r, 64, traditional=False, base=10000, scale=1, offset=0, stream=s)
++    q, k = arr((1, 4, 40, 64), dt), arr((1, 4, 300, 64), dt)
++    cases[f"attention {name}"] = lambda s, q=q, k=k: mx.fast.scaled_dot_product_attention(q, k, k, scale=0.125, stream=s)
++    c, w = arr((1, 32, 32, 8), dt), arr((16, 3, 3, 8), dt)
++    cases[f"conv2d {name}"] = lambda s, c=c, w=w: mx.conv2d(c, w, padding=1, stream=s)
++    m, x = arr((64, 256), dt), arr((20, 256), dt)
++    for bits in (4, 8):
++        qm = mx.quantize(m, 64, bits, stream=mx.cpu)
++        cases[f"quantized matmul {name} {bits} bit"] = \
++            lambda s, x=x, q=qm, b=bits: mx.quantized_matmul(x, *q, transpose=True, group_size=64, bits=b, stream=s)
++i = mx.array(rng.integers(-1000, 1000, (300, 70), dtype=np.int32))
++cases["sort i32"] = lambda s: mx.sort(i, axis=0, stream=s)
++cases["argmax i32"] = lambda s: mx.argmax(i, axis=1, stream=s)
++cases["cumsum i32"] = lambda s: mx.cumsum(i, axis=0, stream=s)
++z = arr((8, 1024))
++cases["rfft"] = lambda s: mx.abs(mx.fft.rfft(z, stream=s), stream=s)
++
++limit = {"f32": 1e-3, "f16": 2e-2, "bf16": 1e-1}
++bad = 0
++for name, op in cases.items():
++    try:
++        out = [np.array(op(s).astype(f32, stream=mx.cpu)) for s in (mx.cpu, mx.gpu)]
++    except Exception as e:
++        print(f"FAIL  {name}: {str(e)[:160]}"); bad += 1; continue
++    d = float(np.max(np.abs(out[0] - out[1])) / (np.max(np.abs(out[0])) + 1e-9))
++    lim = next((limit[t] for t in name.split() if t in limit), 1e-3)
++    ok = d <= lim
++    bad += not ok
++    print(f"{'ok  ' if ok else 'FAIL'}  {name}: {d:.2g}")
++print(f"{len(cases)} cases, {bad} failed")
++sys.exit(bad != 0)
+diff --git a/gpu/xnu-cpu-metal/test/protocol_coverage.mm b/gpu/xnu-cpu-metal/test/protocol_coverage.mm
+new file mode 100644
+index 0000000..70f38e4
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/protocol_coverage.mm
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// protocol_coverage: which selectors of Metal's protocols the plug-in's classes do not answer. An app that calls one
++// dies with "unrecognized selector". Lists them; the exit status is 1 when a required one is missing.
++// In the guest: clang++ -fobjc-arc -O2 protocol_coverage.mm -o protocol_coverage -framework Foundation -framework Metal
++// After NativeMetal's test_protocol_selector_coverage (nmv2_objc_runtime_test.mm, BSD-2-Clause-Patent).
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <objc/runtime.h>
++#include <set>
++#include <string>
++
++static unsigned requiredMissing, optionalMissing;
++static std::set<std::string> seen;
++
++static void check(Class cls, id instance, Protocol *proto, bool deep) {
++    if (!proto) return;
++    const std::string label = protocol_getName(proto);
++    if (label == "NSObject") return;
++    if (!seen.insert(std::string(class_getName(cls)) + "/" + label).second) return;
++    for (int required = 1; required >= 0; required--) {
++        unsigned count = 0;
++        objc_method_description *methods = protocol_copyMethodDescriptionList(proto, required, YES, &count);
++        for (unsigned i = 0; i < count; i++) {
++            if (instance ? [instance respondsToSelector:methods[i].name] : [cls instancesRespondToSelector:methods[i].name]) continue;
++            printf("%s %s %s %s\n", required ? "REQUIRED" : "optional", class_getName(cls), label.c_str(), sel_getName(methods[i].name));
++            (required ? requiredMissing : optionalMissing)++;
++        }
++        free(methods);
++    }
++    if (!deep) return;
++    unsigned count = 0;
++    Protocol *__unsafe_unretained *parents = protocol_copyProtocolList(proto, &count);
++    for (unsigned i = 0; i < count; i++) check(cls, instance, parents[i], true);
++    free(parents);
++}
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!dev) { printf("no device\n"); return 2; }
++        check(object_getClass(dev), dev, @protocol(MTLDevice), true);
++        const struct { const char *cls, *proto; } pairs[] = {
++            {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"}, {"XcmHeap", "MTLHeap"}, {"XcmQueue", "MTLCommandQueue"},
++            {"XcmCommandBuffer", "MTLCommandBuffer"}, {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
++            {"XcmComputeEncoder", "MTLComputeCommandEncoder"}, {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
++            {"XcmArgumentEncoder", "MTLArgumentEncoder"}, {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
++            {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmComputePipeline", "MTLComputePipelineState"},
++            {"XcmDepthStencil", "MTLDepthStencilState"}, {"XcmSampler", "MTLSamplerState"}, {"XcmEvent", "MTLEvent"},
++            {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"}, {"XcmBinaryArchive", "MTLBinaryArchive"},
++            {"XcmResidencySet", "MTLResidencySet"},
++        };
++        for (const auto &p : pairs) {
++            Class cls = objc_getClass(p.cls);
++            if (!cls) { printf("NOCLASS %s %s\n", p.cls, p.proto); continue; }
++            check(cls, nil, objc_getProtocol(p.proto), true);
++            // The SPI of the same object, as the frameworks call it (required ones only decide the exit status with "spi")
++            if (argc > 1) check(cls, nil, objc_getProtocol((std::string(p.proto) + "SPI").c_str()), true);
++        }
++        if (argc > 1) check(object_getClass(dev), dev, objc_getProtocol("MTLDeviceSPI"), true);
++        printf("%u required, %u optional selectors missing\n", requiredMissing, optionalMissing);
++    }
++    return requiredMissing ? 1 : 0;
++}
+diff --git a/gpu/xnu-cpu-metal/test/test_command_buffer.mm b/gpu/xnu-cpu-metal/test/test_command_buffer.mm
+new file mode 100644
+index 0000000..7595401
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/test_command_buffer.mm
+@@ -0,0 +1,255 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// test_command_buffer: command buffer times, a refused commit's events and handlers, commitAndWaitUntilSubmitted,
++// residency sets, heap texture sizes and the methods the plug-in used not to have.
++// In the guest: clang++ -fobjc-arc -O2 -std=c++20 test_command_buffer.mm -o test_command_buffer -framework Foundation
++//   -framework Metal -framework QuartzCore -framework IOSurface
++#include <sys/mman.h>
++#include <atomic>
++#import <Foundation/Foundation.h>
++#import <IOSurface/IOSurface.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++#import <objc/message.h>
++
++static int failures;
++#define CHECK(cond, ...) do { bool ok = (cond); printf("%s  %s", ok ? "ok  " : "FAIL", #cond); printf("  " __VA_ARGS__); printf("\n"); \
++                              if (!ok) failures++; } while (0)
++
++int main() {
++    @autoreleasepool {
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        id<MTLCommandQueue> queue = [dev newCommandQueue];
++        NSError *error = nil;
++        id<MTLLibrary> lib = [dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;"
++            "kernel void spin(device float *v [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]])"
++            "{ float x = v[i] + float(i) * 1e-6f; for (uint k = 0; k < n; k++) x = sin(x) + 1.1f; v[i] = x; }" options:nil error:&error];
++        id<MTLComputePipelineState> spin = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"spin"] error:&error];
++        CHECK(spin != nil, "%s", error.description.UTF8String ?: "");
++        id<MTLBuffer> buffer = [dev newBufferWithLength:4 << 20 options:MTLResourceStorageModeShared];
++        auto run = [&](uint32_t n) {
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++            [e setComputePipelineState:spin]; [e setBuffer:buffer offset:0 atIndex:0]; [e setBytes:&n length:4 atIndex:1];
++            [e dispatchThreads:MTLSizeMake(1 << 20, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
++            return cb;
++        };
++        [run(1) commit];
++        double gpu[2];
++        for (int i = 0; i < 2; i++) {
++            id<MTLCommandBuffer> cb = run(i ? 4000 : 400);
++            CHECK(cb.GPUStartTime == 0 && cb.GPUEndTime == 0 && cb.kernelStartTime == 0);
++            double t0 = CACurrentMediaTime();
++            [cb commit]; [cb waitUntilCompleted];
++            double t1 = CACurrentMediaTime();
++            gpu[i] = cb.GPUEndTime - cb.GPUStartTime;
++            CHECK(cb.kernelStartTime >= t0 - 1e-4 && cb.kernelStartTime <= cb.kernelEndTime);
++            CHECK(cb.GPUStartTime >= t0 - 1e-4 && cb.GPUEndTime > cb.GPUStartTime && cb.GPUEndTime <= t1 + 1e-4,
++                  "GPU %.3f ms of %.3f ms", gpu[i] * 1e3, (t1 - t0) * 1e3);
++        }
++        CHECK(gpu[1] > gpu[0] * 3, "%.3f ms, %.3f ms for ten times the work", gpu[0] * 1e3, gpu[1] * 1e3);
++
++        id<MTLSharedEvent> event = [dev newSharedEvent];
++        CHECK(event.device == dev);
++        {   // what the GPU wrote to the app's own memory is there once the event that follows it is signalled, also where
++            // the memory is on no page boundary and is copied (llama.cpp reads its tensors back this way)
++            const size_t n = 3 << 20;
++            char *memory = (char *)malloc(n + 65536), *to = (char *)(((uintptr_t)memory + 16384) & ~(uintptr_t)16383) + 64;
++            id<MTLBuffer> from = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
++            int stale[3] = {};
++            for (int i = 0; i < 60; i++) {
++                const int way = i % 3;
++                memset(from.contents, i + 1, n); memset(to, 0, n);
++                id<MTLBuffer> into = [dev newBufferWithBytesNoCopy:to length:n options:MTLResourceStorageModeShared deallocator:nil];
++                id<MTLSharedEvent> done = [dev newSharedEvent];
++                id<MTLCommandBuffer> cb = [queue commandBuffer], last = cb;
++                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++                [b copyFromBuffer:from sourceOffset:0 toBuffer:into destinationOffset:0 size:n]; [b endEncoding];
++                if (way) { [cb commit]; last = [queue commandBuffer]; }   // signalled by the same command buffer, or by the next
++                [last encodeSignalEvent:done value:1];
++                __block bool told = false; __block int bad = 0;
++                dispatch_semaphore_t heard = dispatch_semaphore_create(0);
++                if (way == 2) [done notifyListener:[MTLSharedEventListener new] atValue:1 block:^(id<MTLSharedEvent>, uint64_t) {
++                    told = true; bad = to[n - 1] != char(i + 1); dispatch_semaphore_signal(heard); }];
++                [last commit];
++                if (way == 2) { dispatch_semaphore_wait(heard, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)); stale[way] += bad || !told; }
++                else stale[way] += ![done waitUntilSignaledValue:1 timeoutMS:3000] || to[0] != char(i + 1) || to[n - 1] != char(i + 1);
++                [last waitUntilCompleted]; [cb waitUntilCompleted];
++            }
++            CHECK(!stale[0] && !stale[1] && !stale[2], "%d, %d, %d of 20 read too early (same, next, listener)", stale[0], stale[1], stale[2]);
++            free(memory);
++        }
++        {   // a signal in the middle of a command buffer that then waits for the app
++            char *memory = (char *)calloc(1, 65536);
++            id<MTLBuffer> into = [dev newBufferWithBytesNoCopy:memory + 64 length:4096 options:MTLResourceStorageModeShared deallocator:nil];
++            id<MTLSharedEvent> half = [dev newSharedEvent], go = [dev newSharedEvent];
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder]; [b fillBuffer:into range:NSMakeRange(0, 4096) value:5]; [b endEncoding];
++            [cb encodeSignalEvent:half value:1]; [cb encodeWaitForEvent:go value:1];
++            [cb commit];
++            dispatch_semaphore_t passed = dispatch_semaphore_create(0);
++            dispatch_async(dispatch_get_global_queue(0, 0), ^{ [half waitUntilSignaledValue:1 timeoutMS:3000]; dispatch_semaphore_signal(passed); });
++            CHECK(dispatch_semaphore_wait(passed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
++            go.signaledValue = 1; [cb waitUntilCompleted];
++            CHECK(memory[64] == 5 && memory[64 + 4095] == 5);
++            free(memory);
++        }
++        {   // enqueued command buffers run in the order they were enqueued, whichever is committed first
++            int wrong = 0;
++            for (int i = 0; i < 20; i++) {
++                id<MTLBuffer> out = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++                id<MTLCommandBuffer> cb[2];
++                for (int k = 0; k < 2; k++) {
++                    cb[k] = [queue commandBuffer]; [cb[k] enqueue];
++                    id<MTLBlitCommandEncoder> b = [cb[k] blitCommandEncoder];
++                    [b fillBuffer:out range:NSMakeRange(0, 4096) value:uint8_t(k + 1)]; [b endEncoding];
++                }
++                [cb[1] commit]; [cb[0] commit]; [cb[1] waitUntilCompleted]; [cb[0] waitUntilCompleted];
++                wrong += *(uint8_t *)out.contents != 2;
++            }
++            CHECK(!wrong, "%d of 20 in the order of their commits", wrong);
++        }
++        {   // completion handlers run one after the other, in the order of the commits, whoever waits and for what
++            id<MTLCommandQueue> own = [dev newCommandQueue];
++            const int n = 400;
++            static std::atomic<int> next, wrong, inside, together;
++            NSMutableArray<id<MTLCommandBuffer>> *all = [NSMutableArray array];
++            int early = 0;
++            for (int i = 0; i < n; i++) @autoreleasepool {
++                id<MTLCommandBuffer> cb = [own commandBuffer];
++                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++                [b fillBuffer:buffer range:NSMakeRange(0, i % 3 ? 16 : 4 << 20) value:1]; [b endEncoding];
++                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++                    if (inside.fetch_add(1)) together++;
++                    if (next.fetch_add(1) != i) wrong++;
++                    if (i % 7 == 0) usleep(200);
++                    inside--;
++                }];
++                [cb commit]; [all addObject:cb];
++                if (all.count > 32) [all removeObjectAtIndex:0];
++                if (i % 5 == 4) { id<MTLCommandBuffer> w = all[all.count / 2]; [w waitUntilCompleted]; }
++                if (i % 50 == 49) { [cb waitUntilCompleted]; early += next != i + 1; }
++            }
++            CHECK(next == n && !wrong && !together && !early, "%d run, %d out of order, %d at once, %d after the wait",
++                  next.load(), wrong.load(), together.load(), early);
++        }
++        {   // a handler may wait for a later command buffer of its queue
++            id<MTLCommandQueue> own = [dev newCommandQueue];
++            __block int order = 0, first = 0, second = 0;
++            id<MTLCommandBuffer> a = [own commandBuffer], b = [own commandBuffer];
++            dispatch_semaphore_t go = dispatch_semaphore_create(0), over = dispatch_semaphore_create(0);
++            [a addCompletedHandler:^(id<MTLCommandBuffer>) {
++                dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER); [b waitUntilCompleted]; first = ++order; dispatch_semaphore_signal(over); }];
++            [b addCompletedHandler:^(id<MTLCommandBuffer>) { second = ++order; }];
++            [a commit]; [b commit]; dispatch_semaphore_signal(go);
++            CHECK(!dispatch_semaphore_wait(over, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && second == 1 && first == 2);
++        }
++        {   // waits on every thread there is
++            id<MTLCommandQueue> own = [dev newCommandQueue];
++            dispatch_group_t g = dispatch_group_create();
++            static std::atomic<int> ran;
++            for (int i = 0; i < 200; i++) dispatch_group_async(g, dispatch_get_global_queue(0, 0), ^{ @autoreleasepool {
++                id<MTLCommandBuffer> cb = [own commandBuffer];
++                [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ran++; }]; [cb commit]; [cb waitUntilCompleted]; } });
++            CHECK(!dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) && ran == 200, "%d of 200", ran.load());
++        }
++        {   // committed with an encoder still open: refused
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            [cb encodeSignalEvent:event value:7];
++            __block int order = 0, scheduled = 0, completed = 0;
++            __block uint64_t valueThen = 0;
++            [cb addScheduledHandler:^(id<MTLCommandBuffer>) { scheduled = ++order; }];
++            [cb addCompletedHandler:^(id<MTLCommandBuffer>) { completed = ++order; valueThen = event.signaledValue; }];
++            id<MTLComputeCommandEncoder> open = [cb computeCommandEncoder];
++            [cb commit];
++            BOOL reached = [event waitUntilSignaledValue:7 timeoutMS:3000];
++            [cb waitUntilCompleted];
++            CHECK(cb.status == MTLCommandBufferStatusError || cb.status == MTLCommandBufferStatusCompleted, "status %lu, %s",
++                  (unsigned long)cb.status, cb.error.localizedDescription.UTF8String ?: "no error");
++            CHECK(reached); CHECK(scheduled == 1 && completed == 2 && valueThen == 7);
++            [open endEncoding];
++        }
++        {
++            id<MTLCommandBuffer> cb = run(400);
++            BOOL submitted = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
++            CHECK(submitted == YES); [cb waitUntilCompleted]; CHECK(cb.status == MTLCommandBufferStatusCompleted);
++        }
++        {
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            id<MTLComputeCommandEncoder> c = [cb computeCommandEncoderWithDescriptor:[MTLComputePassDescriptor new]]; CHECK(c != nil);
++            [c setStageInRegion:MTLRegionMake2D(0, 0, 4, 4)];
++            id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
++            float lo = 0, hi = 4;
++            [c setSamplerStates:&s lodMinClamps:&lo lodMaxClamps:&hi withRange:NSMakeRange(0, 1)]; [c endEncoding];
++            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoderWithDescriptor:[MTLBlitPassDescriptor new]]; CHECK(b != nil);
++            [b fillBuffer:buffer range:NSMakeRange(0, 16) value:0x5a]; [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
++            CHECK(cb.status == MTLCommandBufferStatusCompleted && *(uint32_t *)buffer.contents == 0x5a5a5a5a);
++        }
++        if (@available(macOS 15, *)) {
++            MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new]; d.label = @"set"; d.initialCapacity = 4;
++            id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:d error:&error];
++            CHECK(set != nil && set.device == dev && [set.label isEqual:@"set"]);
++            [set addAllocation:buffer]; CHECK(set.allocationCount == 1 && [set containsAllocation:buffer]);
++            [set commit]; [set requestResidency]; CHECK(set.allocatedSize >= buffer.length, "%llu", (unsigned long long)set.allocatedSize);
++            [queue addResidencySet:set]; id<MTLCommandBuffer> cb = run(1); [cb useResidencySet:set]; [cb commit]; [cb waitUntilCompleted];
++            CHECK(cb.status == MTLCommandBufferStatusCompleted); [queue removeResidencySet:set];
++            [set removeAllAllocations]; [set commit]; CHECK(set.allocatedSize == 0 && set.allAllocations.count == 0);
++        }
++        auto fit = [&](MTLPixelFormat f, NSUInteger w, NSUInteger h, BOOL mips, NSUInteger layers) {
++            MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:mips];
++            if (layers > 1) { t.textureType = MTLTextureType2DArray; t.arrayLength = layers; }
++            t.storageMode = MTLStorageModePrivate; t.usage = MTLTextureUsageShaderRead;
++            return [dev heapTextureSizeAndAlignWithDescriptor:t];
++        };
++        MTLSizeAndAlign one = fit(MTLPixelFormatBGRA8Unorm, 1024, 1024, NO, 1), eight = fit(MTLPixelFormatBGRA8Unorm, 1024, 1024, NO, 8),
++                        mips = fit(MTLPixelFormatBGRA8Unorm, 1024, 1024, YES, 1);
++        CHECK(one.size >= 4 << 20 && one.size < 6 << 20 && one.align && !(one.align & (one.align - 1)), "%lu / %lu", one.size, one.align);
++        CHECK(eight.size >= 8 * (4ul << 20)); CHECK(mips.size > one.size && mips.size < 2 * one.size, "%lu", mips.size);
++        {   // a video frame is in use while the GPU reads it, also when the app has let go of its texture
++            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
++                (id)kIOSurfaceWidth: @256, (id)kIOSurfaceHeight: @256, (id)kIOSurfacePixelFormat: @('420v'),
++                (id)kIOSurfacePlaneInfo: @[
++                    @{(id)kIOSurfacePlaneWidth: @256, (id)kIOSurfacePlaneHeight: @256, (id)kIOSurfacePlaneBytesPerElement: @1},
++                    @{(id)kIOSurfacePlaneWidth: @128, (id)kIOSurfacePlaneHeight: @128, (id)kIOSurfacePlaneBytesPerElement: @2}]});
++            id<MTLCommandBuffer> cb = run(4000);
++            @autoreleasepool {
++                MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:256 height:256 mipmapped:NO];
++                id<MTLTexture> luma = [dev newTextureWithDescriptor:t iosurface:surface plane:0];
++                CHECK(luma != nil);
++                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++                [b copyFromTexture:luma sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(256, 256, 1)
++                          toBuffer:buffer destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:65536];
++                [b endEncoding];
++            }
++            CHECK(!IOSurfaceIsInUse(surface));
++            [cb commit];
++            CHECK(IOSurfaceGetUseCount(surface) == 1, "%d", IOSurfaceGetUseCount(surface));
++            [cb waitUntilCompleted];
++            CHECK(!IOSurfaceIsInUse(surface), "%d", IOSurfaceGetUseCount(surface));
++            CFRelease(surface);
++        }
++        @autoreleasepool {
++            id<MTLBuffer> most = [dev newBufferWithLength:dev.maxBufferLength options:MTLResourceStorageModeShared];
++            CHECK(most.length == dev.maxBufferLength, "%lu MiB", dev.maxBufferLength >> 20);
++            most = nil;
++            size_t length = dev.maxBufferLength;
++            void *memory = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++            id<MTLBuffer> own = [dev newBufferWithBytesNoCopy:memory length:length options:MTLResourceStorageModeShared
++                                                  deallocator:^(void *p, NSUInteger n) { munmap(p, n); }];
++            CHECK(own.length == length, "without a copy");
++        }
++        {   // threads that enqueue and commit on one queue: whichever hands a command buffer over, it is committed once
++            static std::atomic<int> bad;
++            dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
++                for (int round = 0; round < 1500; round++) @autoreleasepool {
++                    id<MTLCommandBuffer> cb[4];   // 32 of the 64 a queue has
++                    for (auto &c : cb) { c = [queue commandBuffer]; [c enqueue]; }
++                    for (auto &c : cb) [c commit];
++                    for (auto &c : cb) { [c waitUntilCompleted]; if (c.status != MTLCommandBufferStatusCompleted) bad++; }
++                }
++            });
++            CHECK(bad == 0, "%d of 48000", bad.load());
++        }
++        printf("%d failures\n", failures);
++    }
++    return failures ? 1 : 0;
++}

@@ -1,0 +1,1116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 17 Dec 2026 11:40:36 -0800
+Subject: [PATCH 10/57] feat(fki-ko,kexts): event-driven framebuffer and input,
+ the cursor
+
+- /dev/xnu-fb has a frame sequence and poll(), and an ioctl for the
+  guest's cursor image and position (0025).
+- /dev/xnu-input is an in-memory ring that wakes XnuInput
+  (LINUX64_EVENT_INPUT); xnu-vnc and xnu-input.py use it before the
+  input file.
+- XnuDisplay makes one copy of a BGRA frame instead of two, and refuses
+  detached YUV overlays, which the copy cannot show.
+- XnuInput takes high-resolution scrolling.
+- The boot script keeps the key store from run to run.
+
+0026 has its context from the tree with 0025 in it: both add a call
+behind linux64_hostcall().
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ fki-ko/fki.h                                  |  16 ++
+ fki-ko/fki_common.c                           |  94 +++++++++
+ fki-ko/fki_fb.c                               | 179 +++++++++++++++++-
+ kexts/XnuDisplay/XnuDisplay.cpp               | 123 +++++++++++-
+ kexts/XnuInput/XnuInput.cpp                   |  39 +++-
+ scripts/xnulinux-boot.sh                      |   6 +-
+ tools/hosted/xnu-input.py                     |   5 +-
+ tools/hosted/xnu-vnc/xnu-vnc.c                |  16 +-
+ xnu-ko/test/test.c                            |   8 +-
+ xnu-ko/xnu_main.c                             |  29 ++-
+ .../0025-linux64-fb-cursor-events.patch       | 110 +++++++++++
+ ...x64-shared-memory-for-host-processes.patch |  16 +-
+ xnu-patches/include/linux64_abi.h             |  11 ++
+ 13 files changed, 617 insertions(+), 35 deletions(-)
+ create mode 100644 xnu-patches/0025-linux64-fb-cursor-events.patch
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index cf6bb63..2bfd12a 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -246,12 +246,26 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+  */
+ #define FKI_FB_MAGIC 0x62664b46u	/* "FKfb" */
+ #define FKI_FB_BGRA8888 1		/* 4 bytes a pixel: blue, green, red, alpha (or unused) */
++#define FKI_FB_CURSOR_MAX 128
+ struct fki_fb_info {
+ 	unsigned int magic, width, height, stride, format, reserved;
+ 	unsigned long long size;
++	unsigned long long seq;		/* incremented each time XnuDisplay completes a frame */
++	unsigned long long cursor_seq;	/* incremented each time the guest cursor changes */
++};
++struct fki_fb_cursor_req {
++	unsigned int width, height;
++	int hot_x, hot_y;
++	unsigned int visible, max_bytes;
++	unsigned long long seq;
++	unsigned long long pixels_ptr;	/* user pointer to receive width*height*4 BGRA bytes */
+ };
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride);
+ void fki_fb_unexport(void);
++void fki_fb_notify(void);
++void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int hot_y, int visible, const void *bgra);
++/* In-memory input queue (/dev/xnu-input): evdev 8-byte records from host viewers, event-driven. */
++long fki_input_read(void *buf, unsigned long len);
+ #define FKI_CHANNELS 2
+ #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
+ #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
+@@ -302,6 +316,8 @@ void fki_shm_withdraw(void);
+  * behind it.
+  */
+ #define FKI_EVENT_CHAN(n) (1U << (n))
++#define FKI_EVENT_NET     (1U << 8)
++#define FKI_EVENT_INPUT   (1U << 9)
+ unsigned int fki_events(void);
+ #ifdef __cplusplus
+ }
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index d88617c..083446c 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -19,6 +19,7 @@
+ #include <linux/irqflags.h>
+ #include <linux/kthread.h>
+ #include <linux/math64.h>
++#include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -550,6 +551,90 @@ void fki_file_close(void *file)
+ }
+ EXPORT_SYMBOL(fki_file_close);
+ 
++/* ---- in-memory input device (/dev/xnu-input) ---- */
++#define FKI_INPUT_RING (1U << 16)	/* 64 KiB = 8192 8-byte evdev records */
++static u8 fki_input_buf[FKI_INPUT_RING];
++static u32 fki_input_head, fki_input_tail;
++static DEFINE_RAW_SPINLOCK(fki_input_lock);
++
++static ssize_t fki_input_dev_write(struct file *f, const char __user *buf, size_t len, loff_t *off)
++{
++	unsigned long flags;
++	u8 tmp[512];
++	size_t done = 0;
++	bool was_empty = false;
++
++	len &= ~7UL;	/* whole 8-byte evdev records only */
++	if (!len)
++		return 0;
++	while (done < len) {
++		size_t chunk = min_t(size_t, len - done, sizeof(tmp)) & ~7UL;
++		u32 used, room, take, o, first;
++
++		if (copy_from_user(tmp, buf + done, chunk))
++			return done ? (ssize_t)done : -EFAULT;
++		raw_spin_lock_irqsave(&fki_input_lock, flags);
++		used = fki_input_head - fki_input_tail;
++		if (used == 0)
++			was_empty = true;
++		room = FKI_INPUT_RING - used;
++		if (chunk > room) {
++			/* drop oldest whole records so input never blocks a viewer */
++			u32 drop = (u32)(chunk - room);
++			fki_input_tail += (drop + 7u) & ~7u;
++		}
++		take = (u32)chunk;
++		o = fki_input_head & (FKI_INPUT_RING - 1);
++		first = min(take, FKI_INPUT_RING - o);
++		memcpy(fki_input_buf + o, tmp, first);
++		if (take > first)
++			memcpy(fki_input_buf, tmp + first, take - first);
++		fki_input_head += take;
++		raw_spin_unlock_irqrestore(&fki_input_lock, flags);
++		done += chunk;
++	}
++	if (was_empty)
++		fki_event_raise(FKI_EVENT_INPUT);
++	return (ssize_t)done;
++}
++
++static const struct file_operations fki_input_fops = {
++	.owner = THIS_MODULE,
++	.write = fki_input_dev_write,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice fki_input_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "xnu-input",
++	.fops = &fki_input_fops,
++	.mode = 0600,
++};
++
++long fki_input_read(void *buf, unsigned long len)
++{
++	unsigned long flags;
++	u32 avail, take, o, first;
++
++	len &= ~7UL;
++	if (!buf || !len)
++		return 0;
++	raw_spin_lock_irqsave(&fki_input_lock, flags);
++	avail = fki_input_head - fki_input_tail;
++	take = min_t(u32, avail, (u32)len) & ~7u;
++	if (take) {
++		o = fki_input_tail & (FKI_INPUT_RING - 1);
++		first = min(take, FKI_INPUT_RING - o);
++		memcpy(buf, fki_input_buf + o, first);
++		if (take > first)
++			memcpy((u8 *)buf + first, fki_input_buf, take - first);
++		fki_input_tail += take;
++	}
++	raw_spin_unlock_irqrestore(&fki_input_lock, flags);
++	return (long)take;
++}
++EXPORT_SYMBOL(fki_input_read);
++
+ /* ---- module init / exit ---- */
+ 
+ static int __init fki_init(void)
+@@ -582,6 +667,11 @@ static int __init fki_init(void)
+ 	err = fki_fb_init();
+ 	if (err)
+ 		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
++	err = misc_register(&fki_input_dev);
++	if (err) {
++		fki_input_dev.this_device = NULL;
++		pr_warn("fki: no /dev/xnu-input (%d)\n", err);
++	}
+ 	dev = alloc_etherdev(0);
+ 	if (!dev)
+ 		return 0;	/* no link; the rest of fki still works */
+@@ -602,6 +692,10 @@ static int __init fki_init(void)
+ 
+ static void __exit fki_exit(void)
+ {
++	if (fki_input_dev.this_device) {
++		misc_deregister(&fki_input_dev);
++		fki_input_dev.this_device = NULL;
++	}
+ 	fki_fb_exit();
+ 	fki_hostcall_exit();
+ 	fki_shm_exit();
+diff --git a/fki-ko/fki_fb.c b/fki-ko/fki_fb.c
+index 7b27cb8..dbaea31 100644
+--- a/fki-ko/fki_fb.c
++++ b/fki-ko/fki_fb.c
+@@ -4,22 +4,65 @@
+  *
+  * The foreign kernel says where its framebuffer is (fki_fb_export: physical memory outside Linux's, in the region of
+  * fki_contig_alloc) and a process maps it read-only and shared, cacheable like the foreign kernel's own mapping, so a
+- * viewer reads the pixels where they are drawn: no copy, no file. read() gives the geometry (struct fki_fb_info); both
+- * fail with ENODEV until a framebuffer is exported, and a mapping made before fki_fb_unexport keeps the pages, which
+- * stay the foreign kernel's region's until fki.ko is unloaded.
++ * viewer reads the pixels where they are drawn: no copy, no file. read() gives the geometry and sequence numbers
++ * (struct fki_fb_info; older readers that ask for the first 32 bytes still get them); poll() sleeps until a new frame
++ * (fki_fb_notify) or cursor (fki_fb_set_cursor) arrives; ioctl(FKI_FB_GET_CURSOR) copies out the current cursor image.
+  */
+ #include "fki.h"
+ #include "fki_internal.h"
++#include <linux/atomic.h>
+ #include <linux/fs.h>
++#include <linux/ioctl.h>
++#include <linux/irqflags.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#define FKI_FB_GET_CURSOR _IOWR('F', 1, struct fki_fb_cursor_req)
++
++struct fb_client {
++	u64 seen_seq;
++	u64 seen_cursor_seq;
++};
++
++struct fb_cursor_store {
++	u32 width, height;
++	s32 hot_x, hot_y;
++	u32 visible;
++	u64 seq;
++	u8 pixels[FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4];
++};
+ 
+ static DEFINE_MUTEX(fb_lock);
+ static struct fki_fb_info fb_info;	/* size 0: nothing exported */
+ static unsigned long fb_pa;
++static atomic64_t fb_seq;
++static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
++
++static DEFINE_SPINLOCK(fb_cur_lock);
++static struct fb_cursor_store fb_cur;
++
++static void fb_wake_body(void *p)
++{
++	(void)p;
++	wake_up_interruptible(&fb_wait);
++}
++
++static void fb_wake(void)
++{
++	if (!wq_has_sleeper(&fb_wait))
++		return;
++	if (irqs_disabled())
++		fki_linux_runs_ext(fb_wake_body, NULL);
++	else
++		fb_wake_body(NULL);
++}
+ 
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride)
+ {
+@@ -28,6 +71,8 @@ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, uns
+ 	fb_info = (struct fki_fb_info){ .magic = FKI_FB_MAGIC, .width = width, .height = height, .stride = stride,
+ 					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size) };
+ 	mutex_unlock(&fb_lock);
++	atomic64_inc(&fb_seq);
++	fb_wake();
+ }
+ EXPORT_SYMBOL(fki_fb_export);
+ 
+@@ -37,27 +82,151 @@ void fki_fb_unexport(void)
+ 	fb_info.size = 0;
+ 	fb_pa = 0;
+ 	mutex_unlock(&fb_lock);
++	fb_wake();
+ }
+ EXPORT_SYMBOL(fki_fb_unexport);
+ 
++void fki_fb_notify(void)
++{
++	atomic64_inc(&fb_seq);
++	fb_wake();
++}
++EXPORT_SYMBOL(fki_fb_notify);
++
++void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int hot_y, int visible, const void *bgra)
++{
++	unsigned long flags;
++
++	if (width > FKI_FB_CURSOR_MAX)
++		width = FKI_FB_CURSOR_MAX;
++	if (height > FKI_FB_CURSOR_MAX)
++		height = FKI_FB_CURSOR_MAX;
++
++	spin_lock_irqsave(&fb_cur_lock, flags);
++	fb_cur.visible = visible ? 1u : 0u;
++	if (bgra && width && height) {
++		fb_cur.width = width;
++		fb_cur.height = height;
++		fb_cur.hot_x = hot_x;
++		fb_cur.hot_y = hot_y;
++		memcpy(fb_cur.pixels, bgra, (size_t)width * (size_t)height * 4u);
++	}
++	fb_cur.seq++;
++	spin_unlock_irqrestore(&fb_cur_lock, flags);
++	fb_wake();
++}
++EXPORT_SYMBOL(fki_fb_set_cursor);
++
++static int fb_open(struct inode *inode, struct file *f)
++{
++	struct fb_client *cli = kzalloc(sizeof(*cli), GFP_KERNEL);
++
++	if (!cli)
++		return -ENOMEM;
++	f->private_data = cli;
++	return 0;
++}
++
++static int fb_release(struct inode *inode, struct file *f)
++{
++	kfree(f->private_data);
++	f->private_data = NULL;
++	return 0;
++}
++
+ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos)
+ {
++	struct fb_client *cli = f->private_data;
+ 	struct fki_fb_info info;
++	unsigned long flags;
++	u64 seq, cseq;
+ 
+ 	mutex_lock(&fb_lock);
+ 	info = fb_info;
+ 	mutex_unlock(&fb_lock);
+ 	if (!info.size)
+ 		return -ENODEV;
++	seq = (u64)atomic64_read(&fb_seq);
++	spin_lock_irqsave(&fb_cur_lock, flags);
++	cseq = fb_cur.seq;
++	spin_unlock_irqrestore(&fb_cur_lock, flags);
++	info.seq = seq;
++	info.cursor_seq = cseq;
++
+ 	if (*pos >= sizeof(info))
+ 		return 0;
+ 	len = min_t(size_t, len, sizeof(info) - *pos);
+ 	if (copy_to_user(buf, (char *)&info + *pos, len))
+ 		return -EFAULT;
++	if (cli && *pos == 0) {
++		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
++			cli->seen_seq = seq;
++		if (len >= sizeof(info))
++			cli->seen_cursor_seq = cseq;
++	}
+ 	*pos += len;
+ 	return len;
+ }
+ 
++static __poll_t fb_poll(struct file *f, poll_table *pt)
++{
++	struct fb_client *cli = f->private_data;
++	unsigned long flags;
++	u64 seq, cseq;
++
++	poll_wait(f, &fb_wait, pt);
++	seq = (u64)atomic64_read(&fb_seq);
++	spin_lock_irqsave(&fb_cur_lock, flags);
++	cseq = fb_cur.seq;
++	spin_unlock_irqrestore(&fb_cur_lock, flags);
++	if (!cli || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
++		return EPOLLIN | EPOLLRDNORM;
++	return 0;
++}
++
++static long fb_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	struct fb_client *cli = f->private_data;
++	struct fki_fb_cursor_req req;
++	struct fb_cursor_store *tmp;
++	unsigned long flags;
++	size_t bytes = 0;
++
++	if (cmd != FKI_FB_GET_CURSOR)
++		return -ENOTTY;
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	tmp = kvmalloc(sizeof(*tmp), GFP_KERNEL);
++	if (!tmp)
++		return -ENOMEM;
++	spin_lock_irqsave(&fb_cur_lock, flags);
++	*tmp = fb_cur;
++	spin_unlock_irqrestore(&fb_cur_lock, flags);
++	req.width = tmp->width;
++	req.height = tmp->height;
++	req.hot_x = tmp->hot_x;
++	req.hot_y = tmp->hot_y;
++	req.visible = tmp->visible;
++	req.seq = tmp->seq;
++	if (tmp->visible && tmp->width && tmp->height) {
++		bytes = (size_t)tmp->width * (size_t)tmp->height * 4u;
++		if (req.pixels_ptr && bytes <= req.max_bytes) {
++			if (copy_to_user((void __user *)(uintptr_t)req.pixels_ptr, tmp->pixels, bytes)) {
++				kvfree(tmp);
++				return -EFAULT;
++			}
++		}
++	}
++	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
++		kvfree(tmp);
++		return -EFAULT;
++	}
++	if (cli)
++		cli->seen_cursor_seq = tmp->seq;
++	kvfree(tmp);
++	return 0;
++}
++
+ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ {
+ 	unsigned long len = vma->vm_end - vma->vm_start, off = vma->vm_pgoff << PAGE_SHIFT;
+@@ -79,7 +248,11 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 
+ static const struct file_operations fb_fops = {
+ 	.owner = THIS_MODULE,
++	.open = fb_open,
++	.release = fb_release,
+ 	.read = fb_read,
++	.poll = fb_poll,
++	.unlocked_ioctl = fb_ioctl,
+ 	.mmap = fb_mmap,
+ 	.llseek = default_llseek,
+ };
+diff --git a/kexts/XnuDisplay/XnuDisplay.cpp b/kexts/XnuDisplay/XnuDisplay.cpp
+index b34944d..b0ed9ae 100644
+--- a/kexts/XnuDisplay/XnuDisplay.cpp
++++ b/kexts/XnuDisplay/XnuDisplay.cpp
+@@ -43,6 +43,8 @@
+ 
+ extern "C" task_t kernel_task;
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   // machine_routines.h declares it to the kernel's own files only
++extern "C" void linux64_fb_notify(void);
++extern "C" void linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels);
+ 
+ // macOS 27.3's offsets (26C62). The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
+ // names the same instruction of the same function in 27's. 27.3's IOMobileFramebuffer is 0x5c0 bytes larger than 27.2's (after
+@@ -357,6 +359,10 @@ private:
+     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
+     uint64_t fReportedTrouble;              // fDropped + fStalled at the last report: either one grown is a reason to log
+     uint32_t fStatsAlways;                  // boot-arg xnudisplay-stats=1: log every report, not only those with trouble
++    uint32_t fCachedSurface;                // boot-arg xnudisplay-cached=1: map IOSurfaces copyback-cached on coherent hosts
++    uint32_t fNoYuvOverlay;                 // boot-arg xnudisplay-no-yuv-overlay=1: reject detached YUV video layers so WindowServer composites them
++    uint64_t fYuvRejected;
++    uint8_t *fHostCursorBuf;                // 128x128x4 tightly-packed BGRA cursor buffer for linux64_fb_cursor
+     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
+     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
+     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
+@@ -429,6 +435,10 @@ bool XnuDisplay::start(IOService *provider)
+     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
+     fStatsAlways = 0;
+     PE_parse_boot_argn("xnudisplay-stats", &fStatsAlways, sizeof(fStatsAlways));
++    fCachedSurface = 1;
++    PE_parse_boot_argn("xnudisplay-cached", &fCachedSurface, sizeof(fCachedSurface));
++    fNoYuvOverlay = 1;
++    PE_parse_boot_argn("xnudisplay-no-yuv-overlay", &fNoYuvOverlay, sizeof(fNoYuvOverlay));
+     if (fRefreshHz < 30 || fRefreshHz > 240)
+         fRefreshHz = 120;
+     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
+@@ -497,6 +507,9 @@ bool XnuDisplay::start(IOService *provider)
+         if (fCopyLock)
+             IOLockFree(fCopyLock);
+         fCopyLock = nullptr;
++        if (fHostCursorBuf)
++            IOFree(fHostCursorBuf, 128 * 128 * 4);
++        fHostCursorBuf = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         fControl = nullptr;
+         OSSafeReleaseNULL(fControlMap);
+@@ -508,6 +521,9 @@ bool XnuDisplay::start(IOService *provider)
+     if (!IOMobileFramebufferLegacy::start(provider)) {
+         IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
+         stopCopies();
++        if (fHostCursorBuf)
++            IOFree(fHostCursorBuf, 128 * 128 * 4);
++        fHostCursorBuf = nullptr;
+         OSSafeReleaseNULL(fScanoutMap);
+         fControl = nullptr;
+         OSSafeReleaseNULL(fControlMap);
+@@ -562,6 +578,9 @@ void XnuDisplay::stop(IOService *provider)
+     if (fCursorSurface)
+         reinterpret_cast<OSObject *>(fCursorSurface)->release();
+     fCursorSurface = nullptr;
++    if (fHostCursorBuf)
++        IOFree(fHostCursorBuf, 128 * 128 * 4);
++    fHostCursorBuf = nullptr;
+     OSSafeReleaseNULL(fScanoutMap);
+     fScanout = nullptr;
+ }
+@@ -983,6 +1002,11 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long
+     bool changed = fCursorVisible != !!values[3];
+     fCursorVisible = !!values[3];
+     fCursorMoves++;
++    if (!fGpu.ready()) {
++        if (changed)
++            linux64_fb_cursor(0, 0, 0, 0, fCursorVisible ? 1u : 0u, nullptr);
++        return kIOReturnSuccess;
++    }
+     return moveCursor(changed);
+ }
+ 
+@@ -1010,6 +1034,10 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
+ {
+     if (!surface) {
+         fCursorVisible = false;
++        if (!fGpu.ready()) {
++            linux64_fb_cursor(0, 0, 0, 0, 0, nullptr);
++            return;
++        }
+         moveCursor(true);
+         return;
+     }
+@@ -1024,9 +1052,69 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
+         bool hidden = !fCursorVisible;
+         fCursorVisible = true;
+         fCursorMoves++;
++        if (!fGpu.ready()) {
++            if (hidden)
++                linux64_fb_cursor(0, 0, 0, 0, 1, nullptr);
++            return;
++        }
+         moveCursor(hidden);
+         return;
+     }
++    if (!fGpu.ready()) {
++        constexpr uint32_t kMaxCur = 128;
++        if (!fHostCursorBuf) {
++            fHostCursorBuf = static_cast<uint8_t *>(IOMalloc(kMaxCur * kMaxCur * 4));
++            if (!fHostCursorBuf)
++                return;
++        }
++        IOOptionBits opts = kIOMapAnywhere | kIOMapReadOnly | (fCachedSurface ? kIOMapCopybackCache : 0);
++        IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, opts);
++        if (!map)
++            return;
++        const uint8_t *source = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + ioSurfaceBaseOffset(surface);
++        uint64_t stride = ioSurfaceBytesPerRow(surface);
++        uint32_t left = width, top = height, right = 0, bottom = 0;
++        for (uint32_t row = 0; row < height; row++) {
++            for (uint32_t col = 0; col < width; col++) {
++                if (source[row * stride + col * 4 + 3]) {
++                    if (col < left) left = col;
++                    if (col > right) right = col;
++                    if (row < top) top = row;
++                    if (row > bottom) bottom = row;
++                }
++            }
++        }
++        if (left > right || top > bottom) {
++            map->release();
++            fCursorVisible = false;
++            linux64_fb_cursor(0, 0, 0, 0, 0, nullptr);
++        } else {
++            uint32_t cw = right - left + 1;
++            uint32_t ch = bottom - top + 1;
++            if (cw > kMaxCur) cw = kMaxCur;
++            if (ch > kMaxCur) ch = kMaxCur;
++            for (uint32_t row = 0; row < ch; row++)
++                memcpy(fHostCursorBuf + row * cw * 4, source + (row + top) * stride + left * 4, cw * 4);
++            map->release();
++            int32_t hotX = -x - static_cast<int32_t>(left);
++            int32_t hotY = -y - static_cast<int32_t>(top);
++            if (hotX < 0) hotX = 0;
++            if (hotX >= static_cast<int32_t>(cw)) hotX = static_cast<int32_t>(cw) - 1;
++            if (hotY < 0) hotY = 0;
++            if (hotY >= static_cast<int32_t>(ch)) hotY = static_cast<int32_t>(ch) - 1;
++            fCursorWidth = cw;
++            fCursorHeight = ch;
++            fCursorVisible = true;
++            fCursorUpdates++;
++            linux64_fb_cursor(cw, ch, hotX, hotY, 1, fHostCursorBuf);
++        }
++        reinterpret_cast<OSObject *>(surface)->retain();
++        if (fCursorSurface)
++            reinterpret_cast<OSObject *>(fCursorSurface)->release();
++        fCursorSurface = surface;
++        fCursorSeed = seed;
++        return;
++    }
+     // The Android app displays a 64x64 cursor view. macOS supplies a 128x128 canvas with the glyph inside transparent padding;
+     // send the glyph at its original pixel scale and account for the removed padding in its position.
+     constexpr uint32_t cursorSize = 64;
+@@ -1359,7 +1447,8 @@ const uint8_t *XnuDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *
+     }
+     if (memory->prepare() != kIOReturnSuccess)
+         return nullptr;
+-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
++    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0,
++        kIOMapAnywhere | kIOMapReadOnly | (fCachedSurface ? kIOMapCopybackCache : 0));
+     if (!map) {
+         memory->complete();
+         return nullptr;
+@@ -1788,7 +1877,16 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
+         under = nullptr;
+     uint64_t lit = 0, raw = 0, center = 0;
+     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
+-    for (uint64_t y = 0; y < copyHeight; y++) {
++    if (format == kFormatBGRA && !under) {   // a video under the desktop goes row by row below
++        if (copyWidth == fVideo.v_width && rowBytes == fVideo.v_rowBytes) {
++            memcpy(fScanout, bytes + base, copyHeight * rowBytes);
++        } else {
++            const size_t span = copyWidth * 4;
++            for (uint64_t y = 0; y < copyHeight; y++)
++                memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, span);
++        }
++        lap(fWriteNs);
++    } else for (uint64_t y = 0; y < copyHeight; y++) {
+         uint8_t *line = fScanout + y * fVideo.v_rowBytes;
+         const uint8_t *source = bytes + base + y * rowBytes;
+         if (format == kFormatBGRA) {
+@@ -1840,6 +1938,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
+     }
+     uint64_t ns;
+     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++    linux64_fb_notify();
+     fCopies++;
+     fCopyNs += ns;
+     if (ns > fCopyMaxNs)
+@@ -2016,10 +2115,28 @@ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
+ 
+ // AppleParavirtDisplay's hooks with nothing to do on a CPU-copied scanout: the swap and its layers need no mapping, there is no
+ // gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them).
+-IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
++IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *swap)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
+ {
+     if (!fSubmitted++)
+         IOLog("XnuDisplay: first swap submitted\n");
++    if (fNoYuvOverlay && swap) {
++        uint8_t layers = at<uint8_t>(swap, kSwapLayers);
++        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
++            if (!((layers >> layer) & 1))
++                continue;
++            IOSurface *candidate = at<IOSurface *>(swap, kSwapMainSurface + 8 * layer);
++            if (!candidate)
++                continue;
++            uint32_t fmt = ioSurfacePixelFormat(candidate);
++            if (fmt == kFormat420v && layer == 2)   // shown under the desktop by the copy (Underlay)
++                continue;
++            if (fmt == '420v' || fmt == '420f' || fmt == 'x420' || fmt == 'xf20' || fmt == 'y420' || fmt == 'v420') {
++                if (++fYuvRejected <= 5)
++                    IOLog("XnuDisplay: rejected detached YUV layer %u (%#x), forcing composite\n", layer, fmt);
++                return 0;
++            }
++        }
++    }
+     return 1;
+ }
+ IOReturn XnuDisplay::swap_layer_map(IOMFBSwapIORequest *, unsigned int) {return kIOReturnSuccess;}
+diff --git a/kexts/XnuInput/XnuInput.cpp b/kexts/XnuInput/XnuInput.cpp
+index 8f11f7a..14f8681 100644
+--- a/kexts/XnuInput/XnuInput.cpp
++++ b/kexts/XnuInput/XnuInput.cpp
+@@ -9,13 +9,16 @@
+ // says so (-ENODEV) and the polling thread ends: the devices stay registered, idle. Another read error is retried.
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <IOKit/hid/IOHIDEventServiceKeys.h>
+ #include <IOKit/hidevent/IOHIDEventService.h>
++#include <kern/clock.h>
+ #include <kern/thread.h>
+ 
+ extern "C" long linux64_input_read(void *buffer, unsigned long size);
++extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
+ 
+ namespace {
+ 
+@@ -24,6 +27,8 @@ enum : uint16_t { absX = 0x00, absY = 0x01, relHWheel = 0x06, relWheel = 0x08, r
+                   btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112, btnTouch = 0x14a };
+ enum class Kind : uint8_t { keyboard, tablet };
+ constexpr unsigned pollMs = 4;
++constexpr unsigned eventFallbackMs = 200;
++constexpr unsigned kEventInputMask = (1U << 9);   // LINUX64_EVENT_INPUT
+ constexpr long noInputSource = -19;   // Linux's -ENODEV (linux64_input_read): the host has no input source
+ 
+ // usb_kbd_keycode of Linux (drivers/hid/usbhid/usbkbd.c): HID usage -> Linux key code; inverted at start (DroidVMInput's table).
+@@ -189,12 +194,16 @@ class XnuInput : public IOService {
+   uint8_t fButtons = 0, fLastTablet[7] = {};
+   bool fFirstTablet = true;
+   Event fEvents[64];
++  IOLock *fWakeLock = nullptr;
++  bool fWakePending = false;
++  bool fEventDriven = false;
+ 
+   XnuHIDDevice *makeDevice(Kind kind);
+   XnuScroll *makeScroll();
+   void event(const Event &e);
+   void report();
+   void scrollReport();
++  static void onHostInputEvent(void *arg);
+   static void pollThread(void *self, wait_result_t);
+ 
+ public:
+@@ -252,15 +261,27 @@ bool XnuInput::start(IOService *provider)
+     IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p, scroll %p)\n", fKeyboard, fTablet, fScroll);
+     return false;
+   }
++  fWakeLock = IOLockAlloc();
++  if (fWakeLock && linux64_event_register(kEventInputMask, onHostInputEvent, this) == 0)
++    fEventDriven = true;
+   registerService();
+   thread_t thread;
+   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
+     return false;
+   thread_deallocate(thread);
+-  IOLog("XnuInput: keyboard and tablet, events from the host's input_in\n");
++  IOLog("XnuInput: keyboard and tablet, events from /dev/xnu-input (%s)\n", fEventDriven ? "event-driven" : "polling");
+   return true;
+ }
+ 
++void XnuInput::onHostInputEvent(void *arg)
++{
++  XnuInput *input = static_cast<XnuInput *>(arg);
++  IOLockLock(input->fWakeLock);
++  input->fWakePending = true;
++  IOLockWakeup(input->fWakeLock, &input->fWakePending, true);
++  IOLockUnlock(input->fWakeLock);
++}
++
+ void XnuInput::event(const Event &e)
+ {
+   if (e.type == evSyn) {
+@@ -375,8 +396,20 @@ void XnuInput::pollThread(void *self, wait_result_t)
+     failing = bytes < 0;
+     for (long i = 0; i + 8 <= bytes; i += 8)
+       input->event(input->fEvents[i / 8]);
+-    if (bytes < static_cast<long>(sizeof(input->fEvents)))
+-      IOSleep(pollMs);
++    if (bytes < static_cast<long>(sizeof(input->fEvents))) {
++      if (input->fEventDriven) {
++        IOLockLock(input->fWakeLock);
++        if (!input->fWakePending) {
++          AbsoluteTime deadline;
++          clock_interval_to_deadline(eventFallbackMs, kMillisecondScale, &deadline);
++          IOLockSleepDeadline(input->fWakeLock, &input->fWakePending, deadline, THREAD_UNINT);
++        }
++        input->fWakePending = false;
++        IOLockUnlock(input->fWakeLock);
++      } else {
++        IOSleep(pollMs);
++      }
++    }
+   }
+   thread_terminate(current_thread());
+ }
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index d4d4656..962c158 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -120,7 +120,7 @@ bash scripts/vm-net-up.sh
+ # the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
+ # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
+ : > "$INPUT_IN"; : > "$FB_DUMP"
+-rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
++[ -s "$KEYSTORE" ] || truncate -s 1M "$KEYSTORE"	# persist keystore across boots (create once if missing)
+ # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
+ # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
+ # for up to three minutes.
+@@ -226,7 +226,9 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
+ # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
+ START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
+ for try in 1 2 3 4 5 6 7 8 9; do
+-  sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
++  if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 0)" = 0 ]; then
++    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
++  fi
+   sudo dmesg -C
+   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+diff --git a/tools/hosted/xnu-input.py b/tools/hosted/xnu-input.py
+index 8bffd51..af86b2b 100755
+--- a/tools/hosted/xnu-input.py
++++ b/tools/hosted/xnu-input.py
+@@ -14,7 +14,7 @@
+       sleep SECONDS
+ Several commands can follow one another: xnu-input.py click 640 400 type hello key return
+ """
+-import struct, sys, time
++import os, struct, sys, time
+ 
+ EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+ BTN = {'left': 0x110, 'right': 0x111, 'middle': 0x112}
+@@ -81,7 +81,8 @@ class Input:
+ 
+ 
+ def main(argv):
+-    path, screen = '/var/tmp/xnu-input', '1280x800'
++    path = '/dev/xnu-input' if os.access('/dev/xnu-input', os.W_OK) else '/var/tmp/xnu-input'
++    screen = '1280x800'
+     while argv and argv[0].startswith('--'):
+         opt, value = argv[0], argv[1]
+         argv = argv[2:]
+diff --git a/tools/hosted/xnu-vnc/xnu-vnc.c b/tools/hosted/xnu-vnc/xnu-vnc.c
+index ca96f84..b21a39e 100644
+--- a/tools/hosted/xnu-vnc/xnu-vnc.c
++++ b/tools/hosted/xnu-vnc/xnu-vnc.c
+@@ -218,7 +218,7 @@ static void usage(void)
+ 
+ int main(int argc, char **argv)
+ {
+-	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = "/var/tmp/xnu-input";
++	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = NULL;
+ 	int port = 5900, fps = 60;
+ 	static const struct option opts[] = {
+ 		{ "listen", required_argument, 0, 'l' }, { "port", required_argument, 0, 'p' },
+@@ -261,9 +261,17 @@ int main(int argc, char **argv)
+ 	}
+ 	fb_w = (int)info.width;
+ 	fb_h = (int)info.height;
+-	input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+-	if (input_fd < 0)
+-		fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
++	if (input_path) {
++		input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
++		if (input_fd < 0)
++			fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
++	} else {
++		input_fd = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
++		if (input_fd < 0)
++			input_fd = open("/var/tmp/xnu-input", O_WRONLY | O_APPEND | O_CLOEXEC);
++		if (input_fd < 0)
++			fprintf(stderr, "xnu-vnc: /dev/xnu-input and /var/tmp/xnu-input: %s (view only)\n", strerror(errno));
++	}
+ 
+ 	char *passwords[2] = { NULL, NULL };
+ 	if (passwd_file) {
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 48d4d91..9684df1 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -272,6 +272,10 @@ void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_
+ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int w, unsigned int h, unsigned int s)
+ { (void)pa; (void)size; (void)w; (void)h; (void)s; }
+ void fki_fb_unexport(void) {}
++void fki_fb_notify(void) {}
++void fki_fb_set_cursor(unsigned int w, unsigned int h, int hx, int hy, int v, const void *b)
++{ (void)w; (void)h; (void)hx; (void)hy; (void)v; (void)b; }
++long fki_input_read(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
+ int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
+ int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
+ void fki_kmem_free(struct fki_region *r) {}
+@@ -1172,7 +1176,7 @@ static int no_input(void)
+ 	long n = input_read(buf, sizeof(buf));
+ 	int bad = 0;
+ 
+-	CK(n == -19, "without input_in: %ld, not -ENODEV", n);
++	CK(n == 0, "without input_in: %ld, not 0", n);
+ 	return bad;
+ }
+ static int c_input_none(void) { small(); return insmod(0, no_input); }
+@@ -1906,7 +1910,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
+ 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+ 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
+-	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
++	{ "no input_in: 0, events may still come through fki's /dev/xnu-input", c_input_none },
+ 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
+ 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
+ 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 997ced4..ff8fb40 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -670,7 +670,7 @@ static void host_events_post(unsigned slot)
+ 
+ 	if (linux_cpu_of_slot[slot] != 0)
+ 		return;
+-	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
++	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+ 	if (!ev || !xnu_host_events)
+ 		return;
+ 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+@@ -1048,16 +1048,29 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 		if (q) q->result = fki_shm_publish(q->pa, (unsigned long)q->len);
+ 		return 0;
+ 	}
+-	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
++	if (call == LINUX64_CALL_FB_NOTIFY) {
++		fki_fb_notify();
++		return 0;
++	}
++	if (call == LINUX64_CALL_FB_CURSOR) {
++		const struct linux64_cursor_req *q = (const struct linux64_cursor_req *)a1;
++		if (q)
++			fki_fb_set_cursor(q->width, q->height, q->hot_x, q->hot_y, (int)q->visible, q->has_pixels ? q->pixels : 0);
++		return 0;
++	}
++	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: /dev/xnu-input ring first, then fallback to input_in file */
+ 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+ 		if (!q) return 0;
+ 		q->result = 0;
+-		if (!in_file)		/* no input_in (or it did not open): no event will come, and XnuInput stops asking */
+-			q->result = -19;
+-		else if (q->len >= 8) {
+-			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
+-			if (n > 0) { n &= ~7L; in_off += n; }
+-			q->result = n;
++		if (q->len >= 8) {
++			long n = fki_input_read(q->buf, (unsigned long)(q->len & ~7ULL));
++			if (n > 0) {
++				q->result = n;
++			} else if (in_file) {
++				n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
++				if (n > 0) { n &= ~7L; in_off += n; }
++				q->result = n;
++			}
+ 		}
+ 		return 0;
+ 	}
+diff --git a/xnu-patches/0025-linux64-fb-cursor-events.patch b/xnu-patches/0025-linux64-fb-cursor-events.patch
+new file mode 100644
+index 0000000..46e456b
+--- /dev/null
++++ b/xnu-patches/0025-linux64-fb-cursor-events.patch
+@@ -0,0 +1,110 @@
++Add host framebuffer notify/cursor calls and generic host event handlers.
++
++diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
++--- a/bsd/kern/linux64_host.c
+++++ b/bsd/kern/linux64_host.c
++@@ -148,6 +148,27 @@
++ 	return q.result;
++ }
++ 
+++/* Notify the host that XnuDisplay has finished writing a frame to the boot framebuffer. */
+++void linux64_fb_notify(void);
+++void
+++linux64_fb_notify(void)
+++{
+++	if (linux64_hook != 0) {
+++		linux64_call(LINUX64_CALL_FB_NOTIFY, NULL);
+++	}
+++}
+++
+++/* Push cursor image/visibility to the host's /dev/xnu-fb device. */
+++void linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels);
+++void
+++linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels)
+++{
+++	struct linux64_cursor_req q = { width, height, hot_x, hot_y, visible, pixels != NULL ? 1u : 0u, pixels };
+++	if (linux64_hook != 0) {
+++		linux64_call(LINUX64_CALL_FB_CURSOR, &q);
+++	}
+++}
+++
++ /*
++  * Byte channels (linux64/linux64_abi.h): a stream of bytes each way to the process that has the channel's device open on
++  * the host. No call here waits. What its user may be waiting for (bytes to read after there were none, room to write
++@@ -166,6 +187,14 @@
++ 	void *arg;
++ } linux64_chans[LINUX64_CHANNELS];
++ 
+++/* Generic host event callbacks (e.g. LINUX64_EVENT_NET = bit 8, LINUX64_EVENT_INPUT = bit 9). */
+++#define L64_MAX_EVENTS 16
+++static struct linux64_ev_slot {
+++	thread_call_t call;
+++	linux64_chan_handler_t handler;
+++	void *arg;
+++} linux64_ev_slots[L64_MAX_EVENTS];
+++
++ static long
++ linux64_chan_op(struct linux64_chan_req *q)
++ {
++@@ -192,6 +221,22 @@
++ 	}
++ }
++ 
+++static void
+++linux64_ev_dispatch(thread_call_param_t param0, __unused thread_call_param_t param1)
+++{
+++	struct linux64_ev_slot *s = param0;
+++	linux64_chan_handler_t handler;
+++	void *arg;
+++
+++	lck_mtx_lock(&linux64_chan_mtx);
+++	handler = s->handler;
+++	arg = s->arg;
+++	lck_mtx_unlock(&linux64_chan_mtx);
+++	if (handler != NULL) {
+++		handler(arg);
+++	}
+++}
+++
++ /*
++  * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
++  * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
++@@ -208,6 +253,38 @@
++ 			(void)thread_call_enter(call);
++ 		}
++ 	}
+++	for (unsigned int bit = LINUX64_CHANNELS; bit < L64_MAX_EVENTS; bit++) {
+++		if ((events & (1U << bit)) != 0) {
+++			thread_call_t call = os_atomic_load(&linux64_ev_slots[bit].call, acquire);
+++			if (call != NULL) {
+++				(void)thread_call_enter(call);
+++			}
+++		}
+++	}
+++}
+++
+++/* Register a callback for a non-channel host event bit (LINUX64_EVENT_NET, LINUX64_EVENT_INPUT). */
+++int linux64_event_register(unsigned int event_mask, linux64_chan_handler_t handler, void *arg);
+++int
+++linux64_event_register(unsigned int event_mask, linux64_chan_handler_t handler, void *arg)
+++{
+++	unsigned int bit = 0;
+++	while (bit < L64_MAX_EVENTS && event_mask != (1U << bit)) {
+++		bit++;
+++	}
+++	if (bit < LINUX64_CHANNELS || bit >= L64_MAX_EVENTS) {
+++		return -L64_EINVAL;
+++	}
+++	struct linux64_ev_slot *s = &linux64_ev_slots[bit];
+++	lck_mtx_lock(&linux64_chan_mtx);
+++	if (s->call == NULL && handler != NULL) {
+++		os_atomic_store(&s->call, thread_call_allocate_with_options(linux64_ev_dispatch, s,
+++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE), release);
+++	}
+++	s->handler = handler;
+++	s->arg = arg;
+++	lck_mtx_unlock(&linux64_chan_mtx);
+++	return 0;
++ }
++ 
++ /*
+diff --git a/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch b/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
+index ab6948c..747ada5 100644
+--- a/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
++++ b/xnu-patches/0026-linux64-shared-memory-for-host-processes.patch
+@@ -16,12 +16,10 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+   */
+  #include <sys/param.h>
+  #include <sys/systm.h>
+-@@ -149,6 +150,23 @@
+- 	}
+- 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
++@@ -151,6 +152,23 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
+  	return q.result;
+-+}
+-+
++ }
++ 
+ +/*
+ + * Shared memory (linux64/linux64_abi.h): len bytes at physical address pa, wired and in one run, for processes of the
+ + * host's to map until the system stops. Once, and the memory is never freed. 0 or a negative errno of the host's.
+@@ -37,6 +35,8 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+ +	}
+ +	linux64_call(LINUX64_CALL_SHM, &q);
+ +	return (long)q.result;
+- }
+- 
+- /*
+++}
+++
++ /* Notify the host that XnuDisplay has finished writing a frame to the boot framebuffer. */
++ void linux64_fb_notify(void);
++ void
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index a709e25..d541cf1 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -59,6 +59,8 @@ enum linux64_call {
+ 					 * negative errno into *a1 */
+ 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+ 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
++	LINUX64_CALL_FB_NOTIFY      = 836,	/* XnuDisplay finished writing a frame into the boot framebuffer */
++	LINUX64_CALL_FB_CURSOR      = 826,	/* a1 = struct linux64_cursor_req: update host cursor image/visibility */
+ 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
+ 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
+@@ -240,6 +242,15 @@ struct linux64_shm_req {
+  * behind it.
+  */
+ #define LINUX64_EVENT_CHAN(n) (1U << (n))
++#define LINUX64_EVENT_NET     (1U << 8)
++#define LINUX64_EVENT_INPUT   (1U << 9)
++
++struct linux64_cursor_req {
++	__UINT32_TYPE__ width, height;
++	__INT32_TYPE__ hot_x, hot_y;
++	__UINT32_TYPE__ visible, has_pixels;
++	const void *pixels;
++};
+ 
+ struct linux64_assert_info {
+ 	const char *file;

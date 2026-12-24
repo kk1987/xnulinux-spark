@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "xnulinux 工具箱";
+"CFBundleName" = "xnulinux 工具箱";
+NSAppleEventsUsageDescription = "按 ⌘⌫ 时，把访达里选中的共享文件移到 Linux 的回收站。";

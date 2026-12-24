@@ -1,0 +1,3 @@
+# Grant active local desktop session user (uaccess) access to the built-in Synaptics clickpad
+# so xnu-sdl-viewer can grab raw multi-touch frames (EVIOCGRAB) while macOS is fullscreen/focused.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="06cb", ATTRS{id/product}=="cfc5", ATTRS{name}=="*Touchpad*", TAG+="uaccess"

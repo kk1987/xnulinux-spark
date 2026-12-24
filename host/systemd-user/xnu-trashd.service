@@ -1,0 +1,10 @@
+[Unit]
+Description=xnulinux: the Trash for files the hosted macOS deletes from the shared folders
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/xnu-trashd
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

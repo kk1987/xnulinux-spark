@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 22 Dec 2026 18:26:51 -0800
+Subject: [PATCH 14/57] feat(fki-ko): take the guest's DRAM from ZONE_MOVABLE
+ on demand
+
+With movablecore= on the host's command line the guest's memory is
+allocated when it starts and goes back to Linux when it stops; a fixed
+carve-out goes on working. Pages go back with put_page(), so that ones a
+GPU or a viewer still has pinned return when it lets go.
+
+- When the zone is large enough but busy, the allocation fails and the
+  boot script drops caches and tries again. Falling back to
+  alloc_contig_pages() rounds up to a power of two and took 16 GiB of
+  ZONE_NORMAL for a 12 GiB guest.
+- /dev/xnu-fb maps refcounted pages (or remap_pfn_range() for a
+  carve-out in ZONE_DEVICE) and says POLLHUP when the guest goes, as the
+  next one is at another address.
+- The boot script asks the viewer with SIGUSR1 to let go of the devices
+  before it reloads fki.ko, and names who still has them if that is not
+  enough.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ fki-ko/fki_arm64.c       | 216 ++++++++++++++++++++++++++++++++++++---
+ fki-ko/fki_fb.c          |  70 +++++++++++--
+ scripts/xnulinux-boot.sh |  27 ++++-
+ 3 files changed, 285 insertions(+), 28 deletions(-)
+
+diff --git a/fki-ko/fki_arm64.c b/fki-ko/fki_arm64.c
+index 1547f26..9d84dff 100644
+--- a/fki-ko/fki_arm64.c
++++ b/fki-ko/fki_arm64.c
+@@ -331,12 +331,32 @@ static struct page *resv_pg;
+ static unsigned long resv_cnt;
+ static bool resv_used, carve_used;
+ 
++#ifdef CONFIG_CONTIG_ALLOC
++static unsigned long fki_movable_mb(void)
++{
++	unsigned long pages = 0;
++	int nid;
++
++	for_each_online_node(nid) {
++		struct zone *zone = &NODE_DATA(nid)->node_zones[ZONE_MOVABLE];
++
++		if (populated_zone(zone))
++			pages += zone->present_pages;
++	}
++	return (pages << PAGE_SHIFT) >> 20;
++}
++#else
++static unsigned long fki_movable_mb(void) { return 0; }
++#endif
++
+ static void fki_reserve(void)
+ {
+ 	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
+ 
+ 	if (carve_mb)
+ 		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
++	else if (fki_movable_mb())
++		pr_info("fki: dynamic DRAM mode (%lu MiB ZONE_MOVABLE available)\n", fki_movable_mb());
+ 	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
+ 		return;
+ 	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+@@ -395,15 +415,34 @@ static int fki_carve_check(unsigned long base, unsigned long len)
+ static struct dev_pagemap carve_pgmap;
+ static void *carve_va;
+ static DEFINE_SPINLOCK(carve_lock);
+-static unsigned long carve_live;	/* bytes of it a foreign kernel has now */
++static unsigned long foreign_base;	/* PA of the active foreign kernel DRAM region */
++static unsigned long foreign_live;	/* bytes of it a foreign kernel has now */
++
++static void fki_foreign_set(unsigned long base, unsigned long len)
++{
++	spin_lock(&carve_lock);
++	foreign_base = base;
++	foreign_live = len;
++	spin_unlock(&carve_lock);
++}
++
++static void fki_foreign_clear(unsigned long base)
++{
++	spin_lock(&carve_lock);
++	if (foreign_base == base) {
++		foreign_live = 0;
++		foreign_base = 0;
++	}
++	spin_unlock(&carve_lock);
++}
+ 
+-/* The foreign kernel's page at pa, with a reference; NULL for an address outside the carve-out it has now. */
++/* The foreign kernel's page at pa, with a reference; NULL for an address outside the region it has now. */
+ struct page *fki_foreign_page(unsigned long pa)
+ {
+ 	struct page *pg = NULL;
+ 
+ 	spin_lock(&carve_lock);
+-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live) {
++	if (!(pa & ~PAGE_MASK) && foreign_live && pa >= foreign_base && pa - foreign_base < foreign_live) {
+ 		pg = pfn_to_page(PHYS_PFN(pa));
+ 		get_page(pg);
+ 	}
+@@ -417,12 +456,135 @@ int fki_foreign_held(unsigned long pa)
+ 	int held = -EFAULT;
+ 
+ 	spin_lock(&carve_lock);
+-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live)
++	if (!(pa & ~PAGE_MASK) && foreign_live && pa >= foreign_base && pa - foreign_base < foreign_live)
+ 		held = page_count(pfn_to_page(PHYS_PFN(pa))) > 1;
+ 	spin_unlock(&carve_lock);
+ 	return held;
+ }
+ 
++static void fki_zero_region(void *va, unsigned long bytes)
++{
++	unsigned long off;
++
++	for (off = 0; off < bytes; off += SZ_256M) {
++		memset((char *)va + off, 0, min_t(unsigned long, SZ_256M, bytes - off));
++		cond_resched();
++	}
++}
++
++static void fki_free_pages_refcounted(struct page *base_pg, unsigned long cnt)
++{
++	unsigned long pfn = page_to_pfn(base_pg);
++	unsigned long i, deferred = 0;
++
++	for (i = 0; i < cnt; i++) {
++		struct page *pg = pfn_to_page(pfn + i);
++
++		if (page_count(pg) > 1)
++			deferred++;
++		put_page(pg);
++		if ((i & 0xffffUL) == 0xffffUL)
++			cond_resched();
++	}
++	if (deferred)
++		pr_info("fki: released %lu MiB to Linux (%lu pages still pinned by host drivers, will return when unmapped)\n",
++			(cnt << PAGE_SHIFT) >> 20, deferred);
++	else
++		pr_info("fki: returned %lu MiB contiguous RAM to Linux\n", (cnt << PAGE_SHIFT) >> 20);
++}
++
++#ifdef CONFIG_CONTIG_ALLOC
++/*
++ * Scan [start, end) inside zone and return the first PFN that is not usable
++ * (invalid, wrong zone, reserved, or offline), or 0 if the entire span is valid.
++ */
++static unsigned long fki_movable_first_bad(struct zone *zone, unsigned long start, unsigned long end)
++{
++	unsigned long pfn;
++
++	for (pfn = start; pfn < end; pfn++) {
++		struct page *pg;
++
++		if (!pfn_valid(pfn))
++			return pfn;
++		pg = pfn_to_page(pfn);
++		if (page_zone(pg) != zone || PageReserved(pg) || PageOffline(pg))
++			return pfn;
++		if ((pfn & 0xffffUL) == 0)
++			cond_resched();
++	}
++	return 0;
++}
++
++/*
++ * Dynamically allocate a 2 MiB- (and MAX_ORDER-) aligned contiguous block from
++ * ZONE_MOVABLE (configured via movablecore=). Unlike alloc_contig_pages(), this
++ * does not round up to a power of two and slides past reserved holes or busy
++ * pageblocks in 128 MiB steps.
++ */
++static int fki_alloc_movable(unsigned long size, struct fki_region *r)
++{
++	unsigned long align_bytes = max_t(unsigned long, SZ_2M, (unsigned long)MAX_ORDER_NR_PAGES << PAGE_SHIFT);
++	unsigned long align_pages = align_bytes >> PAGE_SHIFT;
++	unsigned long cnt = ALIGN(size, align_bytes) >> PAGE_SHIFT;
++	unsigned long step = max_t(unsigned long, align_pages, (128UL << 20) >> PAGE_SHIFT);
++	int nid;
++
++	for_each_online_node(nid) {
++		struct zone *zone = &NODE_DATA(nid)->node_zones[ZONE_MOVABLE];
++		unsigned long zstart, zend, pfn;
++
++		if (!populated_zone(zone) || zone->present_pages < cnt)
++			continue;
++		zstart = ALIGN(zone->zone_start_pfn, align_pages);
++		zend = zone_end_pfn(zone);
++		for (pfn = zstart; pfn + cnt <= zend; ) {
++			unsigned long bad = fki_movable_first_bad(zone, pfn, pfn + cnt);
++			int err;
++
++			if (bad) {
++				pfn = ALIGN(bad + 1, align_pages);
++				continue;
++			}
++#ifdef ACR_FLAGS_NONE
++			err = alloc_contig_range(pfn, pfn + cnt, ACR_FLAGS_NONE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
++#else
++			err = alloc_contig_range(pfn, pfn + cnt, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
++#endif
++			if (!err) {
++				struct page *pg = pfn_to_page(pfn);
++
++				r->va = page_address(pg);
++				r->pa = PFN_PHYS(pfn);
++				r->size = cnt << PAGE_SHIFT;
++				fki_zero_region(r->va, r->size);
++				r->handle = (void *)((unsigned long)pg | 8UL);	/* bit 3: ZONE_MOVABLE range */
++				fki_foreign_set(r->pa, r->size);
++				pr_info("fki: allocated %llu MiB contiguous RAM at %#llx (ZONE_MOVABLE)\n",
++					r->size >> 20, r->pa);
++				return 0;
++			}
++			pfn += step;
++			cond_resched();
++		}
++	}
++	return -ENOMEM;
++}
++
++/* Whether a ZONE_MOVABLE is large enough for size, free or not */
++static bool fki_movable_fits(unsigned long size)
++{
++	unsigned long align_bytes = max_t(unsigned long, SZ_2M, (unsigned long)MAX_ORDER_NR_PAGES << PAGE_SHIFT);
++	unsigned long cnt = ALIGN(size, align_bytes) >> PAGE_SHIFT;
++	int nid;
++
++	for_each_online_node(nid)
++		if (NODE_DATA(nid)->node_zones[ZONE_MOVABLE].present_pages >= cnt)
++			return true;
++	return false;
++}
++#endif
++
+ static bool fki_carve_held(void)
+ {
+ 	unsigned long pfn;
+@@ -474,12 +636,10 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
+ 			carve_used = true;
+ 			r->va = va;
+ 			r->size = clen;
+-			memset(r->va, 0, r->size);
++			fki_zero_region(r->va, r->size);
+ 			r->pa = carve_base;
+ 			r->handle = (void *)4UL;	/* bit 2: the carve-out */
+-			spin_lock(&carve_lock);
+-			carve_live = min(clen, (unsigned long)range_len(&carve_pgmap.range));
+-			spin_unlock(&carve_lock);
++			fki_foreign_set(carve_base, min(clen, (unsigned long)range_len(&carve_pgmap.range)));
+ 			return 0;
+ 		}
+ 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
+@@ -488,21 +648,39 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
+ 		resv_used = true;
+ 		r->va = page_address(resv_pg);
+ 		r->size = ALIGN(size, SZ_2M);
+-		memset(r->va, 0, r->size);
++		fki_zero_region(r->va, r->size);
+ 		r->pa = page_to_phys(resv_pg);
+ 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
++		if (size >= (64UL << 20))
++			fki_foreign_set(r->pa, r->size);
+ 		return 0;
+ 	}
++#ifdef CONFIG_CONTIG_ALLOC
++	if (size >= (64UL << 20)) {
++		if (!fki_alloc_movable(size, r))
++			return 0;
++		/*
++		 * Busy now, but large enough: fail, so that the caller can drop caches and try again. alloc_contig_pages()
++		 * below would take the size rounded up to a power of two out of ZONE_NORMAL, which the GPU driver needs.
++		 */
++		if (fki_movable_fits(size)) {
++			pr_warn("fki: no %lu MiB contiguous block free in ZONE_MOVABLE\n", size >> 20);
++			return -ENOMEM;
++		}
++	}
++#endif
+ 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
+ 		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
+ 		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+ 		if (pg) {
+ 			r->va = page_address(pg);
+-			memset(r->va, 0, cnt << PAGE_SHIFT);
+ 			r->pa = page_to_phys(pg);
+ 			r->size = cnt << PAGE_SHIFT;
++			fki_zero_region(r->va, r->size);
+ 			r->handle = (void *)((unsigned long)pg | 1);
+-				return 0;
++			fki_foreign_set(r->pa, r->size);
++			pr_info("fki: allocated %llu MiB contiguous RAM at %#llx (CMA)\n", r->size >> 20, r->pa);
++			return 0;
+ 		}
+ 	}
+ 	if (!p_alloc_contig)
+@@ -513,23 +691,27 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
+ 	if (!pg)
+ 		return -ENOMEM;
+ 	r->va = page_address(pg);
+-	memset(r->va, 0, n << PAGE_SHIFT);
+ 	r->pa = page_to_phys(pg);
+ 	r->size = n << PAGE_SHIFT;
++	fki_zero_region(r->va, r->size);
+ 	r->handle = pg;
++	if (size >= (64UL << 20))
++		fki_foreign_set(r->pa, r->size);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(fki_contig_alloc);
+ 
+ void fki_contig_free(struct fki_region *r)
+ {
++	fki_foreign_clear(r->pa);
+ 	if ((unsigned long)r->handle == 4) {
+-		spin_lock(&carve_lock);
+-		carve_live = 0;
+-		spin_unlock(&carve_lock);
+ 		carve_used = false;
+ 		return;
+ 	}
++	if ((unsigned long)r->handle & 8) {
++		fki_free_pages_refcounted((struct page *)((unsigned long)r->handle & ~8UL), r->size >> PAGE_SHIFT);
++		return;
++	}
+ 	if ((unsigned long)r->handle & 2) {
+ 		resv_used = false;	/* back to the reservation, for the next run */
+ 		return;
+@@ -538,6 +720,10 @@ void fki_contig_free(struct fki_region *r)
+ 		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
+ 		return;
+ 	}
++	if (r->size >= (64UL << 20)) {
++		fki_free_pages_refcounted((struct page *)r->handle, r->size >> PAGE_SHIFT);
++		return;
++	}
+ 	if (p_free_contig)
+ 		p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
+ }
+diff --git a/fki-ko/fki_fb.c b/fki-ko/fki_fb.c
+index dbaea31..0324174 100644
+--- a/fki-ko/fki_fb.c
++++ b/fki-ko/fki_fb.c
+@@ -29,6 +29,8 @@
+ struct fb_client {
+ 	u64 seen_seq;
+ 	u64 seen_cursor_seq;
++	u64 seen_gen;
++	u64 mapped_gen;
+ };
+ 
+ struct fb_cursor_store {
+@@ -43,6 +45,8 @@ static DEFINE_MUTEX(fb_lock);
+ static struct fki_fb_info fb_info;	/* size 0: nothing exported */
+ static unsigned long fb_pa;
+ static atomic64_t fb_seq;
++static atomic64_t fb_gen;
++static atomic_t fb_live;
+ static DECLARE_WAIT_QUEUE_HEAD(fb_wait);
+ 
+ static DEFINE_SPINLOCK(fb_cur_lock);
+@@ -70,8 +74,10 @@ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, uns
+ 	fb_pa = pa;
+ 	fb_info = (struct fki_fb_info){ .magic = FKI_FB_MAGIC, .width = width, .height = height, .stride = stride,
+ 					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size) };
++	atomic64_set(&fb_seq, 0);	/* stays 0 until the guest actually calls fki_fb_notify() */
++	atomic64_inc(&fb_gen);
++	atomic_set(&fb_live, 1);
+ 	mutex_unlock(&fb_lock);
+-	atomic64_inc(&fb_seq);
+ 	fb_wake();
+ }
+ EXPORT_SYMBOL(fki_fb_export);
+@@ -81,6 +87,8 @@ void fki_fb_unexport(void)
+ 	mutex_lock(&fb_lock);
+ 	fb_info.size = 0;
+ 	fb_pa = 0;
++	atomic64_inc(&fb_gen);
++	atomic_set(&fb_live, 0);
+ 	mutex_unlock(&fb_lock);
+ 	fb_wake();
+ }
+@@ -139,14 +147,21 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 	struct fb_client *cli = f->private_data;
+ 	struct fki_fb_info info;
+ 	unsigned long flags;
+-	u64 seq, cseq;
++	u64 seq, cseq, gen;
+ 
+ 	mutex_lock(&fb_lock);
+ 	info = fb_info;
++	gen = (u64)atomic64_read(&fb_gen);
+ 	mutex_unlock(&fb_lock);
+-	if (!info.size)
+-		return -ENODEV;
+ 	seq = (u64)atomic64_read(&fb_seq);
++	if (!info.size) {
++		if (cli) {
++			cli->seen_seq = seq;
++			cli->seen_gen = gen;
++			cli->mapped_gen = 0;
++		}
++		return -ENODEV;
++	}
+ 	spin_lock_irqsave(&fb_cur_lock, flags);
+ 	cseq = fb_cur.seq;
+ 	spin_unlock_irqrestore(&fb_cur_lock, flags);
+@@ -159,6 +174,7 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
+ 	if (copy_to_user(buf, (char *)&info + *pos, len))
+ 		return -EFAULT;
+ 	if (cli && *pos == 0) {
++		cli->seen_gen = gen;
+ 		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
+ 			cli->seen_seq = seq;
+ 		if (len >= sizeof(info))
+@@ -172,14 +188,18 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
+ {
+ 	struct fb_client *cli = f->private_data;
+ 	unsigned long flags;
+-	u64 seq, cseq;
++	u64 seq, cseq, gen;
+ 
+ 	poll_wait(f, &fb_wait, pt);
++	gen = (u64)atomic64_read(&fb_gen);
++	if (cli && cli->mapped_gen &&
++	    (!atomic_read(&fb_live) || cli->mapped_gen != gen))
++		return EPOLLHUP | EPOLLIN | EPOLLRDNORM;
+ 	seq = (u64)atomic64_read(&fb_seq);
+ 	spin_lock_irqsave(&fb_cur_lock, flags);
+ 	cseq = fb_cur.seq;
+ 	spin_unlock_irqrestore(&fb_cur_lock, flags);
+-	if (!cli || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
++	if (!cli || gen != cli->seen_gen || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
+ 		return EPOLLIN | EPOLLRDNORM;
+ 	return 0;
+ }
+@@ -229,6 +249,7 @@ static long fb_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+ 
+ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ {
++	struct fb_client *cli = f->private_data;
+ 	unsigned long len = vma->vm_end - vma->vm_start, off = vma->vm_pgoff << PAGE_SHIFT;
+ 	int err = -ENODEV;
+ 
+@@ -238,9 +259,40 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
+ 	mutex_lock(&fb_lock);
+ 	if (fb_info.size) {
+ 		err = -EINVAL;
+-		if (off <= fb_info.size && len <= fb_info.size - off)
+-			/* Normal cacheable, as the foreign kernel maps the same pages: the reader sees its stores coherently */
+-			err = remap_pfn_range(vma, vma->vm_start, (fb_pa + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
++		if (off <= fb_info.size && len <= fb_info.size - off) {
++			unsigned long n = len >> PAGE_SHIFT, i;
++			struct page *pg0 = fki_foreign_page(fb_pa + off);
++
++			if (pg0 && !is_zone_device_page(pg0)) {
++				/*
++				 * Refcounted normal-cacheable mapping so dynamically allocated guest DRAM
++				 * (ZONE_MOVABLE / CMA / alloc_contig) cannot be recycled while mapped.
++				 * Static carve-out (ZONE_DEVICE) falls through to remap_pfn_range().
++				 */
++				put_page(pg0);
++				vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
++				err = 0;
++				for (i = 0; i < n; i++) {
++					struct page *pg = fki_foreign_page(fb_pa + off + (i << PAGE_SHIFT));
++
++					if (!pg) {
++						err = -ENODEV;
++						break;
++					}
++					err = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT), pg);
++					put_page(pg);
++					if (err)
++						break;
++				}
++			} else {
++				if (pg0)
++					put_page(pg0);
++				/* Normal cacheable mapping for static carve-out (ZONE_DEVICE) or untracked regions */
++				err = remap_pfn_range(vma, vma->vm_start, (fb_pa + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
++			}
++			if (!err && cli)
++				cli->mapped_gen = (u64)atomic64_read(&fb_gen);
++		}
+ 	}
+ 	mutex_unlock(&fb_lock);
+ 	return err;
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index d0855dd..cd4d44c 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -105,15 +105,30 @@ if [ -z "$FKI_BUILTIN" ]; then
+   fi
+   # (an fki.ko from before cpu_list has none: set -e must not stop here)
+   CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
++  # When FKI_ARGS explicitly selects carve_mb= (e.g. carve_mb=0 for dynamic ZONE_MOVABLE DRAM), do not prepend defaults.
++  case " ${FKI_ARGS:-} " in *" carve_mb="*) CARVE=;; esac
+   # srcversion is empty on both sides on a kernel without CONFIG_MODULE_SRCVERSION_ALL: not loaded is its own test
+   SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
+     sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+-    sudo rmmod fki 2>/dev/null || true
++    if [ -d /sys/module/fki ] && ! sudo rmmod fki 2>/dev/null; then
++      # Ask any open xnu-sdl-viewer to temporarily release /dev/xnu-fb and /dev/xnu-input while fki reloads
++      pkill -USR1 -x xnu-sdl-viewer 2>/dev/null || true
++      for _ in $(seq 1 15); do
++        sudo rmmod fki 2>/dev/null && break
++        sleep 0.2
++      done
++    fi
++    if [ -d /sys/module/fki ]; then
++      echo "xnulinux-boot.sh: fki.ko is still in use and cannot be reloaded:" >&2
++      sudo fuser -v /dev/xnu-* 2>&1 >&2 || true
++      exit 1
++    fi
+     sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+   fi
+ fi
+-[ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
++HAS_MOVABLE=$(awk '/zone[[:space:]]+Movable/{m=1} m && /^[[:space:]]*present/{print $2; exit}' /proc/zoneinfo 2>/dev/null || echo 0)
++[ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] || [ "${HAS_MOVABLE:-0}" -gt 0 ] ||
+   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
+ bash scripts/vm-net-up.sh
+ 
+@@ -228,7 +243,11 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
+ START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
+ for try in 1 2 3 4 5 6 7 8 9; do
+   if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 0)" = 0 ]; then
+-    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
++    # With ZONE_MOVABLE (movablecore=), alloc_contig_range(GFP_HIGHUSER_MOVABLE) migrates/reclaims only the target
++    # window on try 1 without flushing Linux's whole desktop cache; only flush caches on retries or legacy CMA.
++    if [ "${HAS_MOVABLE:-0}" -eq 0 ] || [ "$try" -gt 1 ]; then
++      sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
++    fi
+   fi
+   sudo dmesg -C
+   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
+@@ -243,7 +262,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
+   fi
+   sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
+   if [ $try = 9 ]; then
+-    echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
++    echo "no contiguous memory for XNU (ZONE_MOVABLE present=${HAS_MOVABLE:-0} pages, CMA: $(grep CmaFree /proc/meminfo))" >&2
+     sudo systemctl stop xnudrmd 2>/dev/null || true
+     exit 1
+   fi

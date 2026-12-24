@@ -1,0 +1,8 @@
+# USB passthrough policy of sing-usbip (run --policy); rewritten when it is changed at run time.
+# default on|off|auto; always|never VID:PID[:SERIAL]
+default auto
+# iPhone and iPad: normal mode, recovery mode, DFU (restoring from Xcode or Finder)
+always 05ac:12a8
+always 05ac:12ab
+always 05ac:1281
+always 05ac:1227

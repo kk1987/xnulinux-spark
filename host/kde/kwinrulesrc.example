@@ -1,0 +1,12 @@
+# KWin window rule: xnu-sdl-viewer opens on Desktop 2. Merged into ~/.config/kwinrulesrc (the desktop is named by its
+# UUID, from qdbus6 org.kde.KWin /VirtualDesktopManager ... desktops; another machine needs its own).
+[General]
+count=1
+rules=xnu-sdl-viewer
+
+[xnu-sdl-viewer]
+Description=macOS (xnu-sdl-viewer) on Desktop 2
+desktops=YOUR-DESKTOP-UUID
+desktopsrule=3
+wmclass=xnu-sdl-viewer
+wmclassmatch=1

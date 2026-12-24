@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.xnulinux.toolbox</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/xnulinux Toolbox.app/Contents/MacOS/xnulinux Toolbox</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- restart after a crash, not after Quit in its menu (it opens again from Launchpad or Spotlight) -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>

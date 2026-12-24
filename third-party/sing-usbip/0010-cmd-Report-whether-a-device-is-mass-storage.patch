@@ -1,0 +1,67 @@
+From fc11849a95122d4ae31a30aeafcf54d9f7ac0107 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sun, 20 Dec 2026 20:48:25 -0800
+Subject: [PATCH] cmd: Report whether a device is mass storage
+
+The status of each device in the passthrough control's list gains
+"storage": one of its interfaces is a mass storage one (class 0x08).
+A client can ask before taking such a device from the guest, where
+pulling it is pulling a mounted disk, and not for the others.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7V2PKtMapU4xXSsGrW
+---
+ cmd/sing-usbip/policy_linux.go | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/cmd/sing-usbip/policy_linux.go b/cmd/sing-usbip/policy_linux.go
+index 89186f5..43418be 100644
+--- a/cmd/sing-usbip/policy_linux.go
++++ b/cmd/sing-usbip/policy_linux.go
+@@ -222,6 +222,19 @@ func isFixed(busid string) bool {
+ 	return readAttr(busid, "removable") == "fixed"
+ }
+ 
++// isStorage reports whether one of the device's interfaces is a mass storage one (class 0x08), such as a USB disk,
++// a card reader or a dock's storage function.
++func isStorage(busid string) bool {
++	classes, _ := filepath.Glob(filepath.Join(sysUSBDevices, busid+":*", "bInterfaceClass"))
++	for _, path := range classes {
++		content, err := os.ReadFile(path)
++		if err == nil && strings.TrimSpace(string(content)) == "08" {
++			return true
++		}
++	}
++	return false
++}
++
+ // decideLocked is the decision for a device without a manual override.
+ func (p *passthroughPolicy) decideLocked(busid string, vendor, product uint16, serial string) bool {
+ 	if isFixed(busid) {
+@@ -343,6 +356,7 @@ type deviceStatus struct {
+ 	Key      string `json:"key"`
+ 	Name     string `json:"name"`
+ 	Fixed    bool   `json:"fixed"`
++	Storage  bool   `json:"storage"`
+ 	Eligible bool   `json:"eligible"`
+ 	Rule     string `json:"rule"`
+ 	RuleKey  string `json:"rule_key,omitempty"`
+@@ -369,10 +383,11 @@ func (p *passthroughPolicy) status() policyStatus {
+ 	result := policyStatus{Default: string(p.def), Viewer: p.viewer, Devices: []deviceStatus{}}
+ 	for _, device := range listPolicyDevices() {
+ 		status := deviceStatus{
+-			BusID: device.busid,
+-			Key:   deviceKeyString(device.vendor, device.product, device.serial),
+-			Name:  device.name,
+-			Fixed: isFixed(device.busid),
++			BusID:   device.busid,
++			Key:     deviceKeyString(device.vendor, device.product, device.serial),
++			Name:    device.name,
++			Fixed:   isFixed(device.busid),
++			Storage: isStorage(device.busid),
+ 		}
+ 		if status.Name == "" {
+ 			status.Name = fmt.Sprintf("%04x:%04x", device.vendor, device.product)
+-- 
+2.56.1
+

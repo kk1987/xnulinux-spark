@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 16 Dec 2026 19:29:43 -0800
+Subject: [PATCH 02/57] fix(xnu-patches): cache sizes and crypto extensions of
+ the host's cores
+
+With FEAT_CCIDX (Cortex-X925 and A725) CCSIDR_EL1 keeps the number of
+sets in bits 55:32, where cpuid.c reads bits 27:13: the L1 caches read
+as 256 bytes and vm_cache_geometry_colors as 0. 0035 hands cpuid.c the
+narrow layout.
+
+The board does not define __ARM_V8_CRYPTO_EXTENSIONS__, so FEAT_AES,
+PMULL, SHA1 and SHA256 read 0 on cores that have them, and Highway in
+Geekbench 7 ran its fallback. 0036 reads them from ID_AA64ISAR0_EL1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ .../0035-linux64-ccidx-cache-geometry.patch   | 40 +++++++++++++++++++
+ ...6-linux64-crypto-features-from-isar0.patch | 37 +++++++++++++++++
+ 2 files changed, 77 insertions(+)
+ create mode 100644 xnu-patches/0035-linux64-ccidx-cache-geometry.patch
+ create mode 100644 xnu-patches/0036-linux64-crypto-features-from-isar0.patch
+
+diff --git a/xnu-patches/0035-linux64-ccidx-cache-geometry.patch b/xnu-patches/0035-linux64-ccidx-cache-geometry.patch
+new file mode 100644
+index 0000000..806bf34
+--- /dev/null
++++ b/xnu-patches/0035-linux64-ccidx-cache-geometry.patch
+@@ -0,0 +1,40 @@
++With FEAT_CCIDX (Cortex-X925 and A725 have it) CCSIDR_EL1 keeps the associativity in bits 23:3 and the number of
++sets in bits 55:32. cpuid.c reads the 32-bit layout, so the sets read as 0: hw.l1icachesize and hw.l1dcachesize were
++256 (64-byte lines times 4 ways) and hw.l2cachesize 1024, and vm_cache_geometry_colors 0. machine_read_ccsidr() hands
++it the 32-bit layout when ID_AA64MMFR2_EL1.CCIDX says the register is the wide one.
++
++diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
++--- a/osfmk/arm/machine_cpuid.c
+++++ b/osfmk/arm/machine_cpuid.c
++@@ -31,6 +31,7 @@
++ #include <machine/machine_cpuid.h>
++ #include <arm/cpu_data_internal.h>
++ #include <linux64/linux64.h>
+++#include <kern/debug.h>
++ 
++ static arm_mvfp_info_t cpuid_mvfp_info;
++ static arm_debug_info_t cpuid_debug_info;
++@@ -68,6 +69,23 @@ machine_read_ccsidr(void)
++ 	}
++ 	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
++ 
+++	/*
+++	 * FEAT_CCIDX (ID_AA64MMFR2_EL1.CCIDX, bits 23:20) widens CCSIDR_EL1: the associativity moves to bits 23:3 and the
+++	 * number of sets to bits 55:32. Apple's cores lack it, and cpuid.c reads the 32-bit layout (associativity 12:3,
+++	 * sets 27:13), so on a host core with it (Cortex-X925, A725) the sets read as 0 and hw.l1dcachesize came out as
+++	 * line size times ways (256 bytes). Hand cpuid.c the 32-bit layout.
+++	 */
+++	uint64_t mmfr2;
+++	__asm__ volatile ("mrs	%0, ID_AA64MMFR2_EL1"  : "=r" (mmfr2));
+++	if ((mmfr2 >> 20) & 0xf) {
+++		uint64_t assoc = (ccsidr >> 3) & 0x1fffff;	/* ways - 1 */
+++		uint64_t sets = (ccsidr >> 32) & 0xffffff;	/* sets - 1 */
+++		if (assoc > 0x3ff || sets > 0x7fff) {
+++			panic("CCSIDR_EL1 0x%llx: %llu ways, %llu sets do not fit the 32-bit layout", ccsidr, assoc + 1, sets + 1);
+++		}
+++		ccsidr = (ccsidr & 0x7) | (assoc << 3) | (sets << 13);
+++	}
+++
++ 	return (uint32_t)ccsidr;
++ }
++ 
+diff --git a/xnu-patches/0036-linux64-crypto-features-from-isar0.patch b/xnu-patches/0036-linux64-crypto-features-from-isar0.patch
+new file mode 100644
+index 0000000..5b133af
+--- /dev/null
++++ b/xnu-patches/0036-linux64-crypto-features-from-isar0.patch
+@@ -0,0 +1,37 @@
++The kernel is built for the BCM2837 board, which does not define __ARM_V8_CRYPTO_EXTENSIONS__, so the commpage
++never set kHasARMv8Crypto and hw.optional.arm.FEAT_AES, FEAT_PMULL, FEAT_SHA1 and FEAT_SHA256 read 0 on host cores
++that have them. Highway (Geekbench 7) then warns "CPU supports ..., software requires ..." and runs its fallback.
++Read the four features from ID_AA64ISAR0_EL1 instead.
++
++diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
++--- a/osfmk/arm/commpage/commpage.c
+++++ b/osfmk/arm/commpage/commpage.c
++@@ -455,6 +455,28 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
++ 	gARM_FEAT_AES = 1;
++ 	gARM_FEAT_SHA256 = 1;
++ 	bits |= kHasARMv8Crypto;
+++#else /* !__ARM_V8_CRYPTO_EXTENSIONS__ */
+++	/*
+++	 * The hosted kernel is built for the BCM2837 board, whose Cortex-A53 has no crypto extensions, but it runs on the
+++	 * host's cores, which may have them (Cortex-X925 and A725 do). Without this, hw.optional.arm.FEAT_AES and the
+++	 * commpage's kHasARMv8Crypto stay 0, and code that picks its instructions by them (Highway in Geekbench 7) runs
+++	 * its fallback.
+++	 */
+++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
+++		gARM_FEAT_AES = 1;
+++	}
+++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
+++		gARM_FEAT_PMULL = 1;
+++	}
+++	if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
+++		gARM_FEAT_SHA1 = 1;
+++	}
+++	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
+++		gARM_FEAT_SHA256 = 1;
+++	}
+++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
+++		bits |= kHasARMv8Crypto;
+++	}
++ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
++ 
++ 	*commpage_bits |= bits;

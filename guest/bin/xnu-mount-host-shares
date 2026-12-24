@@ -1,0 +1,68 @@
+#!/bin/sh
+# Mount the host's NFSv4 export 192.168.77.1:/home/xnulinux-shares (kernel nfsd) once, at $MNT, and link
+# /Users/$U/<name> to each directory in it (BASE overrides /Users/$U).
+# The export is one filesystem on the host (bind mounts of ~/code, ~/Downloads and so on under one directory),
+# so the guest has one NFS volume and no mirror mounts, mounted nobrowse where Finder doesn't look; ~/code and
+# the others are symlinks into it. Finder puts an eject button on the root of every mounted volume, nobrowse
+# or not, so a mount per export got one on each of them. NFSv4, not v3: v3 has no creation time, and Finder
+# showed every file as created on 1 January 2001. vers=4 is 4.0, the only minor version macOS speaks; the
+# host's nfsd must have it enabled (vers4.0=y). Owners travel as names: /etc/nfs.conf needs
+# nfs.client.default_nfs4domain=xnulinux, the host's idmapd domain.
+# Run at boot by guest/LaunchDaemons/local.xnulinux.host-shares-mount.plist; run it again (as root) after changing the shares on the host.
+U=${U:-CHANGE_ME}    # your macOS user, the same short name as on the host
+BASE=${BASE:-/Users/$U}
+H=192.168.77.1
+SRC=$H:/home/xnulinux-shares
+MNT=/private/var/xnu-host-shares
+O=vers=4,tcp,soft,intr,nobrowse
+
+mkdir -p "$MNT"
+# The NFSv3 mount of the old userspace server (xnu-nfsd, $H:/) gives way to the NFSv4 one.
+if mount | grep -q "^$H:/ on $MNT ("; then
+    umount "$MNT" || umount -f "$MNT"
+fi
+if ! mount | grep -q " on $MNT ("; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        mount_nfs -o "$O" "$SRC" "$MNT" 2>/dev/null && break
+        sleep 2
+    done
+fi
+mount | grep -q " on $MNT (" || { echo "xnu-mount-host-shares: can't mount $SRC" >&2; exit 0; }
+
+# A link into $MNT whose share is gone becomes an empty directory again (the guest's own, e.g. ~/Documents).
+for d in "$BASE"/*; do
+    [ -L "$d" ] || continue
+    case $(readlink "$d") in "$MNT"/*) ;; *) continue ;; esac
+    [ -e "$d" ] && continue
+    rm "$d" && mkdir "$d" && chown "$U:staff" "$d"
+done
+
+for n in $(ls "$MNT"); do
+    d=$BASE/$n
+    [ "$(readlink "$d")" = "$MNT/$n" ] && continue
+    if [ -d "$d" ] && [ ! -L "$d" ]; then
+        # The old layout mounted each export here: unmount it; an empty directory (but for
+        # Finder's .localized and .DS_Store) makes way for the link, anything else is kept.
+        r=$(cd "$d" && pwd -P)
+        mount | grep -q " on $r (" && umount "$r"
+        rm -f "$d/.localized" "$d/.DS_Store"
+        rmdir "$d" 2>/dev/null || { echo "xnu-mount-host-shares: $d is not empty, not linking it" >&2; continue; }
+    elif [ -L "$d" ]; then
+        rm "$d"
+    elif [ -e "$d" ]; then
+        echo "xnu-mount-host-shares: $d is in the way, not linking it" >&2
+        continue
+    fi
+    ln -s "$MNT/$n" "$d" && chown -h "$U:staff" "$d"
+done
+
+# Finder's sidebar won't take drops on an item that is one of these links (the folder behind it would): point such
+# items at the folder in $MNT instead (xnu-sidebar-relink), with the user's sharedfilelistd stopped, then restart Finder.
+SFL=$BASE/Library/Application\ Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.FavoriteItems.sfl4
+if [ -x /usr/local/bin/xnu-sidebar-relink ] && [ -f "$SFL" ] &&
+   ! sudo -u "$U" /usr/local/bin/xnu-sidebar-relink --check "$SFL" "$MNT" | grep -q '^0 item'; then
+    pkill -u "$U" -x sharedfilelistd
+    sudo -u "$U" /usr/local/bin/xnu-sidebar-relink "$SFL" "$MNT"
+    pkill -u "$U" -x Finder
+fi
+exit 0

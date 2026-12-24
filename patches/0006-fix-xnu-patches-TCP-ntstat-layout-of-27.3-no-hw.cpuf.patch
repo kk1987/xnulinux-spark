@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 22 Dec 2026 19:49:18 -0800
+Subject: [PATCH 06/57] fix(xnu-patches): TCP ntstat layout of 27.3, no
+ hw.cpufrequency
+
+nettop showed every TCP connection as "tcp? ?<->?" Closed: 27.3 reads a
+descriptor of 360 bytes, 16 more than the published source has (0048).
+
+hw.cpufrequency and hw.busfrequency answered 0, where a Mac has none
+(0049).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ ...8-linux64-ntstat-tcp-descriptor-27.3.patch | 31 +++++++++++++++++++
+ .../0049-linux64-no-cpufrequency.patch        | 28 +++++++++++++++++
+ 2 files changed, 59 insertions(+)
+ create mode 100644 xnu-patches/0048-linux64-ntstat-tcp-descriptor-27.3.patch
+ create mode 100644 xnu-patches/0049-linux64-no-cpufrequency.patch
+
+diff --git a/xnu-patches/0048-linux64-ntstat-tcp-descriptor-27.3.patch b/xnu-patches/0048-linux64-ntstat-tcp-descriptor-27.3.patch
+new file mode 100644
+index 0000000..41a9966
+--- /dev/null
++++ b/xnu-patches/0048-linux64-ntstat-tcp-descriptor-27.3.patch
+@@ -0,0 +1,31 @@
++From: xnulinux
++Subject: [PATCH] linux64: macOS 27.3's nstat_tcp_descriptor
++
++macOS 27.3's kernel (26C62) has 16 more bytes in nstat_tcp_descriptor
++than xnu-12377: nstat_tcp_copy_descriptor asks for 360 bytes, not 344,
++and writes the uid at 344, not 328. Its user space read everything
++from persona_id on 16 bytes off. The UDP descriptor has not changed
++(280 bytes in both).
++
++Found by UniXNU-caihong (opd2404-ntstat-tcp-v26.patch), on 26C5035r;
++checked in 26C62's kernelcache.
++
++--- a/bsd/net/ntstat.h
+++++ b/bsd/net/ntstat.h
++@@ -501,6 +501,7 @@
++ 	uuid_t          euuid;
++ 	uuid_t          vuuid;
++ 	uuid_t          fuuid;
+++	uuid_t          linux64_reserved_uuid;  /* macOS 27.3 has 16 more bytes here (xnulinux 0048) */
++ 	uid_t           persona_id;
++ 	uid_t           uid;
++ 	union {
++@@ -512,6 +513,8 @@
++ 	uint8_t         fallback_mode;
++ 	uint8_t         reserved[3];
++ } nstat_tcp_descriptor;
+++_Static_assert(offsetof(nstat_tcp_descriptor, persona_id) == 340 && sizeof(nstat_tcp_descriptor) == 360,
+++    "macOS 27.3's nstat_tcp_descriptor");
++ 
++ typedef struct nstat_tcp_add_param      nstat_udp_add_param;
++ 
+diff --git a/xnu-patches/0049-linux64-no-cpufrequency.patch b/xnu-patches/0049-linux64-no-cpufrequency.patch
+new file mode 100644
+index 0000000..f3dd93f
+--- /dev/null
++++ b/xnu-patches/0049-linux64-no-cpufrequency.patch
+@@ -0,0 +1,28 @@
++From: xnulinux
++Subject: [PATCH] linux64: no hw.cpufrequency and hw.busfrequency
++
++A development kernel answers them on arm64, with the zeros of a device
++tree that has no such clocks; a Mac's release kernel says ENOENT. Some
++installers take a frequency of 0 for a CPU too slow (UniXNU's OPPO
++port, 39ee07b).
++
++--- a/bsd/kern/kern_mib.c
+++++ b/bsd/kern/kern_mib.c
++@@ -833,7 +833,7 @@
++ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, __unused struct sysctl_req *req)
++ {
++ 
++-#if DEBUG || DEVELOPMENT || !defined(__arm64__)
+++#if !defined(__arm64__) /* linux64: also on a development kernel, as a Mac's has none (0049) */
++ 	switch (arg2) {
++ 	case HW_LOCAL_FREQUENCY:
++ 		return SYSCTL_RETURN(req, gPEClockFrequencyInfo.bus_frequency_hz);
++@@ -856,7 +856,7 @@
++ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, __unused struct sysctl_req *req)
++ {
++ 
++-#if DEBUG || DEVELOPMENT || !defined(__arm64__)
+++#if !defined(__arm64__) /* linux64: also on a development kernel, as a Mac's has none (0049) */
++ 	switch (arg2) {
++ 	case HW_LOCAL_FREQUENCY:
++ 		return SYSCTL_RETURN(req, gPEClockFrequencyInfo.cpu_frequency_hz);

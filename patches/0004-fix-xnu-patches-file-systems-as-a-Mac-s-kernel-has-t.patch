@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sun, 20 Dec 2026 23:58:12 -0800
+Subject: [PATCH 04/57] fix(xnu-patches): file systems as a Mac's kernel has
+ them
+
+- 0030, config_appledouble: without it getxattr on a file system that
+  has no extended attributes (NFSv3, FAT, exFAT) says ENOTSUP where a
+  Mac says ENOATTR, and fileproviderd reloaded its domain at 130% CPU
+  while ~/Documents was on NFS.
+- 0040: a file whose file system reports no creation time, as on NFSv3,
+  gets its modification time. Finder showed them all as created on 1
+  January 2001.
+- 0043, config_volfs and nullfs: without /.vol Spotlight's mds cannot
+  resolve an object's parent and the file index stays empty; without
+  nullfs App Translocation cannot mount.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ xnu-patches/0030-linux64-appledouble.patch    | 22 ++++++++++
+ ...linux64-create-time-from-modify-time.patch | 42 +++++++++++++++++++
+ xnu-patches/0043-linux64-nullfs-volfs.patch   | 26 ++++++++++++
+ 3 files changed, 90 insertions(+)
+ create mode 100644 xnu-patches/0030-linux64-appledouble.patch
+ create mode 100644 xnu-patches/0040-linux64-create-time-from-modify-time.patch
+ create mode 100644 xnu-patches/0043-linux64-nullfs-volfs.patch
+
+diff --git a/xnu-patches/0030-linux64-appledouble.patch b/xnu-patches/0030-linux64-appledouble.patch
+new file mode 100644
+index 0000000..066356f
+--- /dev/null
++++ b/xnu-patches/0030-linux64-appledouble.patch
+@@ -0,0 +1,22 @@
++Enable CONFIG_APPLEDOUBLE in FILESYS_BASE to match MASTER.arm64.MacOSX.
++
++Without config_appledouble, bsd/vfs/vfs_xattr.c compiles stub default_*xattr
++functions that unconditionally return ENOTSUP (45) whenever a filesystem's
++VNOP_GETXATTR returns ENOTSUP (including NFSv3, FAT32, and exFAT). On real
++macOS, default_getxattr delegates to doubleagentd and returns ENOATTR (93)
++when no AppleDouble ._ file exists; returning ENOTSUP instead breaks macOS
++daemons such as fileproviderd when inspecting known folders (e.g. ~/Documents
++mounted over NFSv3), causing a 130% CPU domain-reload loop.
++
++diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
++--- a/config/MASTER.arm64.bcm2837
+++++ b/config/MASTER.arm64.bcm2837
++@@ -33,7 +33,7 @@
++ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
++ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
++-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery ]
+++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery config_appledouble ]
++ #  FILESYS_RELEASE= [ FILESYS_BASE ]
++ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
++ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+diff --git a/xnu-patches/0040-linux64-create-time-from-modify-time.patch b/xnu-patches/0040-linux64-create-time-from-modify-time.patch
+new file mode 100644
+index 0000000..0b5e4a8
+--- /dev/null
++++ b/xnu-patches/0040-linux64-create-time-from-modify-time.patch
+@@ -0,0 +1,42 @@
++From: xnulinux
++Subject: [PATCH] linux64: a creation time from the modification time
++
++NFSv3 attributes have no creation time, so the macOS NFS client leaves va_create_time unsupported and getattrlist()
++packs zero for ATTR_CMN_CRTIME. Finder shows that as Created 1 January 2001 (the Core Foundation epoch) for every file
++of a host directory shared over NFSv3 (tools/hosted/xnu-nfsd), and stat(1) shows a 1970 birth time. vnode_getattr
++already fills in a missing change time from the modification time; do the same for a missing creation time, and ask
++the filesystem for the modification time whenever the creation time is wanted. A filesystem that has creation times
++(APFS, NFSv4 from a server that keeps them) is unaffected.
++---
++diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
++index b4a5832..07e17bb 100644
++--- a/bsd/vfs/kpi_vfs.c
+++++ b/bsd/vfs/kpi_vfs.c
++@@ -2890,6 +2890,11 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++ 		VATTR_SET_ACTIVE(vap, va_total_alloc);
++ 	}
++ 
+++	/* a creation time we might have to synthesise comes from the modification time */
+++	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
+++		VATTR_SET_ACTIVE(vap, va_modify_time);
+++	}
+++
++ 	vap->va_vaflags &= ~VA_USEFSID;
++ 
++ 	is_appendonly = vnode_isappendonly(vp);
++@@ -3048,6 +3053,15 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++ 		VATTR_RETURN(vap, va_change_time, vap->va_modify_time);
++ 	}
++ 
+++	/*
+++	 * Nor a creation time: NFSv3 has none (its attributes carry only access, modify and change times), and
+++	 * getattrlist() would hand out zero, which Finder shows as 1 January 2001. Use the modification time, the
+++	 * nearest such a filesystem has.
+++	 */
+++	if (!VATTR_IS_SUPPORTED(vap, va_create_time) && VATTR_IS_SUPPORTED(vap, va_modify_time)) {
+++		VATTR_RETURN(vap, va_create_time, vap->va_modify_time);
+++	}
+++
++ 	/*
++ 	 * This is really only supported for the creation VNOPs, but since the field is there
++ 	 * we should populate it correctly.
+diff --git a/xnu-patches/0043-linux64-nullfs-volfs.patch b/xnu-patches/0043-linux64-nullfs-volfs.patch
+new file mode 100644
+index 0000000..37d3586
+--- /dev/null
++++ b/xnu-patches/0043-linux64-nullfs-volfs.patch
+@@ -0,0 +1,26 @@
++From: xnulinux
++Subject: [PATCH] linux64: nullfs and volfs, as on the Mac
++
++MASTER.arm64.bcm2837 started from the iPhoneOS configuration, whose FILESYS_BASE has neither nullfs nor config_volfs;
++MASTER.arm64.MacOSX has both. macOS needs them:
++
++- volfs: namei() translates /.vol/<fsid>/<inode> only with CONFIG_VOLFS, and returns ENOENT without it. Spotlight's
++  mds resolves an indexed object's parent through getattrlist("/.vol/<fsid>/<oid>"), so every object fails in
++  _oidParentForOid ("stat succeeded, getattrlist returned error 2", some 650 times an hour in the hosted system) and
++  the index stays empty: mdfind finds nothing, not even Calculator.app.
++- nullfs: Gatekeeper's App Translocation mounts a quarantined app bundle with mount("nullfs"); without the
++  filesystem it fails with ENODEV, and lsvfs has no nullfs.
++
++The same change as the OnePlus Pad 2 Pro port's (yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent).
++
++--- a/config/MASTER.arm64.bcm2837
+++++ b/config/MASTER.arm64.bcm2837
++@@ -33,7 +33,7 @@
++ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
++ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
++-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery config_appledouble ]
+++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases config_mount_prebootrecovery config_appledouble ]
++ #  FILESYS_RELEASE= [ FILESYS_BASE ]
++ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
++ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]

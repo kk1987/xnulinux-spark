@@ -1,0 +1,46 @@
+# InputActions, the KWin plugin (formerly kwin-gestures): custom touchpad gestures that can take a gesture away from
+# KWin's built-in ones, with conditions on the active window. Used here so four-finger swipes go to the hosted macOS
+# while its window is active (config: n1x/xnulinux-gui/inputactions/config.yaml). Adapted from the AUR's
+# inputactions-kwin (x86_64 only, and needs inputactions-ctl, which this setup does not use).
+#
+# The plugin is built against KWin's private API: rebuild after every kwin update (the hook below reminds).
+pkgname=inputactions-kwin
+pkgver=0.9.2.1
+pkgrel=2
+pkgdesc="Bind keyboard, mouse, touchpad and touchscreen actions to system actions (KWin plugin)"
+arch=('aarch64' 'x86_64')
+url="https://github.com/InputActions/kwin"
+license=('GPL-3.0-or-later')
+depends=('kwin' 'qt6-base' 'yaml-cpp' 'libevdev' 'kcmutils' 'kcoreaddons' 'ki18n' 'libxkbcommon')
+makedepends=('cmake' 'extra-cmake-modules' 'pkgconf' 'vulkan-headers')
+provides=('inputactions')
+conflicts=('inputactions')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/InputActions/kwin/releases/download/v$pkgver/source.tar.gz"
+        "$pkgname-rebuild.hook"
+        "touchpoint-null.patch")
+sha256sums=('e489d64a239570f22b29fab3c3fbbba478816b3a1cf0a8f97e0f570bd97f118e'
+            'SKIP'
+            'SKIP')
+
+_srcroot() {
+  find "$srcdir" -maxdepth 2 -name CMakeLists.txt -path '*/CMakeLists.txt' -printf '%h\n' | sort | head -1
+}
+
+# TouchpadTriggerHandler::touchDown/touchMotion dereferenced findTouchPoint() without checking it (InputDevice's own
+# handlers do check). A touch the plugin never saw begin, which happens after another client (xnu-sdl-viewer's
+# touchpad passthrough) held the touchpad with EVIOCGRAB and the kernel then filtered events whose values had not
+# changed since (the current ABS_MT_SLOT), crashed KWin (SIGSEGV, 2026-12-12, twice).
+prepare() {
+  patch -d "$(_srcroot)" -p1 < "$srcdir/touchpoint-null.patch"
+}
+
+build() {
+  cmake -B build -S "$(_srcroot)" \
+    -W no-author -D CMAKE_BUILD_TYPE=Release -D CMAKE_INSTALL_PREFIX=/usr -D BUILD_TESTS=OFF
+  cmake --build build --parallel "$(nproc)"
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$srcdir/$pkgname-rebuild.hook" "$pkgdir/usr/share/libalpm/hooks/$pkgname-rebuild.hook"
+}

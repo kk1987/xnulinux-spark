@@ -1,0 +1,723 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 22 Dec 2026 19:49:18 -0800
+Subject: [PATCH 44/57] fix(XnuDrm): keep GPU pages while a task still maps
+ them
+
+A task can map a GPU buffer again in the VM (mach_vm_remap, which the
+Metal plug-in does for newBufferWithBytesNoCopy). The unmap and the
+client's close gave the pages back to Linux all the same, and the task
+could read and write what Linux put there next. The device pager now
+says when the last mapping is gone (0050, from UniXNU), and only then
+XNUDRM_UNMAP goes out. test_alias_outlives read a newer buffer's
+contents in up to 15360 of 16384 frames before, and none now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+---
+ gpu/xnu-cpu-metal/test/test_alias_outlives.mm |  53 +++++++
+ gpu/xnu-drm/test/virgl.c                      |  28 +++-
+ gpu/xnu-drm/xnudrm_proto.h                    |   5 +-
+ gpu/xnu-drm/xnudrmd.c                         |  24 +++-
+ gpu/xnu-drm/xnudrmd_virgl.c                   |  53 +++++--
+ kexts/XnuDrm/XnuDrm.cpp                       | 117 ++++++++++++----
+ ...kit-physical-descriptor-close-notify.patch | 129 ++++++++++++++++++
+ 7 files changed, 358 insertions(+), 51 deletions(-)
+ create mode 100644 gpu/xnu-cpu-metal/test/test_alias_outlives.mm
+ create mode 100644 xnu-patches/0050-iokit-physical-descriptor-close-notify.patch
+
+diff --git a/gpu/xnu-cpu-metal/test/test_alias_outlives.mm b/gpu/xnu-cpu-metal/test/test_alias_outlives.mm
+new file mode 100644
+index 0000000..bdd5154
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/test_alias_outlives.mm
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// test_alias_outlives: a second mapping of a GPU buffer's pages (what newBufferWithBytesNoCopy makes with mach_vm_remap) must keep
++// the pages from Linux as long as it is there. It only reads the second mapping: on a kernel without the fix the pages are
++// someone else's by then.
++//   test_alias_outlives         the buffer goes, new ones are written, the old pages are looked at through the second mapping
++//   test_alias_outlives abort   makes a no-copy buffer and aborts (run it many times)
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <sys/mman.h>
++
++int main(int argc, char **argv) {
++    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++    const size_t size = 64 << 20, page = getpagesize();
++    if (argc > 1 && !strcmp(argv[1], "abort")) {
++        uint8_t *p = (uint8_t *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        memset(p, 0x11, size);
++        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:size options:MTLResourceStorageModeShared deallocator:nil];
++        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
++        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++        [e fillBuffer:b range:NSMakeRange(0, size) value:0x22]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        for (size_t o = 0; o < size; o += page) if (p[o] != 0x22) { printf("the GPU's write is not there\n"); return 1; }
++        abort();
++    }
++    mach_vm_address_t second = 0;
++    @autoreleasepool {
++        id<MTLBuffer> a = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
++        memset(a.contents, 0xaa, size);
++        vm_prot_t cur, max;
++        kern_return_t kr = mach_vm_remap(mach_task_self(), &second, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
++                                         (mach_vm_address_t)a.contents, FALSE, &cur, &max, VM_INHERIT_NONE);
++        if (kr) { printf("mach_vm_remap: %d\n", kr); return 2; }
++        const volatile uint8_t *s = (const volatile uint8_t *)second;
++        for (size_t o = 0; o < size; o += 4096) (void)s[o];
++    }
++    sleep(3);
++    @autoreleasepool {
++        NSMutableArray *keep = [NSMutableArray array];
++        for (int i = 0; i < 8; i++) {
++            id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
++            memset(b.contents, 0xbb, size);
++            [keep addObject:b];
++        }
++        size_t same = 0, other = 0, ours = 0;
++        const volatile uint8_t *s = (const volatile uint8_t *)second;
++        for (size_t o = 0; o < size; o += 4096) { uint8_t v = s[o + 100]; v == 0xaa ? same++ : v == 0xbb ? ours++ : other++; }
++        printf("%s  4 KB frames of the released buffer: %zu as they were, %zu hold a newer buffer, %zu something else\n",
++               ours + other ? "FAIL" : "ok  ", same, ours, other);
++        mach_vm_deallocate(mach_task_self(), second, size);
++        return ours + other ? 1 : 0;
++    }
++}
+diff --git a/gpu/xnu-drm/test/virgl.c b/gpu/xnu-drm/test/virgl.c
+index 67d1276..5c069da 100644
+--- a/gpu/xnu-drm/test/virgl.c
++++ b/gpu/xnu-drm/test/virgl.c
+@@ -169,6 +169,7 @@ static uint32_t xopen(void)
+ 	return R->client;
+ }
+ static int xclose(uint32_t c) { return rpc(XNUDRM_CLOSE, c, 0, 0, NULL, 0); }
++static int xclose_mapped(uint32_t c) { return rpc(XNUDRM_CLOSE, c, 1, 0, NULL, 0); }
+ 
+ /* An ioctl's payload as libxnudrm lays it out: the struct, then what its pointers named, each rounded up to 8 bytes. */
+ static uint8_t pl[1 << 20];
+@@ -625,7 +626,14 @@ static void t_map(void)
+ 		EQ(n_unpin, u0);	/* the resource is still the client's: so are its pages */
+ 		uint8_t *r = kmap(c, h, size, NULL);	/* mapped again after an unmap: what was written is there */
+ 		CHECK(r && r[size - 1] == 0x5a && (size == 1 || r[0] == 1));
++		/* closed while two of its mappings are left (the third above, and this): the pages stay until the last goes */
+ 		EQ(gem_close(c, h), 0);
++		EQ(gem_close(c, h), -EINVAL);
++		CHECK(!kmap(c, h, size, NULL) && R->status == -EINVAL);
++		EQ(kunmap(c, id), 0);
++		EQ(n_unpin, u0);
++		CHECK(pinned((uintptr_t)p, 4096) && p[size - 1] == 0x5a);
++		EQ(kunmap(c, id), 0);
+ 		EQ(n_unpin, u0 + 1);
+ 		CHECK(!pinned((uintptr_t)p, 4096));
+ 		CHECK(msync(p, 4096, MS_ASYNC) && errno == ENOMEM);	/* unmapped in xnudrmd */
+@@ -633,7 +641,25 @@ static void t_map(void)
+ 	}
+ 	uint32_t h = shm(c, 4096);
+ 	EQ(kunmap(c, h), -EINVAL);	/* never mapped */
+-	EQ(xclose(c), 0);
++	/* a client closed with a mapping left: its number is not given out, and takes nothing but the unmap, until that is gone */
++	uint64_t left = 0;
++	uint8_t *p = kmap(c, h, 4096, &left);
++	MUST(p);
++	p[0] = 0x77;
++	EQ(xclose_mapped(c), 0);
++	CHECK(pinned((uintptr_t)p, 4096) && p[0] == 0x77);
++	EQ(xclose_mapped(c), -EBADF);
++	CHECK(!kmap(c, h, 4096, NULL) && R->status == -EBADF);
++	uint32_t other = xopen();
++	CHECK(other != c);
++	EQ(kunmap(other, left), -EINVAL);
++	EQ(kunmap(c, left), 0);
++	EQ(npins, 0);
++	EQ(kunmap(c, left), -EINVAL);
++	uint32_t again = xopen();
++	EQ(again, c);
++	EQ(xclose(again), 0);
++	EQ(xclose(other), 0);
+ 	EQ(npins, 0); EQ(n_refused, 0);
+ }
+ 
+diff --git a/gpu/xnu-drm/xnudrm_proto.h b/gpu/xnu-drm/xnudrm_proto.h
+index fa95c85..6ad6287 100644
+--- a/gpu/xnu-drm/xnudrm_proto.h
++++ b/gpu/xnu-drm/xnudrm_proto.h
+@@ -20,10 +20,11 @@
+ 
+ enum xnudrm_op {
+ 	XNUDRM_OPEN = 1,	/* -> client (a new DRM file on the render node); arg0 = XNUDRM_VERSION */
+-	XNUDRM_CLOSE,		/* client: closes the file, its mappings and fences */
++	XNUDRM_CLOSE,		/* client: closes the file, its mappings and fences; arg0 = 1: a mapping stays until its XNUDRM_UNMAP,
++				 * and the client's number is not given out again before the last one */
+ 	XNUDRM_IOCTL,		/* client, arg0 = Linux ioctl number; payload as above */
+ 	XNUDRM_MAP,		/* client, arg0 = GEM handle, arg1 = size -> arg0 = map id; payload: struct xnudrm_range[] */
+-	XNUDRM_UNMAP,		/* client, arg0 = map id */
++	XNUDRM_UNMAP,		/* client, arg0 = map id; the pages are not Linux's to reuse before it */
+ 	XNUDRM_FENCE_WAIT,	/* client, arg0 = fence id, arg1 = timeout in ns (0: poll) -> status 0, -XNUDRM_ETIME */
+ 	XNUDRM_FENCE_CLOSE,	/* client, arg0 = fence id */
+ 	XNUDRM_GUEST_BLOB,	/* client; payload: struct xnudrm_range[], pages of the hosted system -> arg0 = GEM handle, arg1 = resource id */
+diff --git a/gpu/xnu-drm/xnudrmd.c b/gpu/xnu-drm/xnudrmd.c
+index 4fefccf..1999628 100644
+--- a/gpu/xnu-drm/xnudrmd.c
++++ b/gpu/xnu-drm/xnudrmd.c
+@@ -45,14 +45,15 @@ static int hc = -1;
+ int verbose;
+ static int virgl;
+ static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
+-static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free) */
++#define CLOSED_MAPPED -1
++static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free, CLOSED_MAPPED: closed, its last mappings still to be unmapped) */
+ static struct map { int client; void *va; size_t len; } maps[MAX_MAPS];
+ static struct fence { int client; int fd; } fences[MAX_FENCES];	/* fd + 1 */
+ static uint8_t *msg __attribute__((unused)), *rep __attribute__((unused));	/* kept for test/virgl.c which includes xnudrmd.c directly */
+ 
+ #define PAYLOAD(m) ((m) + 8 + sizeof(struct xnudrm_hdr))
+ 
+-static int client_fd(uint32_t c) { return c && c < MAX_CLIENTS && clients[c] ? clients[c] - 1 : -1; }
++static int client_fd(uint32_t c) { return c && c < MAX_CLIENTS && clients[c] > 0 ? clients[c] - 1 : -1; }
+ 
+ /* A pointer field of an ioctl struct: an offset into the payload, checked to lie inside it with len bytes. */
+ static int ptr_field(uint8_t *payload, uint32_t plen, __u64 *field, uint64_t len)
+@@ -215,13 +216,21 @@ static int do_map(int fd, uint32_t client, struct xnudrm_hdr *h, uint8_t *out, u
+ 	return 0;
+ }
+ 
+-static void drop_client(uint32_t c)
++static int has_maps(uint32_t c)
+ {
+ 	int i;
+-	for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) { munmap(maps[i].va, maps[i].len); maps[i].va = NULL; }
++	for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) return 1;
++	return 0;
++}
++
++static void drop_client(uint32_t c, int keep_mapped)
++{
++	int i;
++	if (!keep_mapped)
++		for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) { munmap(maps[i].va, maps[i].len); maps[i].va = NULL; }
+ 	for (i = 1; i < MAX_FENCES; i++) if (fences[i].fd && fences[i].client == (int)c) { close(fences[i].fd - 1); fences[i].fd = 0; }
+-	if (clients[c]) close(clients[c] - 1);
+-	clients[c] = 0;
++	if (clients[c] > 0) close(clients[c] - 1);
++	clients[c] = has_maps(c) ? CLOSED_MAPPED : 0;
+ }
+ 
+ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+@@ -270,7 +279,7 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+ 	case XNUDRM_CLOSE:
+ 		pthread_mutex_lock(&drm_lock);
+ 		if (client_fd(h->client) < 0) { pthread_mutex_unlock(&drm_lock); st = -EBADF; break; }
+-		drop_client(h->client);
++		drop_client(h->client, h->arg0 == 1);
+ 		pthread_mutex_unlock(&drm_lock);
+ 		if (verbose) fprintf(stderr, "close: client %u\n", h->client);
+ 		break;
+@@ -297,6 +306,7 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
+ 		va = maps[h->arg0].va;
+ 		len = maps[h->arg0].len;
+ 		maps[h->arg0].va = NULL;
++		if (clients[h->client] == CLOSED_MAPPED && !has_maps(h->client)) clients[h->client] = 0;
+ 		pthread_mutex_unlock(&drm_lock);
+ 		munmap(va, len);
+ 		break;
+diff --git a/gpu/xnu-drm/xnudrmd_virgl.c b/gpu/xnu-drm/xnudrmd_virgl.c
+index d1bd3d5..fb1a1f9 100644
+--- a/gpu/xnu-drm/xnudrmd_virgl.c
++++ b/gpu/xnu-drm/xnudrmd_virgl.c
+@@ -30,8 +30,11 @@ static pthread_mutex_t fence_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t fence_cond;
+ static int vg_async_fence;
+ 
+-static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's) */
+-static struct res { uint32_t client; uint32_t blob_mem; uint64_t size; void *va; uint64_t maplen; int pinned; } res[VG_RES];
++static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's), 3 closed, with pages mapped */
++static struct res { uint32_t client; uint32_t blob_mem; uint64_t size; void *va; uint64_t maplen; int pinned;
++	uint32_t maps;	/* XNUDRM_MAPs without their XNUDRM_UNMAP: the hosted system has the pages */
++	int closed;	/* its client is done with it: freed at the last XNUDRM_UNMAP */
++} res[VG_RES];
+ /*
+  * A client names a fence by its slot. The renderer's id is the slot and a serial number: a fence closed before it
+  * signalled must not signal the slot's next one.
+@@ -101,27 +104,48 @@ int vg_init(void)
+ 
+ static void res_free(uint32_t id)
+ {
++	if (clients[res[id].client] == 2 && !res[id].closed) virgl_renderer_ctx_detach_resource(res[id].client, id);
++	if (res[id].maps) {
++		if (verbose) fprintf(stderr, "gem close: resource %u of client %u is still mapped\n", id, res[id].client);
++		res[id].closed = 1;
++		return;
++	}
+ 	if (verbose) fprintf(stderr, "gem close: resource %u of client %u, %llu bytes%s\n", id, res[id].client,
+ 	    (unsigned long long)res[id].size, res[id].va ? ", mapped" : "");
+ 	if (res[id].pinned) xnudrmd_unpin(res[id].va);
+ 	if (res[id].va) virgl_renderer_resource_unmap(id);
+-	if (clients[res[id].client] == 2) virgl_renderer_ctx_detach_resource(res[id].client, id);
+ 	virgl_renderer_resource_unref(id);
+ 	res[id] = (struct res){ 0 };
+ }
+ 
+ /* Context first, then its resources: detaching a ring's buffer from a live context is fatal to the renderer. */
+-static void drop_client(uint32_t c)
++static void drop_client(uint32_t c, int keep_mapped)
+ {
+-	uint32_t i;
++	uint32_t i, mapped = 0;
+ 	if (clients[c] == 2) virgl_renderer_context_destroy(c);
+ 	clients[c] = 1;
+-	for (i = 1; i < VG_RES; i++) if (res[i].client == c) res_free(i);
++	for (i = 1; i < VG_RES; i++) if (res[i].client == c) {
++		if (!keep_mapped) res[i].maps = 0;
++		res_free(i);
++		mapped += res[i].client == c;
++	}
+ 	pthread_mutex_lock(&fence_lock);
+ 	for (i = 1; i < VG_FENCES; i++) if (fences[i].client == c) fences[i] = (struct fence){ 0 };
+ 	pthread_cond_broadcast(&fence_cond);
+ 	pthread_mutex_unlock(&fence_lock);
+-	clients[c] = 0;
++	clients[c] = mapped ? 3 : 0;
++}
++
++static int do_unmap(uint32_t c, uint64_t id)
++{
++	uint32_t i;
++	if (!c || c >= VG_CLIENTS || !clients[c] || !id || id >= VG_RES || res[id].client != c || !res[id].maps) return -EINVAL;
++	if (--res[id].maps || !res[id].closed) return 0;	/* open: mapped here until its GEM_CLOSE, for the next XNUDRM_MAP */
++	res_free((uint32_t)id);
++	if (clients[c] != 3) return 0;
++	for (i = 1; i < VG_RES && res[i].client != c; i++) ;
++	if (i == VG_RES) clients[c] = 0;
++	return 0;
+ }
+ 
+ static int ptr_field(uint32_t plen, uint64_t off, uint64_t len)
+@@ -204,7 +228,7 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
+ 	}
+ 	case DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_INFO: {
+ 		struct drm_virtgpu_resource_info *a = (void *)p; NEED(*a);
+-		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c) return -ENOENT;
++		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c || res[a->bo_handle].closed) return -ENOENT;
+ 		a->res_handle = a->bo_handle;
+ 		a->size = (uint32_t)res[a->bo_handle].size;
+ 		a->blob_mem = res[a->bo_handle].blob_mem;
+@@ -215,7 +239,7 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
+ 		return 0;
+ 	case 0x09: {	/* DRM_IOCTL_GEM_CLOSE */
+ 		struct drm_gem_close *a = (void *)p; NEED(*a);
+-		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c) return -EINVAL;
++		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c || res[a->handle].closed) return -EINVAL;
+ 		res_free(a->handle);
+ 		return 0;
+ 	}
+@@ -271,7 +295,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
+ 	size_t len = (h->arg1 + 4095) & ~(size_t)4095;
+ 	int r;
+ 
+-	if (!rs || rs->client != c || !len) return -EINVAL;
++	if (!rs || rs->client != c || rs->closed || !len) return -EINVAL;
+ 	if (rs->blob_mem == VIRTGPU_BLOB_MEM_GUEST) return -EPERM;	/* the client's own pages */
+ 	if (!rs->va) {
+ 		void *va = NULL;
+@@ -290,6 +314,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
+ 	}
+ 	if (len > ((rs->maplen + 4095) & ~(uint64_t)4095)) return -EINVAL;
+ 	if ((r = xnudrmd_ranges(rs->va, len, (struct xnudrm_range *)out, &nr))) return r;
++	rs->maps++;
+ 	h->arg0 = id;	/* the map's id */
+ 	*outlen = nr * sizeof(struct xnudrm_range);
+ 	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, first pa %#llx\n", id, len, nr, (unsigned long long)((struct xnudrm_range *)out)->pa);
+@@ -391,7 +416,7 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
+ 	}
+ 
+ 	pthread_mutex_lock(&vg_lock);
+-	int open = c && c < VG_CLIENTS && clients[c];
++	int open = c && c < VG_CLIENTS && clients[c] && clients[c] != 3;
+ 
+ 	switch (h->op) {
+ 	case XNUDRM_OPEN:
+@@ -404,7 +429,7 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
+ 		break;
+ 	case XNUDRM_CLOSE:
+ 		if (!open) { st = -EBADF; break; }
+-		drop_client(c);
++		drop_client(c, h->arg0 == 1);
+ 		if (verbose) fprintf(stderr, "close: client %u\n", c);
+ 		break;
+ 	case XNUDRM_IOCTL:
+@@ -439,8 +464,8 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
+ 		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges\n", c, id, (unsigned long long)size, nr);
+ 		break;
+ 	}
+-	case XNUDRM_UNMAP:	/* the mapping stays until its resource goes (GEM_CLOSE) */
+-		if (!open || !h->arg0 || h->arg0 >= VG_RES || res[h->arg0].client != c || !res[h->arg0].va) st = -EINVAL;
++	case XNUDRM_UNMAP:
++		st = do_unmap(c, h->arg0);
+ 		break;
+ 	default:
+ 		st = -ENOSYS;
+diff --git a/kexts/XnuDrm/XnuDrm.cpp b/kexts/XnuDrm/XnuDrm.cpp
+index 51d0dab..f668b5e 100644
+--- a/kexts/XnuDrm/XnuDrm.cpp
++++ b/kexts/XnuDrm/XnuDrm.cpp
+@@ -20,6 +20,8 @@
+ //   5 surfaceMap(surface id) -> (user address, size, first plane's offset)   the pages of a surface IOSurface gives the
+ //                                                            process no address for (a protected one)
+ //   6 surfaceUnmap(user address)
++// A task can map a mapping's pages again in the VM (the Metal plug-in does, for newBufferWithBytesNoCopy): Linux gets the
++// pages back (XNUDRM_UNMAP) when the last such mapping is gone, which may be after the unmap and after the client's close.
+ // A guest blob's pages stay wired after its GEM_CLOSE, or its client's close, until the host holds none of them.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+@@ -28,6 +30,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <mach/kmod.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <sys/errno.h>
+ #include <libkern/copyio.h>
+ #include <sys/kauth.h>
+@@ -38,6 +41,8 @@ extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply
+ // (0: none), and their end
+ extern "C" uint64_t linux64_alias_map(const uint64_t *frames, uint64_t groups);
+ extern "C" void linux64_alias_unmap(uint64_t alias, uint64_t groups);
++// handler(context) runs once no mapping of the descriptor's pages exists or can be made (xnu-patches/0050)
++extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *md, void (*handler)(void *), void *context);
+ 
+ static constexpr unsigned kFastSlots = 8;
+ static constexpr size_t kFastBufBytes = 64 * 1024;
+@@ -203,6 +208,59 @@ static void wiringThread(void *, wait_result_t)
+ 	}
+ }
+ 
++// A message without payload for a client; the reply's header into *reply.
++static long sendFor(uint32_t client, uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
++{
++	uint8_t *inBuf, *outBuf;
++	size_t outCap;
++	int slot = callAcquire(sizeof(xnudrm_hdr), sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
++	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
++	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = client, .arg0 = a0, .arg1 = a1 };
++	long n = hostcallBuf(inBuf, sizeof(*h), outBuf, outCap);
++	if (n >= 0) *reply = *(xnudrm_hdr *)outBuf;
++	callRelease(slot);
++	return n;
++}
++
++// Linux's pages behind a mapping. Two hold them: the client's slot, and the VM, which says when nothing maps them any more
++// (pagesUnmapped). The last to let go gives them back. The VM's word can come with locks held that a host call must not wait
++// under, so then a thread call does it.
++struct Pages { uint32_t client; int refs; uint64_t id, alias, groups; Pages *next; };
++static IOSimpleLock *gGoneLock;
++static Pages *gGone;
++static thread_call_t gGoneCall;
++
++static void pagesReturn(Pages *p)
++{
++	if (p->alias) linux64_alias_unmap(p->alias, p->groups);
++	xnudrm_hdr r;
++	long n = sendFor(p->client, XNUDRM_UNMAP, p->id, 0, &r);
++	if (n < 0 || r.status) IOLog("XnuDrm: unmap %llu of client %u failed (%ld, %d)\n", p->id, p->client, n, n < 0 ? 0 : r.status);
++	IOFreeType(p, Pages);
++}
++
++static bool pagesRelease(Pages *p) { return __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0; }
++
++static void pagesUnmapped(void *context)
++{
++	Pages *p = (Pages *)context;
++	if (!pagesRelease(p)) return;
++	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gGoneLock);
++	p->next = gGone;
++	gGone = p;
++	IOSimpleLockUnlockEnableInterrupt(gGoneLock, s);
++	thread_call_enter(gGoneCall);
++}
++
++static void pagesGone(thread_call_param_t, thread_call_param_t)
++{
++	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gGoneLock);
++	Pages *p = gGone, *next;
++	gGone = nullptr;
++	IOSimpleLockUnlockEnableInterrupt(gGoneLock, s);
++	for (; p; p = next) { next = p->next; pagesReturn(p); }
++}
++
+ class XnuDrm : public IOService {
+ 	OSDeclareDefaultStructors(XnuDrm)
+ public:
+@@ -213,8 +271,9 @@ class AGXDeviceUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(AGXDeviceUserClient)
+ 	task_t fTask = nullptr;
+ 	uint32_t fClient = 0;		// xnudrmd's client id (0: not open)
+-	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; uint64_t alias, groups; };	// alias: the frames' alias pages (0: none)
+-	IOLock *fLock = nullptr;	// fSlots, fBlobs
++	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; Pages *pages; };
++	IOLock *fLock = nullptr;	// fSlots, fBlobs, fClosed
++	bool fClosed = false;		// clientClose has dropped the slots: no new ones
+ 	Slot *fSlots = nullptr;
+ 	unsigned fNSlots = 0;
+ 	long simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply);
+@@ -249,7 +308,9 @@ static bool bridgeInit()
+ 	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+ 	gFastLock = IOLockAlloc();
+ 	gWiringLock = IOLockAlloc();
+-	if (!gIn || !gOut || !gFastLock || !gWiringLock) return false;
++	gGoneLock = IOSimpleLockAlloc();
++	gGoneCall = thread_call_allocate_with_options(pagesGone, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	if (!gIn || !gOut || !gFastLock || !gWiringLock || !gGoneLock || !gGoneCall) return false;
+ 	gFastFreeMask = 0;
+ 	for (unsigned i = 0; i < kFastSlots; i++) {
+ 		gFastIn[i] = (uint8_t *)IOMallocData(kFastBufBytes);
+@@ -295,15 +356,7 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
+ // A message without payload; the reply's header into *reply.
+ long AGXDeviceUserClient::simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
+ {
+-	uint8_t *inBuf, *outBuf;
+-	size_t outCap;
+-	int slot = callAcquire(sizeof(xnudrm_hdr), sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
+-	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
+-	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = fClient, .arg0 = a0, .arg1 = a1 };
+-	long n = hostcallBuf(inBuf, sizeof(*h), outBuf, outCap);
+-	if (n >= 0) *reply = *(xnudrm_hdr *)outBuf;
+-	callRelease(slot);
+-	return n;
++	return sendFor(fClient, op, a0, a1, reply);
+ }
+ 
+ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
+@@ -362,12 +415,12 @@ Wiring *AGXDeviceUserClient::takeBlob(uint64_t handle)
+ 	return w;
+ }
+ 
+-// The mapping of a slot, and what stood for its frames.
+-static void slotDrop(IOMemoryMap *map, IOMemoryDescriptor *md, uint64_t alias, uint64_t groups)
++// The mapping of a slot, and its hold on the pages behind it.
++static void slotDrop(IOMemoryMap *map, IOMemoryDescriptor *md, Pages *pages)
+ {
+-	if (map) map->release();	// unmaps from the task before the alias pages or Linux let go of the frames
+-	if (md) md->release();
+-	if (alias) linux64_alias_unmap(alias, groups);
++	if (map) map->release();
++	if (md) md->release();	// with it, pagesUnmapped runs here if the task has not mapped the pages again
++	if (pagesRelease(pages)) pagesReturn(pages);
+ }
+ 
+ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
+@@ -399,6 +452,8 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
+ 	uint64_t *frames = nullptr;
+ 	IOMemoryDescriptor *md = nullptr;
+ 	IOMemoryMap *map = nullptr;
++	Pages *pages = IOMallocType(Pages);	// waits, never fails
++	*pages = (Pages){ .client = fClient, .refs = 1, .id = id };
+ 	if (r->payload_len != avail || r->payload_len == 0 || (r->payload_len % sizeof(xnudrm_range)) != 0) ret = kIOReturnBadArgument;
+ 	for (uint32_t i = 0; ret == kIOReturnSuccess && i < nr; i++) {
+ 		if (!rg[i].len || ((rg[i].pa | rg[i].len) & 0xfff) || rg[i].len > (1ull << 36) - bytes) ret = kIOReturnBadArgument;
+@@ -442,13 +497,24 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
+ 		md = IOMemoryDescriptor::withAddressRanges(ranges, nr, opts, nullptr);
+ 		IOFreeData(ranges, nr * sizeof(IOAddressRange));
+ 	}
++	pages->alias = alias;
++	pages->groups = groups;
++	if (md) {
++		pages->refs = 2;
++		if (iokit_physical_descriptor_close_notify(md, pagesUnmapped, pages) != KERN_SUCCESS) {
++			pages->refs = 1;	// never mapped, then
++			ret = kIOReturnInternalError;
++		}
++	}
+ 	if (ret == kIOReturnSuccess && md) map = md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapCopybackCache);
+ 	if (ret == kIOReturnSuccess && !map) ret = kIOReturnNoMemory;
+ 	unsigned i = 0;
+ 	if (ret == kIOReturnSuccess) {
+ 		IOLockLock(fLock);
+ 		for (i = 0; i < fNSlots && fSlots[i].map; i++) ;
+-		if (i == fNSlots) {
++		if (fClosed) {
++			ret = kIOReturnNotOpen;
++		} else if (i == fNSlots) {
+ 			unsigned nn = fNSlots ? fNSlots * 2 : 64;
+ 			Slot *s = (Slot *)IOMallocZeroData(nn * sizeof(Slot));
+ 			if (s) {
+@@ -458,13 +524,11 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
+ 				ret = kIOReturnNoMemory;
+ 			}
+ 		}
+-		if (ret == kIOReturnSuccess) fSlots[i] = (Slot){ id, map, md, alias, groups };
++		if (ret == kIOReturnSuccess) fSlots[i] = (Slot){ id, map, md, pages };
+ 		IOLockUnlock(fLock);
+ 	}
+ 	if (ret != kIOReturnSuccess) {
+-		slotDrop(map, md, alias, groups);
+-		xnudrm_hdr ur;
+-		simple(XNUDRM_UNMAP, id, 0, &ur);
++		slotDrop(map, md, pages);
+ 		return ret;
+ 	}
+ 	a->scalarOutput[0] = map->getAddress();
+@@ -485,9 +549,7 @@ IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
+ 	}
+ 	IOLockUnlock(fLock);
+ 	if (!found.map) return kIOReturnBadArgument;
+-	slotDrop(found.map, found.md, found.alias, found.groups);
+-	xnudrm_hdr r;
+-	simple(XNUDRM_UNMAP, id, 0, &r);
++	slotDrop(found.map, found.md, found.pages);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -636,14 +698,15 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
+ IOReturn AGXDeviceUserClient::clientClose()
+ {
+ 	IOLockLock(fLock);
++	fClosed = true;
+ 	for (unsigned i = 0; i < fNSlots; i++) {
+-		if (fSlots[i].map) { slotDrop(fSlots[i].map, fSlots[i].md, fSlots[i].alias, fSlots[i].groups); fSlots[i] = (Slot){}; }
++		if (fSlots[i].map) { slotDrop(fSlots[i].map, fSlots[i].md, fSlots[i].pages); fSlots[i] = (Slot){}; }
+ 	}
+ 	for (unsigned i = 0; i < fNSurfaces; i++) OSSafeReleaseNULL(fSurfaces[i]);
+ 	IOLockUnlock(fLock);
+ 	if (fClient) {
+ 		xnudrm_hdr r;
+-		simple(XNUDRM_CLOSE, 0, 0, &r);	// xnudrmd drops the client's mappings, fences and DRM file
++		simple(XNUDRM_CLOSE, 1, 0, &r);	// xnudrmd drops the client's fences and DRM file, and each mapping at its XNUDRM_UNMAP
+ 		fClient = 0;
+ 	}
+ 	for (unsigned i = 0; i < fNBlobs; i++) {
+diff --git a/xnu-patches/0050-iokit-physical-descriptor-close-notify.patch b/xnu-patches/0050-iokit-physical-descriptor-close-notify.patch
+new file mode 100644
+index 0000000..741a591
+--- /dev/null
++++ b/xnu-patches/0050-iokit-physical-descriptor-close-notify.patch
+@@ -0,0 +1,129 @@
++From: xnulinux
++Subject: [PATCH] IOKit: say when no mapping of a physical descriptor's pages
++ is left
++
++A driver that maps the host's pages into tasks (kexts/XnuDrm) cannot
++tell from the descriptor's free whether they are still mapped: a task
++can map its IOKit mapping again in the VM (mach_vm_remap), and that
++refers to the device pager's VM object, not to the descriptor. Linux
++got pages back that a process could still read and write.
++
++iokit_physical_descriptor_close_notify registers a handler that runs
++once, when the device pager closes or at the free of a descriptor that
++never made a pager. Unchanged from UniXNU (gpupool-device-pager-close,
++BSD-2-Clause-Patent), as its OPPO port 64cf077 uses it.
++
++--- a/iokit/Kernel/IOKitKernelInternal.h
+++++ b/iokit/Kernel/IOKitKernelInternal.h
++@@ -214,6 +214,10 @@
++ 	unsigned int             pagerContig:1;
++ 	unsigned int             unused:31;
++ 	IOMemoryDescriptor * memory;
+++	/* iokit_physical_descriptor_close_notify: runs once no mapping of the descriptor's pages can exist (device_close, or the
+++	 * descriptor's free when it never had a device pager). */
+++	void                      (*closeHandler)(void *);
+++	void *                       closeContext;
++ };
++ 
++ struct IOMemoryDescriptorReserved {
++--- a/iokit/Kernel/IOMemoryDescriptor.cpp
+++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
++@@ -247,13 +247,73 @@
++ 	uintptr_t     device_handle)
++ {
++ 	IOMemoryDescriptorReserved * ref = (IOMemoryDescriptorReserved *) device_handle;
+++	void                      (*closeHandler)(void *) = ref->dp.closeHandler;
+++	void *                       closeContext = ref->dp.closeContext;
++ 
++ 	IOFreeType( ref, IOMemoryDescriptorReserved );
++ 
+++	/*
+++	 * The pager closes when its references are down to the one its VM object holds: IOKit released its own with the
+++	 * descriptor, and the VM called memory_object_last_unmap, which it does only once the object's references are down to
+++	 * the named one (no map entry, memory entry or copy object refers to it). No mapping of the pages can exist or be made.
+++	 */
+++	if (closeHandler) {
+++		closeHandler(closeContext);
+++	}
+++
++ 	return kIOReturnSuccess;
++ }
++ };      // end extern "C"
++ 
+++/*
+++ * iokit_physical_descriptor_close_notify
+++ *
+++ * For a driver that hands the pages of an IOGeneralMemoryDescriptor of physical ranges to user tasks and reuses them later:
+++ * handler(context) runs exactly once, when no mapping of those pages exists or can be made any more. A task can copy its
+++ * IOKit mapping in the VM (mach_vm_remap, a memory entry made from it, a copy-on-write copy in a message); every such copy
+++ * refers to the device pager's VM object, not to the descriptor, so the descriptor's free does not mean the pages are unmapped.
+++ * The device pager closes (device_close) only when IOKit has released its reference with the descriptor and the VM has told
+++ * the pager that the object's last mapping is gone (memory_object_last_unmap, called when the object's references are down
+++ * to the named one): the handler runs there. A descriptor that never made a device pager was never mapped, and its handler
+++ * runs at its free.
+++ *
+++ * The descriptor must be of type kIOMemoryTypePhysical or kIOMemoryTypePhysical64, not mapped yet, without a handler, and is
+++ * not re-initialized afterwards (initWithOptions refuses). The handler runs from the descriptor's free or from the VM's
+++ * teardown of a mapping, without the VM object's lock but possibly under gIOMemoryLock: it must not block on a lock held
+++ * across a mapping or an unmapping, and must not map or unmap memory itself.
+++ */
+++extern "C" kern_return_t
+++iokit_physical_descriptor_close_notify(IOMemoryDescriptor * md, void (*handler)(void *), void * context);
+++
+++extern "C" kern_return_t
+++iokit_physical_descriptor_close_notify(IOMemoryDescriptor * md, void (*handler)(void *), void * context)
+++{
+++	IOGeneralMemoryDescriptor * gmd = OSDynamicCast(IOGeneralMemoryDescriptor, md);
+++	IOOptionBits                type;
+++	kern_return_t               kr;
+++
+++	if (!gmd || !handler) {
+++		return KERN_INVALID_ARGUMENT;
+++	}
+++	type = (IOOptionBits) (gmd->getFlags() & kIOMemoryTypeMask);
+++	if ((kIOMemoryTypePhysical != type) && (kIOMemoryTypePhysical64 != type)) {
+++		return KERN_INVALID_ARGUMENT;
+++	}
+++	LOCK;
+++	IOMemoryDescriptorReserved * ref = gmd->getKernelReserved();
+++	if (!ref) {
+++		kr = KERN_RESOURCE_SHORTAGE;
+++	} else if (ref->dp.devicePager || ref->dp.closeHandler) {
+++		kr = KERN_FAILURE;      // mapped already, or a handler is set
+++	} else {
+++		ref->dp.closeContext = context;
+++		ref->dp.closeHandler = handler;
+++		kr = KERN_SUCCESS;
+++	}
+++	UNLOCK;
+++	return kr;
+++}
+++
++ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++ 
++ // Note this inline function uses C++ reference arguments to return values
++@@ -2332,6 +2392,10 @@
++ 		 * An existing memory descriptor is being retargeted to point to
++ 		 * somewhere else.  Clean up our present state.
++ 		 */
+++		if (reserved && reserved->dp.closeHandler) {
+++			// Its handler stands for the pages it describes now (iokit_physical_descriptor_close_notify).
+++			return false;
+++		}
++ 		IOOptionBits type = _flags & kIOMemoryTypeMask;
++ 		if ((kIOMemoryTypePhysical != type) && (kIOMemoryTypePhysical64 != type)) {
++ 			while (_wireCount) {
++@@ -2692,7 +2756,13 @@
++ 			// (IOMemoryDescriptorReserved) so no reserved access after this point
++ 			device_pager_deallocate((memory_object_t) reserved->dp.devicePager );
++ 		} else {
+++			// Never mapped: no device pager, so nothing but this descriptor ever named the pages.
+++			void (*closeHandler)(void *) = reserved->dp.closeHandler;
+++			void * closeContext = reserved->dp.closeContext;
++ 			IOFreeType(reserved, IOMemoryDescriptorReserved);
+++			if (closeHandler) {
+++				closeHandler(closeContext);
+++			}
++ 		}
++ 		reserved = NULL;
++ 	}
