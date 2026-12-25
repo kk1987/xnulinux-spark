@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 23 Dec 2026 22:08:41 -0800
+Subject: [PATCH 59/60] feat(scripts): GPU_CPUS, the CPUs of xnudrmd and its
+ render servers
+
+They ran on every CPU XNU leaves to Linux, little cores included. On a
+machine with two free big cores, keeping them there took a 120 Hz
+window animation from about 50 to 110 fps under schedutil, and from
+about 100 to 112 with the host's CPUs all busy. A list that is no list
+or names one of XNU's CPUs stops the start.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SfFXtSRLsWHxVYutd
+---
+ scripts/xnulinux-boot.sh            | 20 +++++++++++++++++++-
+ tests/scripts/xnulinux-boot.test.sh |  9 +++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index c075e44..a9f4b69 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -22,6 +22,8 @@
+ #     ROOT_SNAPSHOT and CRYPTEX_UUID)  ROOT_SNAPSHOT (none: the APFS snapshot XNU roots from)  CRYPTEX_UUID (none: the APFS
+ #     volume mounted at /System/Volumes/Preboot/Cryptexes)
+ #   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
++#   GPU_CPUS (every CPU XNU does not take: Linux CPUs for xnudrmd and its render servers, as "18,19" or "18-19"; on a machine with
++#     big and little cores, big ones XNU leaves free)
+ #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
+ #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
+ #   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
+@@ -259,6 +261,22 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
+   write_each "$MASK" '/proc/irq/*/smp_affinity'
+   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
+ fi
++# GPU_CPUS: only CPUs of HOSTCPUS, for the same reason
++if [ -n "${GPU_CPUS:-}" ]; then
++  python3 - "$GPU_CPUS" "$HOSTCPUS" <<'PY' || { echo "gpu: GPU_CPUS=$GPU_CPUS is not a list of CPUs that XNU leaves to Linux (${HOSTCPUS:-none})" >&2; exit 1; }
++import sys
++def cpus(s):
++    r = set()
++    for part in s.split(","):
++        a, _, b = part.partition("-")
++        r |= set(range(int(a), int(b or a) + 1))
++    return r
++try: ok = bool(cpus(sys.argv[1])) and cpus(sys.argv[1]) <= cpus(sys.argv[2])
++except ValueError: ok = False
++sys.exit(not ok)
++PY
++fi
++GPU_CPUS=${GPU_CPUS:-$HOSTCPUS}
+ # XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
+ # one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
+ XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
+@@ -294,7 +312,7 @@ if [ "$GPU" = remote ]; then
+ elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
+   make -s -C gpu/xnu-drm >/dev/null
+   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
+-  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
++  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+   DRM_READY=0
+   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
+   for _ in $(seq 1 100); do
+diff --git a/tests/scripts/xnulinux-boot.test.sh b/tests/scripts/xnulinux-boot.test.sh
+index 197cb95..1ea726d 100755
+--- a/tests/scripts/xnulinux-boot.test.sh
++++ b/tests/scripts/xnulinux-boot.test.sh
+@@ -372,6 +372,15 @@ host; echo "SLOTS_CONF=$R/etc/none.conf" > "$R/etc/xnulinux.conf"; boot; s=$?
+ check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
+   [ $s = 2 -a "$(grep -c 'SLOTS_CONF .* does not exist' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
+ 
++# ---- GPU_CPUS (XNU takes CPU 0 here: CPUS is 1)
++host; mkdir -p "$R/dev/dri"; : > "$R/dev/dri/renderD128"; echo GPU_CPUS=2-3 > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
++check 'GPU_CPUS: xnudrmd starts on these CPUs' [ $s = 0 -a "$(grep -c '^systemd-run .*CPUAffinity=2-3 .*/xnudrmd$' "$T/calls")" = 1 ]
++for bad in 0,2 2-x; do
++  host; echo "GPU_CPUS=$bad" > "$R/etc/xnulinux.conf"; boot; s=$?
++  check "GPU_CPUS=$bad (one of XNU's CPUs, or no list): no boot, saying so" \
++    [ $s = 1 -a "$(grep -c "GPU_CPUS=$bad is not a list" "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
++done
++
+ # ---- the installer
+ host; : > "$T/sudo-asks"
+ /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

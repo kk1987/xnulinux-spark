@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 24 Dec 2026 16:59:51 -0800
+Subject: [PATCH] fix(xnu-patches): signals carry the fault address
+
+linux64_el0_dispatch handed ESR and FAR to sleh_synchronous without
+storing them in the thread's saved state, as locore's entry does. A
+signal handler's si_addr and mcontext and thread_get_state's exception
+state read 0. HotSpot stops its threads with loads from a protected page
+and knows them by si_addr, so every JVM that compiled code crashed at a
+safepoint, and Gradle with it.
+
+tests/hosted/fault-address.c faults in five ways and compares: all five
+failed before, all pass now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SpwC1hig8SmEnKmNg
+---
+ tests/hosted/fault-address.c                  | 96 +++++++++++++++++++
+ ...x64-fault-address-in-the-saved-state.patch | 25 +++++
+ 2 files changed, 121 insertions(+)
+ create mode 100644 tests/hosted/fault-address.c
+ create mode 100644 xnu-patches/0051-linux64-fault-address-in-the-saved-state.patch
+
+diff --git a/tests/hosted/fault-address.c b/tests/hosted/fault-address.c
+new file mode 100644
+index 0000000..64a3281
+--- /dev/null
++++ b/tests/hosted/fault-address.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * A signal handler finds the faulting address and the syndrome of an exception taken at EL0
++ * (xnu-patches/0051). A program for the hosted system (macOS; no privileges):
++ *
++ *   cc -O2 fault-address.c -o fault-address && ./fault-address        Exit status 1: a case failed.
++ *
++ * Each case faults once and leaves the handler with siglongjmp. si_addr and __es.__far must be the address touched,
++ * and __es.__esr must be of the right exception class. A brk is not an abort: its FAR is not valid and must read 0
++ * (sleh_synchronous clears it), never what an earlier fault, perhaps the host's, left in the register.
++ */
++#include <setjmp.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <sys/ucontext.h>
++#include <unistd.h>
++
++#define EC_IABORT       0x20
++#define EC_DABORT       0x24
++#define EC_BRK          0x3c
++
++static sigjmp_buf back;
++static volatile int got_sig;
++static volatile uint64_t got_addr, got_far;
++static volatile uint32_t got_esr;
++
++static void
++handler(int sig, siginfo_t *info, void *uc)
++{
++	const ucontext_t *c = uc;
++
++	got_sig = sig;
++	got_addr = (uint64_t)info->si_addr;
++	got_far = c->uc_mcontext->__es.__far;
++	got_esr = c->uc_mcontext->__es.__esr;
++	siglongjmp(back, 1);
++}
++
++static int
++check(const char *name, uint64_t far, unsigned int ec, int wnr)
++{
++	unsigned int esr = got_esr;
++	int ok = got_far == far && esr >> 26 == ec && (ec == EC_BRK || got_addr == far) &&
++	    (ec != EC_DABORT || (int)(esr >> 6 & 1) == wnr);
++
++	printf("%-22s sig %2d si_addr 0x%llx far 0x%llx esr 0x%08x: %s\n", name, got_sig, (unsigned long long)got_addr,
++	    (unsigned long long)got_far, esr, ok ? "ok" : "FAILED");
++	return !ok;
++}
++
++int
++main(void)
++{
++	size_t page = (size_t)sysconf(_SC_PAGESIZE);
++	struct sigaction sa = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
++	int failed = 0;
++
++	sigaction(SIGSEGV, &sa, NULL);
++	sigaction(SIGBUS, &sa, NULL);
++	sigaction(SIGTRAP, &sa, NULL);
++
++	char *none = mmap(NULL, page, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
++	char *ro = mmap(NULL, page, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
++	char *gone = mmap(NULL, page, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
++	if (none == MAP_FAILED || ro == MAP_FAILED || gone == MAP_FAILED) {
++		perror("fault-address: mmap");
++		return 2;
++	}
++	munmap(gone, page);
++	(void)*(volatile char *)ro;
++
++	/* the offsets: not only the page, the address itself */
++	if (sigsetjmp(back, 1) == 0) {
++		(void)*(volatile char *)(none + 0x128);
++	}
++	failed |= check("read, no access", (uint64_t)none + 0x128, EC_DABORT, 0);
++	if (sigsetjmp(back, 1) == 0) {
++		*(volatile char *)(ro + 0x231) = 1;
++	}
++	failed |= check("write, read-only", (uint64_t)ro + 0x231, EC_DABORT, 1);
++	if (sigsetjmp(back, 1) == 0) {
++		(void)*(volatile char *)(gone + 0x340);
++	}
++	failed |= check("read, unmapped", (uint64_t)gone + 0x340, EC_DABORT, 0);
++	if (sigsetjmp(back, 1) == 0) {
++		__asm__ volatile ("blr %0" : : "r"(ro + 0x40) : "x30", "memory");
++	}
++	failed |= check("execute, no execute", (uint64_t)ro + 0x40, EC_IABORT, 0);
++	if (sigsetjmp(back, 1) == 0) {
++		__asm__ volatile ("brk #1");
++	}
++	failed |= check("brk", 0, EC_BRK, 0);
++	return failed;
++}
+diff --git a/xnu-patches/0051-linux64-fault-address-in-the-saved-state.patch b/xnu-patches/0051-linux64-fault-address-in-the-saved-state.patch
+new file mode 100644
+index 0000000..397bfa7
+--- /dev/null
++++ b/xnu-patches/0051-linux64-fault-address-in-the-saved-state.patch
+@@ -0,0 +1,25 @@
++From: xnulinux
++Subject: [PATCH] linux64: keep ESR and FAR of an exception from EL0 in the saved state
++
++locore's exception entry stores ESR_EL1 and FAR_EL1 in the thread's saved state. linux64_el0_dispatch gave them only
++to sleh_synchronous, so every reader of the saved state got zeros: a signal handler's si_addr and
++uc_mcontext->__es, and thread_get_state's ARM_EXCEPTION_STATE64. The JVM stops its threads with a load from a
++protected page and knows it by si_addr: with 0 it took each safepoint poll for a crash.
++---
++diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
++index 0c9df9b..1df044f 100644
++--- a/osfmk/arm64/sleh.c
+++++ b/osfmk/arm64/sleh.c
++@@ -4081,6 +4081,12 @@ linux64_el0_dispatch(const uint64_t *x, uint64_t sp, uint64_t pc, uint64_t cpsr_
++ 			}
++ 		}
++ 	}
+++	/*
+++	 * As locore's SPILL_REGISTERS leaves them: a signal handler's si_addr and mcontext, thread_get_state's
+++	 * ARM_EXCEPTION_STATE64 and crash reports read these. sleh_synchronous clears far where it is not valid.
+++	 */
+++	saved_state64(ss)->far = far;
+++	saved_state64(ss)->esr = esr;
++ 	sleh_synchronous(thread->machine.contextData, esr, (vm_offset_t)far, false);
++ 	thread_exception_return();
++ }

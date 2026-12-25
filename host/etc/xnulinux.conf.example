@@ -8,6 +8,7 @@ FKI_ARGS="carve_base=0 carve_mb=0 cpu_list=5,6,7,8,9,15,16,17,10,11,12,13,14,4,3
 RAM_MB=24576
 CPUS=14
 GPU=auto
+GPU_CPUS=18,19	# xnudrmd and its render servers on the two X925 cores XNU leaves free (default: every CPU XNU leaves free)
 GPU_MODEL="NVIDIA RTX Spark N1X"	# System Information's GPU name (default: nvidia-smi's, "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)")
 SOC_NAME="NVIDIA RTX Spark N1X"	# System Information's chip name ("Chip:", and the GPU's "Chipset Model"; default: lscpu's model of XNU's first CPU, "Cortex-X925")
 BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=0 AppleUSBUserHCI-isoch=1"	# Bluetooth through xnu-bt (patch 0037)

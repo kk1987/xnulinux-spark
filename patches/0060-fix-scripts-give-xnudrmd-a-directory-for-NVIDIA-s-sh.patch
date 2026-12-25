@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Wed, 23 Dec 2026 22:21:59 -0800
+Subject: [PATCH 60/60] fix(scripts): give xnudrmd a directory for NVIDIA's
+ shader cache
+
+The driver keeps compiled pipelines on disk under HOME, which a system
+unit has not, so every process of the hosted system compiled its
+pipelines again: one of CoreAnimation's takes 1.5 s, and a new window's
+first animation stood still that long. A stand-alone pipeline in a unit
+like xnudrmd's went from about 700 ms a run to 6 ms from the second on.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SfFXtSRLsWHxVYutd
+---
+ scripts/xnulinux-boot.sh            | 5 ++++-
+ tests/scripts/xnulinux-boot.test.sh | 2 ++
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index a9f4b69..4f98553 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -312,7 +312,10 @@ if [ "$GPU" = remote ]; then
+ elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
+   make -s -C gpu/xnu-drm >/dev/null
+   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
+-  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
++  # NVIDIA's driver keeps compiled pipelines on disk only where it has a directory, by default under HOME, which a system
++  # unit has not: without one, every process of the hosted system compiles its pipelines again (one of CoreAnimation's: 1.5 s)
++  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} \
++    -p CacheDirectory=xnudrmd -p CacheDirectoryMode=0700 -p Environment=__GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd "$PWD/gpu/xnu-drm/xnudrmd"
+   DRM_READY=0
+   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
+   for _ in $(seq 1 100); do
+diff --git a/tests/scripts/xnulinux-boot.test.sh b/tests/scripts/xnulinux-boot.test.sh
+index 1ea726d..35fb761 100755
+--- a/tests/scripts/xnulinux-boot.test.sh
++++ b/tests/scripts/xnulinux-boot.test.sh
+@@ -375,6 +375,8 @@ check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
+ # ---- GPU_CPUS (XNU takes CPU 0 here: CPUS is 1)
+ host; mkdir -p "$R/dev/dri"; : > "$R/dev/dri/renderD128"; echo GPU_CPUS=2-3 > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+ check 'GPU_CPUS: xnudrmd starts on these CPUs' [ $s = 0 -a "$(grep -c '^systemd-run .*CPUAffinity=2-3 .*/xnudrmd$' "$T/calls")" = 1 ]
++check "... with a directory for NVIDIA's shader cache" \
++  [ "$(grep -c '^systemd-run .*CacheDirectory=xnudrmd .*__GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd .*/xnudrmd$' "$T/calls")" = 1 ]
+ for bad in 0,2 2-x; do
+   host; echo "GPU_CPUS=$bad" > "$R/etc/xnulinux.conf"; boot; s=$?
+   check "GPU_CPUS=$bad (one of XNU's CPUs, or no list): no boot, saying so" \

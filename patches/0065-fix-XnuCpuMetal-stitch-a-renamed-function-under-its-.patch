@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Fri, 25 Dec 2026 00:43:47 -0800
+Subject: [PATCH] fix(XnuCpuMetal): stitch a renamed function under its new
+ name
+
+When two kernels in one graph have the same name, Core Image asks for
+the second with a specializedName, name_0. Without function constants
+the plugin handed MTLCompiler the bitcode with the old name inside, and
+stitching failed with "duplicated symbol". In Photos, the HDR still of a
+live photo stayed white.
+
+A renamed function now goes through the specialization request even with
+no constants to set.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7WM9DvVBP3rBPpY3Vr
+---
+ .../src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm   | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index 0a50008..ba70070 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -1547,12 +1547,17 @@ static NSData *xcmExtractMetallibBitcode(NSData *data, const char *wanted, bool
+     return first;
+ }
+ 
++// A stitching input's bitcode with its function constants set and under its specializedName. The name matters without
++// constants too: when two kernels in one graph have the same name, Core Image asks for the second as name_0, and with
++// the old name inside MTLCompiler reports a duplicated symbol (Photos' HDR stills stayed white).
+ static NSData *xcmSpecializeFunctionBitcode(XcmFunction *fn, NSData *rawBc) {
+-    if (!fn || !rawBc || !fn->_constantValues) return rawBc;
++    if (!fn || !rawBc) return rawBc;
++    bool renamed = fn->_name && fn->_sourceName && ![fn->_name isEqualToString:fn->_sourceName];
++    if (!fn->_constantValues && !renamed) return rawBc;
+     MTLFunctionConstantValues *snap = [fn->_constantValues copy];
+     NSArray *indexed = [snap respondsToSelector:@selector(newIndexedConstantArray)] ? [snap newIndexedConstantArray] : nil;
+     NSArray *named = [snap respondsToSelector:@selector(newNamedConstantArray)] ? [snap newNamedConstantArray] : nil;
+-    if (!indexed.count && !named.count) return rawBc;
++    if (!indexed.count && !named.count && !renamed) return rawBc;
+ 
+     std::vector<uint8_t> cbuf;
+     cbuf.resize(4, 0);
+@@ -1573,12 +1578,12 @@ static NSData *xcmSpecializeFunctionBitcode(XcmFunction *fn, NSData *rawBc) {
+         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: stitch specialize: %lu named function constant(s) ignored for %{public}@",
+                      (unsigned long)named.count, fn->_sourceName ?: fn->_name);
+     }
+-    if (!ccount) return rawBc;
++    if (!ccount && !renamed) return rawBc;
+     memcpy(cbuf.data(), &ccount, 4);
+ 
+     const char *fname = (fn->_sourceName ?: fn->_name).UTF8String;
+     if (!fname || !*fname) return rawBc;
+-    const char *specName = (fn->_name && ![fn->_name isEqualToString:fn->_sourceName]) ? fn->_name.UTF8String : nullptr;
++    const char *specName = renamed ? fn->_name.UTF8String : nullptr;
+ 
+     // macOS 27 MTLCompilerObject::buildSpecializedFunctionRequest (request type 15).
+     std::vector<uint8_t> req(0x140, 0);

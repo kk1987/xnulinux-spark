@@ -21,7 +21,7 @@ The patched tree is also in [my fork](https://github.com/kk1987/xnulinux), under
 
 ## What each patch does
 
-One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top. The patch files' names are cut short; the messages inside say more than this table.
+One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos. The patch files' names are cut short; the messages inside say more than this table.
 
 | Patches | Area |
 |---|---|
@@ -82,6 +82,14 @@ One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kern
 | 0055 | An idle CPU with a deadline hours away sleeps as long as it was asked to. The conversion of the time left overflowed, and the sleep could end at once. Upstream PR [#223](https://github.com/AFK-surf/xnulinux/pull/223). |
 | 0056 | The wakeups and IPIs that XNU asks Linux for run on a stack of Linux's, as its other calls into Linux do. Upstream PR [#222](https://github.com/AFK-surf/xnulinux/pull/222), adapted to 0018. |
 | 0057 | The same for work that XNU's calls queue on Linux's workqueues: disk requests, the NVRAM file, the sensors' refresh. |
+| 0058 | Faster matrix products in Metal. llama.cpp and MLX work on arrays of matrices in small loops that NVIDIA's driver runs at a quarter of the speed of the same code written out, so metal2vulkan now unrolls them, as far as the kernel stays small enough to compile. A 7B model reads its prompt about twice as fast as before; it writes at the same speed. |
+| 0059 | `GPU_CPUS` in `/etc/xnulinux.conf`: the Linux CPUs that run `xnudrmd` and its render servers, which do the drawing for every program in macOS. Kept on the two X925 cores XNU leaves free, a 120 Hz window animation went from about 50 to 110 frames a second under the `schedutil` governor, and from about 100 to 112 under `performance` with every host CPU busy. |
+| 0060 | NVIDIA's shader cache works: `xnudrmd` gets `/var/cache/xnudrmd` for it. Without a directory, each new program compiled its pipelines again, one of them for 1.5 s, and a new window's first animation stood still that long. Now it's about 0.25 s, except the first time a pipeline is used. |
+| 0061 | Java works. A signal handler gets the address of the fault (`si_addr`) and the syndrome, which both read 0 before. The JVM faults on purpose to stop its threads and knows those faults by their address, so Java programs, Gradle included, crashed within seconds. Reported upstream by danislav as [#201](https://github.com/AFK-surf/xnulinux/issues/201); my upstream PR is [#234](https://github.com/AFK-surf/xnulinux/pull/234). |
+| 0062 | Pinching with the fingers far apart works on the touchpad. Every finger went to macOS as an index finger, and macOS didn't take two of those more than about 44 mm apart for a pinch: zooming out moved the pointer instead, and so did a two-finger scroll with the fingers that wide. Each finger now gets a type of its own. |
+| 0063 | The touchpad has its true size in macOS. Distances between fingers looked 1.36 times as large, which made wide pinches fail more easily. The pointer and scrolling are about a quarter slower for it; the tracking speed in System Settings makes up for that. And of two fingers one above the other, the lower one is now the thumb: macOS dropped such a pinch when the lower finger moved less. |
+| 0064 | Palm rejection in the viewer lets wide pinches through, also those that start at the touchpad's edges. Two fingers landing within 100 ms and far apart are a pinch, no palm. |
+| 0065 | HDR photos show in Photos. The still of a live photo was all white: its shader uses two functions of the same name, Core Image has Metal rename the second, and the Metal driver passed it on under the old name, so the shader didn't compile. |
 
 ### The viewer (0052)
 

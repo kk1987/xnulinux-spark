@@ -63,7 +63,7 @@ It has two parts: my patches to xnulinux, and the Linux and macOS setup around t
 ### Not there yet
 
 - AirDrop. Only the macOS side has its groundwork.
-- Fast matrix products in Metal. That 7B model reads its prompt at about 60 tokens a second, half of what the CPU does; CUDA on Linux does about 3000. Very small models are fine.
+- Fast matrix products in Metal. They got two to four times faster after 2026.12.23, but are still far from what the GPU can do: that 7B model now reads its prompt at about 80 tokens a second on a 60 W charger, which holds the GPU at 40% of its clock. The CPU does about 120 and CUDA on Linux about 3000, both measured without that limit. Very small models are fine.
 - Metal buffers over 1 GiB, so a model with a single tensor larger than that may not load on the GPU.
 
 ### Likely never
@@ -84,7 +84,7 @@ It has two parts: my patches to xnulinux, and the Linux and macOS setup around t
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 57 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 65 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing configuration, the Trash, Docker and virtual machine services, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper, the xnulinux Toolbox menu bar app, the shared-folder mounts. |
 | [`third-party/sing-usbip/`](third-party/sing-usbip/) | 10 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
