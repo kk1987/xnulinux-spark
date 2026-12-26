@@ -84,7 +84,7 @@ It has two parts: my patches to xnulinux, and the Linux and macOS setup around t
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 65 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`patches/`](patches/README.md) | 69 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
 | [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing configuration, the Trash, Docker and virtual machine services, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper, the xnulinux Toolbox menu bar app, the shared-folder mounts. |
 | [`third-party/sing-usbip/`](third-party/sing-usbip/) | 10 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |

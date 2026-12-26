@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 26 Dec 2026 01:29:35 -0800
+Subject: [PATCH 68/69] fix(nfs): do not hang the mount when a file is reopened
+ at last close
+
+nfs_vnop_inactive waited for a busy open file with n_openlock held,
+while the thread that had it busy, in the OPEN of the same file, needed
+n_openlock to store the delegation. Every other open of that user then
+waited for the open owner, and state recovery for both threads, so the
+whole share hung until one git was killed.
+
+The NFS client is built from Apple's source, so patch it there: drop
+n_openlock and the in-use count before waiting, then start over.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SjnPNUooJ3vU16BQn
+---
+ docs/free-kc.md                               |  2 +-
+ ...-busy-open-file-with-n_openlock-held.patch | 98 +++++++++++++++++++
+ scripts/free-kc/lib.sh                        |  4 +-
+ 3 files changed, 102 insertions(+), 2 deletions(-)
+ create mode 100644 kexts/free/nfs/0001-inactive-does-not-wait-for-a-busy-open-file-with-n_openlock-held.patch
+
+diff --git a/docs/free-kc.md b/docs/free-kc.md
+index 0a83bf9..a209d3e 100644
+--- a/docs/free-kc.md
++++ b/docs/free-kc.md
+@@ -21,7 +21,7 @@ their install names change (otherwise their first page fails validation in every
+ | `com.apple.iokit.IOStorageFamily`, `HFSEncodings`, `hfs` | PureDarwin (Apple's open-source projects) | |
+ | `com.apple.iokit.IONetworkingFamily` | Apple open-source `IONetworkingFamily-188` (APSL-2.0) | |
+ | `com.apple.kext.triggers` | Apple open-source `autofs-322` (CDDL-1.0 / APSL-2.0) | |
+-| `com.apple.filesystems.nfs` | Apple open-source `NFS-343.100.5` (APSL-2.0 / BSD; NFSv2/v3/v4.0 client VFS) | |
++| `com.apple.filesystems.nfs` | Apple open-source `NFS-343.100.5` (APSL-2.0 / BSD; NFSv2/v3/v4.0 client VFS), with the patches in `kexts/free/nfs/` | |
+ 
+ Every kext compiled by `scripts/free-kc/kcc.py` (including the free corecrypto kext) is built from source as arm64e with
+ this kernel's compile flags except for the ISA target flags in `scripts/darwin-target-flags.txt`, and linked into the
+diff --git a/kexts/free/nfs/0001-inactive-does-not-wait-for-a-busy-open-file-with-n_openlock-held.patch b/kexts/free/nfs/0001-inactive-does-not-wait-for-a-busy-open-file-with-n_openlock-held.patch
+new file mode 100644
+index 0000000..d313ebe
+--- /dev/null
++++ b/kexts/free/nfs/0001-inactive-does-not-wait-for-a-busy-open-file-with-n_openlock-held.patch
+@@ -0,0 +1,98 @@
++From: xnulinux
++Subject: [PATCH] nfs: inactive does not wait for a busy open file with n_openlock held
++
++nfs_vnop_inactive walked the node's open files with n_openlock held and waited in nfs_open_file_set_busy for one that
++another thread had busy. If the vnode became active again meanwhile, that thread is in nfs_vnop_open: it keeps the open
++file and the open owner busy over the OPEN, and nfs4_open_rpc_internal then takes n_openlock to store the delegation. The
++two wait for each other, every other open of the same user waits for the open owner, and state recovery waits for the
++in-use count both hold, so the whole mount hangs until the thread in inactive is killed. It happens right after a state
++recovery, which holds back both threads and then lets them go together.
++---
++diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
++index 6f9471e..51fe020 100644
++--- a/kext/nfs4_vnops.c
+++++ b/kext/nfs4_vnops.c
++@@ -2497,6 +2497,36 @@ nfs_open_file_set_busy(struct nfs_open_file *nofp, thread_t thd)
++ 	return error;
++ }
++ 
+++/*
+++ * Mark an open file as busy if no other thread has it busy, without waiting:
+++ * EBUSY if one has.  For callers that hold n_openlock, which the thread that
+++ * has the open file busy may need before it can clear the flag.
+++ */
+++int
+++nfs_open_file_try_set_busy(struct nfs_open_file *nofp, thread_t thd)
+++{
+++	struct nfsmount *nmp;
+++	int error = 0;
+++
+++	nmp = nofp->nof_owner->noo_mount;
+++	if (nfs_mount_gone(nmp)) {
+++		return ENXIO;
+++	}
+++
+++	lck_mtx_lock(&nofp->nof_lock);
+++	if ((nofp->nof_flags & NFS_OPEN_FILE_BUSY) && (nofp->nof_busyowner != current_thread())) {
+++		error = nfs_sigintr(nmp, NULL, thd, 0);
+++		if (!error) {
+++			error = EBUSY;
+++		}
+++	} else {
+++		nfs_open_file_busy_ref(nofp);
+++	}
+++	lck_mtx_unlock(&nofp->nof_lock);
+++
+++	return error;
+++}
+++
++ /*
++  * Clear the busy flag on an open file and wake up anyone waiting
++  * to mark it busy.
++diff --git a/kext/nfs_node.c b/kext/nfs_node.c
++index 3675aa0..faf471d 100644
++--- a/kext/nfs_node.c
+++++ b/kext/nfs_node.c
++@@ -650,6 +650,7 @@ nfs_vnop_inactive(
++ 	struct componentname cn;
++ 	struct nfsmount *nmp;
++ 	mount_t mp;
+++	struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
++ 
++ 	if (vp == NULL) {
++ 		panic("nfs_vnop_inactive: vp == NULL");
++@@ -691,7 +692,21 @@ restart:
++ 	}
++ 
++ 	TAILQ_FOREACH(nofp, &np->n_opens, nof_link) {
++-		filebusyerror = nfs_open_file_set_busy(nofp, vfs_context_thread(ctx));
+++		filebusyerror = nfs_open_file_try_set_busy(nofp, vfs_context_thread(ctx));
+++		if (filebusyerror == EBUSY) {
+++			/*
+++			 * The vnode became active again and another thread is
+++			 * opening the file.  That thread may need n_openlock to
+++			 * finish (nfs4_open_rpc_internal() does), and state recovery
+++			 * needs the in-use count to drop, so wait with neither held.
+++			 */
+++			lck_mtx_unlock(&np->n_openlock);
+++			if (inuse) {
+++				nfs_mount_state_in_use_end(nmp, 0);
+++			}
+++			msleep(&np->n_opens, NULL, PZERO - 1, "nfs_inactive_busy", &ts);
+++			goto restart;
+++		}
++ 		if (filebusyerror) {
++ 			NP(np, "nfs_vnop_inactive: open file busy %d", filebusyerror);
++ 			continue;
++diff --git a/kext/nfs_client.h b/kext/nfs_client.h
++index 5ec7490..75462e4 100644
++--- a/kext/nfs_client.h
+++++ b/kext/nfs_client.h
++@@ -581,6 +581,7 @@ int     nfs_open_file_find(nfsnode_t, struct nfs_open_owner *, struct nfs_open_f
++ int     nfs_open_file_find_internal(nfsnode_t, struct nfs_open_owner *, struct nfs_open_file **, uint32_t, uint32_t, int);
++ void    nfs_open_file_destroy(struct nfs_open_file *);
++ int     nfs_open_file_set_busy(struct nfs_open_file *, thread_t);
+++int     nfs_open_file_try_set_busy(struct nfs_open_file *, thread_t);
++ void    nfs_open_file_clear_busy(struct nfs_open_file *);
++ void    nfs_open_file_add_open(struct nfs_open_file *, uint32_t, uint32_t, int);
++ void    nfs_open_file_remove_open_find(struct nfs_open_file *, uint32_t, uint32_t, uint8_t *, uint8_t *, int *);
+diff --git a/scripts/free-kc/lib.sh b/scripts/free-kc/lib.sh
+index 010e8db..85cfa51 100644
+--- a/scripts/free-kc/lib.sh
++++ b/scripts/free-kc/lib.sh
+@@ -8,7 +8,7 @@
+ #   kernel_framework   this kernel's Kernel.framework ($KF), what kcc.py --kext-view builds against: xnu installhdrs into
+ #                      objects of its own (k27h-*) when it is not there yet
+ #   nfs_kexts          com.apple.kext.triggers and com.apple.filesystems.nfs, compiled from Apple's open-source autofs and
+-#                      NFS, with their descriptions $O/specs/triggers.json and $O/specs/nfs.json
++#                      NFS (patched: kexts/free/nfs), with their descriptions $O/specs/triggers.json and $O/specs/nfs.json
+ # Nothing here changes the caller's shell options; a failed step fails as the caller's set -e has it.
+ FREE_KC_POC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+ DVM=${DVM:-$HOME/w/dvm}; W=${FREE_KC_WORK:-$HOME/w/free-kc}
+@@ -42,6 +42,8 @@ kernel_framework() {
+ nfs_kexts() {
+ 	fetch "$AUTOFS_URL" "$AUTOFS_REV" "$S/autofs" /triggers/ /headers/ /mig/
+ 	fetch "$NFS_URL" "$NFS_REV" "$S/nfs" /kext/
++	git -C "$S/nfs" checkout -q -f "$NFS_REV"	# without the patches of the last build
++	git -C "$S/nfs" apply "$FREE_KC_POC"/kexts/free/nfs/*.patch
+ 	kernel_framework
+ 	# com.apple.kext.triggers (autofs-322): what nfs depends on; its MIG client stubs from autofs_prot.defs, preprocessed
+ 	# with the kernel's own compiler

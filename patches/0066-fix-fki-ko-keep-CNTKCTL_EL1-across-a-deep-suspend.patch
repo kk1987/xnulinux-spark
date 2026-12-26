@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Fri, 25 Dec 2026 09:14:46 -0800
+Subject: [PATCH] fix(fki-ko): keep CNTKCTL_EL1 across a deep suspend
+
+XNU lets EL0 read CNTPCT_EL0 (CNTKCTL_EL1.EL0PCTEN) once on each of its
+CPUs, at its start. A deep suspend takes the secondary CPUs down, and
+Linux's arch_timer_starting_cpu() clears the bit when they come back up.
+A process that had been reading the counter, such as WeChat through its
+OpenSSL, then died of SIGILL after the host woke.
+
+Each parked CPU now saves the register before the sleep and writes it
+back, on the same CPU with interrupts off, before it returns to XNU.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7TVUBrVCqjLpc6cZqT
+---
+ fki-ko/fki_arm64.c    | 17 +++++++++++++++++
+ fki-ko/fki_common.c   |  2 ++
+ fki-ko/fki_internal.h |  3 +++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/fki-ko/fki_arm64.c b/fki-ko/fki_arm64.c
+index e72684f..5009ab3 100644
+--- a/fki-ko/fki_arm64.c
++++ b/fki-ko/fki_arm64.c
+@@ -934,6 +934,23 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
+ 	fki_run_on_stack(fki_alt_call_body, &c, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
+ }
+ 
++/*
++ * CNTKCTL_EL1 is what the foreign kernel sets on each of its CPUs at its start (XNU: EL0 may read CNTPCT_EL0, which
++ * Linux denies) and the world switch leaves alone. A deep suspend takes the secondary CPUs down, and
++ * arch_timer_starting_cpu() clears the bit when they come up: a process that had been reading the counter then died of
++ * SIGILL. The boot CPU keeps the register (arch_timer_cpu_pm_notify()), and so does every CPU in s2idle.
++ */
++unsigned long fki_arch_pm_save(void)
++{
++	return read_sysreg(cntkctl_el1);
++}
++
++void fki_arch_pm_restore(unsigned long saved)
++{
++	write_sysreg(saved, cntkctl_el1);
++	isb();
++}
++
+ static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
+ 
+ int fki_cpu_mpidr(int cpu, fki_u64 *mpidr)
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index aab959d..782e9c5 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -1131,6 +1131,7 @@ static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
+ static void fki_pm_park_body(void *p)
+ {
+ 	int cpu = raw_smp_processor_id();
++	unsigned long saved = fki_arch_pm_save();
+ 
+ 	(void)p;
+ 	local_irq_enable();
+@@ -1161,6 +1162,7 @@ static void fki_pm_park_body(void *p)
+ 	atomic_dec(&fki_pm_parked);
+ 	preempt_disable();
+ 	local_irq_disable();
++	fki_arch_pm_restore(saved);
+ }
+ 
+ void fki_pm_park_cpu(void)
+diff --git a/fki-ko/fki_internal.h b/fki-ko/fki_internal.h
+index 5a848b9..9f4d560 100644
+--- a/fki-ko/fki_internal.h
++++ b/fki-ko/fki_internal.h
+@@ -14,6 +14,9 @@ void fki_queue_work(struct workqueue_struct *wq, struct work_struct *work);
+ int fki_arch_init(void);
+ void fki_arch_exit(void);
+ void fki_arch_linux_runs(void (*fn)(void *), void *arg);
++/* This CPU's registers that the foreign kernel set once and Linux sets anew when the CPU comes back up. */
++unsigned long fki_arch_pm_save(void);
++void fki_arch_pm_restore(unsigned long saved);
+ void fki_fpsimd_forget(void);
+ 
+ /* The page of the foreign kernel's contiguous memory at pa, with a reference; NULL for any other address. */

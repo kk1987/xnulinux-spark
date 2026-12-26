@@ -1,0 +1,1031 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sat, 26 Dec 2026 01:29:35 -0800
+Subject: [PATCH 69/69] fix(xnu-video): return each H.264 and HEVC picture in
+ decode order
+
+VideoToolbox gives one picture per sample, in decode order. FFmpeg's
+decoder holds pictures back to emit them in display order, so a client
+that decodes synchronously waited 10 s for the first picture of a stream
+with B-frames. Finishing (dfin) also flushed the reference pictures,
+which broke every stream for a client that waits after each frame. IINA
+does both and hung on any video.
+
+Drive NVDEC through its own parser for these two codecs, and only reply
+to dfin. RASL pictures after a random access point are dropped, as their
+references are missing. VP9 and AV1 stay on FFmpeg.
+
+The build now needs the ffnvcodec headers. Decoding 4K as fast as it
+goes in the guest is slower than before: about 200 instead of 290 fps
+for H.264, 145 instead of 187 fps for HEVC.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SjnPNUooJ3vU16BQn
+---
+ tools/hosted/xnu-video/Makefile           |   4 +-
+ tools/hosted/xnu-video/decoder.cpp        | 267 +++++----------------
+ tools/hosted/xnu-video/nvdec.cpp          | 274 ++++++++++++++++++++++
+ tools/hosted/xnu-video/nvdec.h            |  29 +++
+ tools/hosted/xnu-video/test_xnu_video.cpp | 162 +++++++++++--
+ 5 files changed, 499 insertions(+), 237 deletions(-)
+ create mode 100644 tools/hosted/xnu-video/nvdec.cpp
+ create mode 100644 tools/hosted/xnu-video/nvdec.h
+
+diff --git a/tools/hosted/xnu-video/Makefile b/tools/hosted/xnu-video/Makefile
+index 246a422..3dd78e1 100644
+--- a/tools/hosted/xnu-video/Makefile
++++ b/tools/hosted/xnu-video/Makefile
+@@ -5,11 +5,11 @@ FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil)
+ FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavutil)
+ FFMT_LIBS     := $(shell pkg-config --libs libavformat libavcodec libavutil)
+ 
+-OBJS = video_engine.o decoder.o encoder.o
++OBJS = video_engine.o decoder.o nvdec.o encoder.o
+ 
+ all: xnu-videod
+ 
+-%.o: %.cpp video_host.h vtwire.h XnuVideoProto.h foreign_mem.h
++%.o: %.cpp video_host.h nvdec.h vtwire.h XnuVideoProto.h foreign_mem.h
+ 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c -o $@ $<
+ 
+ xnu-videod: xnu_videod.o $(OBJS)
+diff --git a/tools/hosted/xnu-video/decoder.cpp b/tools/hosted/xnu-video/decoder.cpp
+index f87dedc..a3f952a 100644
+--- a/tools/hosted/xnu-video/decoder.cpp
++++ b/tools/hosted/xnu-video/decoder.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-// FFmpeg CUDA NVDEC decoder + macOS 27.3 VideoToolbox paravirtualization decoder host.
++// macOS 27.3 VideoToolbox paravirtualization decoder host on NVDEC: nvdec.cpp for H.264 and HEVC, FFmpeg for VP9
++// and AV1.
+ #include "video_host.h"
+ #include "foreign_mem.h"
++#include "nvdec.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -9,7 +11,6 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+-#include <map>
+ #include <thread>
+ 
+ extern "C" {
+@@ -406,7 +407,6 @@ static enum AVPixelFormat pickCudaFormat(AVCodecContext *, const enum AVPixelFor
+ struct WorkItem {
+     enum Kind { Frame, Finish, Invalidate } kind = Frame;
+     int64_t token = 0;
+-    uint64_t seqId = 0;
+     uint64_t reqId = 0;
+     uint32_t flags = 0;
+     uint32_t msgType = 0;
+@@ -418,84 +418,7 @@ struct WorkItem {
+     std::vector<uint8_t> sample;
+ };
+ 
+-// Quick uncompressed header check: false only for standalone invisible VP9 frames (show_frame==0).
+-bool vp9PacketShowsFrame(const uint8_t *p, uint32_t n) {
+-    if (!p || !n) return true;
+-    auto checkOne = [](const uint8_t *d, uint32_t sz) -> bool {
+-        if (!d || !sz) return true;
+-        uint32_t bp = 0;
+-        auto bit = [&]() -> int {
+-            if ((bp >> 3) >= sz) return -1;
+-            int v = (d[bp >> 3] >> (7u - (bp & 7u))) & 1u;
+-            ++bp;
+-            return v;
+-        };
+-        if (bit() != 1 || bit() != 0) return true; // frame_marker != 2
+-        int pLo = bit(), pHi = bit();
+-        if (pLo < 0 || pHi < 0) return true;
+-        if ((pLo | (pHi << 1)) == 3) (void)bit();
+-        int showExisting = bit();
+-        if (showExisting < 0) return true;
+-        if (showExisting) return true;
+-        int ftype = bit(), showFrame = bit();
+-        if (ftype < 0 || showFrame < 0) return true;
+-        return showFrame != 0;
+-    };
+-    const uint8_t marker = p[n - 1];
+-    if ((marker & 0xe0u) == 0xc0u) {
+-        const uint32_t bps = ((marker >> 3) & 3u) + 1u;
+-        const uint32_t cnt = (marker & 7u) + 1u;
+-        const uint32_t idxSz = 2u + cnt * bps;
+-        if (n > idxSz && p[n - idxSz] == marker) {
+-            const uint8_t *idx = p + (n - idxSz + 1u);
+-            uint32_t off = 0;
+-            bool anyShown = false;
+-            for (uint32_t i = 0; i < cnt; ++i) {
+-                uint32_t sz = 0;
+-                for (uint32_t b = 0; b < bps; ++b) sz |= uint32_t(idx[i * bps + b]) << (8u * b);
+-                if (off + sz > n - idxSz) return true;
+-                if (checkOne(p + off, sz)) anyShown = true;
+-                off += sz;
+-            }
+-            return anyShown;
+-        }
+-    }
+-    return checkOne(p, n);
+-}
+-
+-// Quick OBU walk: false only for AV1 temporal units with frame OBUs that all have show_frame==0.
+-bool av1PacketShowsFrame(const uint8_t *p, uint32_t n) {
+-    if (!p || !n) return true;
+-    uint32_t at = 0;
+-    bool hasFrame = false, anyShown = false, reducedStill = false;
+-    while (at < n) {
+-        const uint8_t hdr = p[at++];
+-        if (hdr & 0x80u) return true;
+-        const uint32_t type = (hdr >> 3) & 0x0fu;
+-        const bool ext = (hdr & 0x04u) != 0;
+-        const bool hasSize = (hdr & 0x02u) != 0;
+-        if (ext) { if (at >= n) return true; ++at; }
+-        uint64_t sz = n - at;
+-        if (hasSize) {
+-            sz = 0; unsigned shift = 0; bool done = false;
+-            for (unsigned i = 0; i < 8 && at < n; ++i) {
+-                uint8_t b = p[at++];
+-                sz |= uint64_t(b & 0x7fu) << shift;
+-                if (!(b & 0x80u)) { done = true; break; }
+-                shift += 7;
+-            }
+-            if (!done || sz > n - at) return true;
+-        }
+-        if (type == 1u && sz > 0) reducedStill = (p[at] & 0x08u) != 0;
+-        else if (type == 3u || type == 6u) {
+-            hasFrame = true;
+-            if (reducedStill || (sz > 0 && ((p[at] & 0x80u) || (p[at] & 0x10u)))) anyShown = true;
+-        }
+-        at += uint32_t(sz);
+-    }
+-    return !hasFrame || anyShown;
+-}
+-
++// What the completion of a sample needs after its data is decoded.
+ struct PendingFrameMeta {
+     int64_t token = 0;
+     uint64_t reqId = 0;
+@@ -532,7 +455,6 @@ public:
+     FragmentAssembler frag;
+ 
+     std::deque<WorkItem> queue;
+-    uint64_t nextSeqId = 1;
+     uint64_t nextHostReq = 100;
+     bool firstPacketSent = false;
+ 
+@@ -545,9 +467,9 @@ public:
+     uint8_t replyUuid[16] = {};
+     ResolvedSurface replySurface;
+ 
+-    AVCodecContext *avctx = nullptr;
++    std::unique_ptr<NvdecDecoder> nvdec; // H.264, HEVC
++    AVCodecContext *avctx = nullptr;     // VP9, AV1
+     std::thread worker;
+-    std::map<uint64_t, PendingFrameMeta> inflight;
+ 
+     uint64_t framesIn = 0, framesOut = 0;
+ 
+@@ -613,11 +535,12 @@ public:
+     bool openDecoder(const DecFormat &fmt) {
+         const CodecCaps *caps = findDecoderCaps(fmt.codec);
+         if (!caps) return false;
++        if (fmt.codec == cc("avc1") || fmt.codec == cc("hvc1")) {
++            nvdec = createNvdecDecoder(engine->cudaCtx(), fmt.codec == cc("hvc1"), fmt.bitDepth, fmt.extradata);
++            return nvdec != nullptr;
++        }
+         const AVCodec *codec = avcodec_find_decoder_by_name(caps->ffDecoderName);
+-        if (!codec) codec = avcodec_find_decoder(
+-            fmt.codec == cc("avc1") ? AV_CODEC_ID_H264 :
+-            fmt.codec == cc("hvc1") ? AV_CODEC_ID_HEVC :
+-            fmt.codec == cc("vp09") ? AV_CODEC_ID_VP9 : AV_CODEC_ID_AV1);
++        if (!codec) codec = avcodec_find_decoder(fmt.codec == cc("vp09") ? AV_CODEC_ID_VP9 : AV_CODEC_ID_AV1);
+         if (!codec) return false;
+ 
+         avctx = avcodec_alloc_context3(codec);
+@@ -630,7 +553,6 @@ public:
+             avctx->hw_device_ctx = av_buffer_ref(engine->cudaCtx());
+         }
+ 
+-        // Supply MP4/QuickTime extradata for H.264 (avcC), HEVC (hvcC), and AV1 (av1C).
+         // VP9 carries headers in-band; do not pass vpcC as extradata.
+         if (fmt.codec != cc("vp09") && !fmt.extradata.empty()) {
+             avctx->extradata = static_cast<uint8_t *>(
+@@ -691,17 +613,41 @@ public:
+         return acked && !rErr;
+     }
+ 
+-    bool deliverDecodedFrame(AVFrame *hwOrSw, AVFrame *swScratch) {
+-        const uint64_t seqId = uint64_t(hwOrSw->pts);
+-        auto it = inflight.find(seqId);
+-        if (it == inflight.end()) {
+-            // Fallback: match oldest inflight if decoder didn't preserve pts
+-            if (inflight.empty()) return true;
+-            it = inflight.begin();
++    // Decodes one sample into `out`: 1 with its picture, 0 if it shows none, -1 on error. No codec holds a
++    // picture back here, so what the sample shows is out before the next sample goes in.
++    int decodeSample(const std::vector<uint8_t> &sample, AVPacket *pkt, AVFrame *hwFrame, AVFrame *out) {
++        if (nvdec) return nvdec->decode(sample.data(), sample.size(), out);
++
++        // If the first AV1 packet lacks a Sequence Header OBU and av1C carried configOBUs, prepend them.
++        const size_t prefix = firstPacketSent ? 0 : format.av1ConfigObus.size();
++        firstPacketSent = true;
++        av_packet_unref(pkt);
++        if (av_new_packet(pkt, int(prefix + sample.size())) < 0) return -1;
++        if (prefix) memcpy(pkt->data, format.av1ConfigObus.data(), prefix);
++        memcpy(pkt->data + prefix, sample.data(), sample.size());
++        const int sent = avcodec_send_packet(avctx, pkt);
++        av_packet_unref(pkt);
++        if (sent < 0) return -1;
++
++        int result = 0;
++        for (;;) {
++            const int r = avcodec_receive_frame(avctx, hwFrame);
++            if (r == AVERROR(EAGAIN)) return result;
++            if (r < 0) return -1;
++            av_frame_unref(out);
++            if (hwFrame->format == AV_PIX_FMT_CUDA) {
++                if (av_hwframe_transfer_data(out, hwFrame, 0) < 0) return -1;
++                out->color_range = hwFrame->color_range;
++                av_frame_unref(hwFrame);
++            } else {
++                av_frame_move_ref(out, hwFrame);
++            }
++            result = 1;
+         }
+-        PendingFrameMeta meta = std::move(it->second);
+-        inflight.erase(it);
++    }
+ 
++    // Completes a sample with the picture decodeSample returned for it.
++    bool deliver(PendingFrameMeta &meta, int decoded, const AVFrame *src) {
+         auto releaseTileSurf = [&]() {
+             if (meta.tileSurface.desc.handle_id) {
+                 engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
+@@ -709,21 +655,9 @@ public:
+             }
+         };
+ 
+-        if (meta.flags & 2u) {
+-            // DoNotOutputFrame
++        if (decoded <= 0 || (meta.flags & 2u)) { // 2: DoNotOutputFrame
+             releaseTileSurf();
+-            return emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
+-        }
+-
+-        AVFrame *src = hwOrSw;
+-        if (hwOrSw->format == AV_PIX_FMT_CUDA) {
+-            av_frame_unref(swScratch);
+-            if (av_hwframe_transfer_data(swScratch, hwOrSw, 0) < 0) {
+-                releaseTileSurf();
+-                return emitCompletion(meta, kMalfunction, false, meta.tile ? meta.tileCanvasUuid : nullptr);
+-            }
+-            swScratch->color_range = hwOrSw->color_range;
+-            src = swScratch;
++            return emitCompletion(meta, decoded < 0 ? kMalfunction : 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
+         }
+ 
+         // Update Dpba dynamically if actual decoded format/size/range differs from initial guess.
+@@ -786,30 +720,10 @@ public:
+                               hasSurf ? surfUuid : nullptr);
+     }
+ 
+-    void drainDecoder(AVFrame *hwFrame, AVFrame *swFrame) {
+-        for (;;) {
+-            int r = avcodec_receive_frame(avctx, hwFrame);
+-            if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+-            if (r < 0) break;
+-            deliverDecodedFrame(hwFrame, swFrame);
+-            av_frame_unref(hwFrame);
+-        }
+-    }
+-
+     void retireAllPendingOnCancel() {
+-        // Retire every in-flight & queued admitted frame with FrameDropped (inf = async | 2)
++        // Retire every queued admitted frame with FrameDropped (inf = async | 2)
+         // BEFORE replying to dinv so VTDecompressionSessionInvalidate's internal
+         // VTDecompressionSessionWaitForAsynchronousFrames never deadlocks.
+-        while (!inflight.empty()) {
+-            auto it = inflight.begin();
+-            PendingFrameMeta meta = std::move(it->second);
+-            inflight.erase(it);
+-            if (meta.tileSurface.desc.handle_id) {
+-                engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
+-                meta.tileSurface.desc.handle_id = 0;
+-            }
+-            emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr, true);
+-        }
+         std::deque<WorkItem> leftover;
+         {
+             std::lock_guard<std::mutex> lk(mu);
+@@ -838,7 +752,7 @@ public:
+     void workerLoop() {
+         AVPacket *pkt = av_packet_alloc();
+         AVFrame *hwFrame = av_frame_alloc();
+-        AVFrame *swFrame = av_frame_alloc();
++        AVFrame *frame = av_frame_alloc();
+ 
+         for (;;) {
+             WorkItem item;
+@@ -869,32 +783,13 @@ public:
+             }
+ 
+             if (item.kind == WorkItem::Finish) {
+-                if (avctx) {
+-                    avcodec_send_packet(avctx, nullptr);
+-                    drainDecoder(hwFrame, swFrame);
+-                    avcodec_flush_buffers(avctx);
+-                }
+-                // Retire any remaining inflight tokens that produced no output (e.g., invisible VP9/AV1 or RASL).
+-                while (!inflight.empty()) {
+-                    auto it = inflight.begin();
+-                    PendingFrameMeta meta = std::move(it->second);
+-                    inflight.erase(it);
+-                    if (meta.tileSurface.desc.handle_id) {
+-                        engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
+-                        meta.tileSurface.desc.handle_id = 0;
+-                    }
+-                    emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
+-                }
++                // Every sample before this one has completed. The decoder keeps its reference pictures: a client
++                // may wait after each frame and go on with one that depends on them.
+                 sendStatus(item.msgType, item.reqId, 0);
+                 continue;
+             }
+ 
+             // WorkItem::Frame
+-            const bool expectShown =
+-                (format.codec == cc("vp09")) ? vp9PacketShowsFrame(item.sample.data(), uint32_t(item.sample.size())) :
+-                (format.codec == cc("av01")) ? av1PacketShowsFrame(item.sample.data(), uint32_t(item.sample.size())) :
+-                true;
+-
+             PendingFrameMeta meta;
+             meta.token = item.token;
+             meta.reqId = item.reqId;
+@@ -904,65 +799,10 @@ public:
+             meta.placement = item.placement;
+             memcpy(meta.tileCanvasUuid, item.tileCanvasUuid, 16);
+             meta.tileSurface = std::move(item.tileSurface);
+-            inflight[item.seqId] = std::move(meta);
+-
+-            // For AV1, if first packet lacks a Sequence Header OBU and av1C carried configOBUs, prepend them.
+-            std::vector<uint8_t> prefixed;
+-            const uint8_t *payload = item.sample.data();
+-            size_t payloadLen = item.sample.size();
+-            if (format.codec == cc("av01") && !firstPacketSent && !format.av1ConfigObus.empty()) {
+-                prefixed.reserve(format.av1ConfigObus.size() + payloadLen);
+-                prefixed.insert(prefixed.end(), format.av1ConfigObus.begin(), format.av1ConfigObus.end());
+-                prefixed.insert(prefixed.end(), payload, payload + payloadLen);
+-                payload = prefixed.data();
+-                payloadLen = prefixed.size();
+-            }
+-            firstPacketSent = true;
+-
+-            av_packet_unref(pkt);
+-            if (av_new_packet(pkt, int(payloadLen)) == 0) {
+-                memcpy(pkt->data, payload, payloadLen);
+-                pkt->pts = int64_t(item.seqId);
+-                pkt->dts = int64_t(item.seqId);
+-                int sret = avcodec_send_packet(avctx, pkt);
+-                av_packet_unref(pkt);
+-                if (sret < 0) {
+-                    auto it = inflight.find(item.seqId);
+-                    if (it != inflight.end()) {
+-                        PendingFrameMeta failed = std::move(it->second);
+-                        inflight.erase(it);
+-                        if (failed.tileSurface.desc.handle_id) {
+-                            engine->callbacks().releaseSurface(client_id, failed.tileSurface.desc.handle_id);
+-                            failed.tileSurface.desc.handle_id = 0;
+-                        }
+-                        emitCompletion(failed, kMalfunction, false, failed.tile ? failed.tileCanvasUuid : nullptr);
+-                    }
+-                    continue;
+-                }
+-                drainDecoder(hwFrame, swFrame);
+-                // Standalone invisible VP9/AV1 reference frame: never emits an AVFrame, so retire now.
+-                if (!expectShown) {
+-                    auto it = inflight.find(item.seqId);
+-                    if (it != inflight.end()) {
+-                        PendingFrameMeta inv = std::move(it->second);
+-                        inflight.erase(it);
+-                        if (inv.tileSurface.desc.handle_id) {
+-                            engine->callbacks().releaseSurface(client_id, inv.tileSurface.desc.handle_id);
+-                            inv.tileSurface.desc.handle_id = 0;
+-                        }
+-                        emitCompletion(inv, 0, false, inv.tile ? inv.tileCanvasUuid : nullptr);
+-                    }
+-                }
+-            }
++            deliver(meta, decodeSample(item.sample, pkt, hwFrame, frame), frame);
+         }
+ 
+         // Cleanup any remaining surfaces on stop
+-        for (auto &kv : inflight) {
+-            if (kv.second.tileSurface.desc.handle_id) {
+-                engine->callbacks().releaseSurface(client_id, kv.second.tileSurface.desc.handle_id);
+-            }
+-        }
+-        inflight.clear();
+         {
+             std::lock_guard<std::mutex> lk(mu);
+             for (auto &w : queue) {
+@@ -977,9 +817,10 @@ public:
+             }
+         }
+ 
+-        av_frame_free(&swFrame);
++        av_frame_free(&frame);
+         av_frame_free(&hwFrame);
+         av_packet_free(&pkt);
++        nvdec.reset();
+         if (avctx) avcodec_free_context(&avctx);
+         if (engine->verbose()) {
+             const CodecCaps *c = findDecoderCaps(selectedCodec);
+@@ -1002,6 +843,7 @@ public:
+             started = false;
+             frag.reset();
+         }
++        nvdec.reset();
+         if (avctx) avcodec_free_context(&avctx);
+     }
+ };
+@@ -1228,7 +1070,6 @@ int handleDecodeMessage(const std::shared_ptr<DecodeSession> &s, const Header &h
+                 if (item.tileSurface.desc.handle_id) cb.releaseSurface(s->client_id, item.tileSurface.desc.handle_id);
+                 return kBadState;
+             }
+-            item.seqId = s->nextSeqId++;
+             s->framesIn++;
+             // For async frames, immediately acknowledge admission so VT can pipeline B-frames.
+             if (!item.synchronous) {
+diff --git a/tools/hosted/xnu-video/nvdec.cpp b/tools/hosted/xnu-video/nvdec.cpp
+new file mode 100644
+index 0000000..b08e7a7
+--- /dev/null
++++ b/tools/hosted/xnu-video/nvdec.cpp
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "nvdec.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++
++#include <ffnvcodec/dynlink_loader.h>
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavcodec/bsf.h>
++#include <libavutil/frame.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_cuda.h>
++}
++
++namespace xnuvideo {
++namespace {
++
++// The driver's entry points, loaded once and kept for the life of the process.
++struct Driver {
++    CudaFunctions *cuda = nullptr;
++    CuvidFunctions *cuvid = nullptr;
++    Driver() {
++        if (cuda_load_functions(&cuda, nullptr) < 0) cuda = nullptr;
++        if (cuvid_load_functions(&cuvid, nullptr) < 0) cuvid = nullptr;
++    }
++    bool ok() const { return cuda && cuvid && cuvid->cuvidGetDecoderCaps; }
++};
++
++const Driver &driver() {
++    static const Driver d;
++    return d;
++}
++
++class CurrentContext {
++public:
++    explicit CurrentContext(CUcontext ctx) : pushed_(driver().cuda->cuCtxPushCurrent(ctx) == CUDA_SUCCESS) {}
++    ~CurrentContext() {
++        CUcontext old;
++        if (pushed_) driver().cuda->cuCtxPopCurrent(&old);
++    }
++    CurrentContext(const CurrentContext &) = delete;
++    CurrentContext &operator=(const CurrentContext &) = delete;
++    explicit operator bool() const { return pushed_; }
++
++private:
++    bool pushed_;
++};
++
++class Decoder final : public NvdecDecoder {
++public:
++    ~Decoder() override {
++        {
++            CurrentContext current(ctx_);
++            if (parser_) driver().cuvid->cuvidDestroyVideoParser(parser_);
++            if (decoder_) driver().cuvid->cuvidDestroyDecoder(decoder_);
++        }
++        av_packet_free(&packet_);
++        av_bsf_free(&bsf_);
++        av_buffer_unref(&device_);
++    }
++
++    bool init(AVBufferRef *cudaDevice, bool hevc, uint32_t bitDepth, const std::vector<uint8_t> &config) {
++        if (!cudaDevice || !driver().ok()) return false;
++        device_ = av_buffer_ref(cudaDevice);
++        packet_ = av_packet_alloc();
++        if (!device_ || !packet_) return false;
++        auto *hw = reinterpret_cast<AVHWDeviceContext *>(device_->data);
++        ctx_ = static_cast<AVCUDADeviceContext *>(hw->hwctx)->cuda_ctx;
++        codec_ = hevc ? cudaVideoCodec_HEVC : cudaVideoCodec_H264;
++        if (hevc && config.size() > 21) nalLengthSize_ = (config[21] & 3u) + 1;
++
++        CurrentContext current(ctx_);
++        if (!current) return false;
++        CUVIDDECODECAPS caps = {};
++        caps.eCodecType = codec_;
++        caps.eChromaFormat = cudaVideoChromaFormat_420;
++        caps.nBitDepthMinus8 = bitDepth - 8;
++        if (driver().cuvid->cuvidGetDecoderCaps(&caps) != CUDA_SUCCESS || !caps.bIsSupported) return false;
++
++        // The parser wants start codes, and the parameter sets that MP4 keeps in the config box.
++        const AVBitStreamFilter *filter = av_bsf_get_by_name(hevc ? "hevc_mp4toannexb" : "h264_mp4toannexb");
++        if (!filter || av_bsf_alloc(filter, &bsf_) < 0) return false;
++        bsf_->par_in->codec_type = AVMEDIA_TYPE_VIDEO;
++        bsf_->par_in->codec_id = hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
++        bsf_->par_in->extradata = static_cast<uint8_t *>(av_mallocz(config.size() + AV_INPUT_BUFFER_PADDING_SIZE));
++        if (!bsf_->par_in->extradata) return false;
++        memcpy(bsf_->par_in->extradata, config.data(), config.size());
++        bsf_->par_in->extradata_size = int(config.size());
++        if (av_bsf_init(bsf_) < 0) return false;
++
++        CUVIDPARSERPARAMS params = {};
++        params.CodecType = codec_;
++        params.ulMaxNumDecodeSurfaces = 1; // onSequence returns the real number
++        params.pUserData = this;
++        params.pfnSequenceCallback = [](void *self, CUVIDEOFORMAT *format) {
++            return static_cast<Decoder *>(self)->onSequence(*format);
++        };
++        params.pfnDecodePicture = [](void *self, CUVIDPICPARAMS *picture) {
++            return static_cast<Decoder *>(self)->onPicture(*picture);
++        };
++        // No pfnDisplayPicture: that one reports pictures in display order.
++        if (driver().cuvid->cuvidCreateVideoParser(&parser_, &params) != CUDA_SUCCESS) return false;
++        const AVCodecParameters *par = bsf_->par_out;
++        return !par->extradata_size || parse(par->extradata, size_t(par->extradata_size), 0);
++    }
++
++    int decode(const uint8_t *sample, size_t len, AVFrame *out) override {
++        if (codec_ == cudaVideoCodec_HEVC && isUndecodableLeading(sample, len)) return 0;
++        CurrentContext current(ctx_);
++        if (!current) return -1;
++        av_packet_unref(packet_);
++        if (av_new_packet(packet_, int(len)) < 0) return -1;
++        memcpy(packet_->data, sample, len);
++        if (av_bsf_send_packet(bsf_, packet_) < 0) return -1;
++        failed_ = false;
++        decoded_ = false;
++        for (;;) {
++            const int r = av_bsf_receive_packet(bsf_, packet_);
++            if (r == AVERROR(EAGAIN)) break;
++            if (r < 0) return -1;
++            // One sample is one picture, so the parser need not wait for the next one to see its end.
++            const bool ok = parse(packet_->data, size_t(packet_->size), CUVID_PKT_ENDOFPICTURE);
++            av_packet_unref(packet_);
++            if (!ok) return -1;
++        }
++        if (failed_) return -1;
++        if (!decoded_) return 0;
++        return copyPicture(out) ? 1 : -1;
++    }
++
++private:
++    AVBufferRef *device_ = nullptr;
++    CUcontext ctx_ = nullptr;
++    cudaVideoCodec codec_ = cudaVideoCodec_H264;
++    AVBSFContext *bsf_ = nullptr;
++    AVPacket *packet_ = nullptr;
++    CUvideoparser parser_ = nullptr;
++    CUvideodecoder decoder_ = nullptr;
++    CUVIDEOFORMAT format_ = {};
++    CUVIDPICPARAMS picture_ = {}; // the last one decoded; a sample of two fields decodes twice into one surface
++    bool decoded_ = false;
++    bool failed_ = false;
++    size_t nalLengthSize_ = 4;
++    bool sequenceStart_ = true;  // the next HEVC picture is the first one, or follows an end of sequence
++    bool dropLeading_ = false;   // the last random access picture started a sequence
++
++    // An HEVC sequence can start at a picture whose RASL pictures, which follow it, refer to ones before it.
++    // The standard has a decoder drop those; NVDEC would decode them against whatever its buffers hold.
++    bool isUndecodableLeading(const uint8_t *sample, size_t len) {
++        bool seenPicture = false, drop = false;
++        for (size_t at = 0; len - at > nalLengthSize_;) {
++            size_t nal = 0;
++            for (size_t i = 0; i < nalLengthSize_; ++i) nal = (nal << 8) | sample[at++];
++            if (!nal || nal > len - at) break;
++            const unsigned type = (sample[at] >> 1) & 0x3fu;
++            if (type < 32 && !seenPicture) {
++                seenPicture = true;
++                if (type >= 16 && type <= 23) dropLeading_ = sequenceStart_ || type <= 18; // IRAP; 16-18: BLA
++                drop = dropLeading_ && (type == 8 || type == 9);                           // RASL_N, RASL_R
++                sequenceStart_ = false;
++            } else if (type == 36 || type == 37) { // end of sequence, end of bitstream
++                sequenceStart_ = true;
++            }
++            at += nal;
++        }
++        return drop;
++    }
++
++    bool parse(const uint8_t *data, size_t len, unsigned long flags) {
++        CUVIDSOURCEDATAPACKET packet = {};
++        packet.payload = data;
++        packet.payload_size = len;
++        packet.flags = flags;
++        return driver().cuvid->cuvidParseVideoData(parser_, &packet) == CUDA_SUCCESS;
++    }
++
++    // Called for the first parameter sets and for new ones. Returns the size of the parser's picture buffer.
++    int onSequence(const CUVIDEOFORMAT &f) {
++        const int surfaces = std::max<int>(f.min_num_decode_surfaces, 2);
++        const bool same = decoder_ && f.coded_width == format_.coded_width && f.coded_height == format_.coded_height &&
++                          f.bit_depth_luma_minus8 == format_.bit_depth_luma_minus8 &&
++                          f.min_num_decode_surfaces <= format_.min_num_decode_surfaces;
++        const auto keep = std::max(f.min_num_decode_surfaces, same ? format_.min_num_decode_surfaces : f.min_num_decode_surfaces);
++        format_ = f;
++        format_.min_num_decode_surfaces = keep;
++        if (same) return surfaces;
++
++        if (decoder_) driver().cuvid->cuvidDestroyDecoder(decoder_);
++        decoder_ = nullptr;
++        if (f.chroma_format != cudaVideoChromaFormat_420) { failed_ = true; return 0; }
++        CUVIDDECODECREATEINFO info = {};
++        info.CodecType = codec_;
++        info.ChromaFormat = f.chroma_format;
++        info.OutputFormat = f.bit_depth_luma_minus8 ? cudaVideoSurfaceFormat_P016 : cudaVideoSurfaceFormat_NV12;
++        info.bitDepthMinus8 = f.bit_depth_luma_minus8;
++        info.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
++        info.ulCreationFlags = cudaVideoCreate_PreferCUVID;
++        info.ulWidth = info.ulMaxWidth = info.ulTargetWidth = f.coded_width;
++        info.ulHeight = info.ulMaxHeight = info.ulTargetHeight = f.coded_height;
++        info.ulNumDecodeSurfaces = surfaces;
++        info.ulNumOutputSurfaces = 1;
++        if (driver().cuvid->cuvidCreateDecoder(&decoder_, &info) != CUDA_SUCCESS) {
++            fprintf(stderr, "xnu-video: NVDEC refused %ux%u, %u bit\n",
++                    f.coded_width, f.coded_height, f.bit_depth_luma_minus8 + 8u);
++            decoder_ = nullptr;
++            failed_ = true;
++            return 0;
++        }
++        return surfaces;
++    }
++
++    int onPicture(CUVIDPICPARAMS &picture) {
++        if (!decoder_ || driver().cuvid->cuvidDecodePicture(decoder_, &picture) != CUDA_SUCCESS) {
++            failed_ = true;
++            return 0;
++        }
++        picture_ = picture;
++        decoded_ = true;
++        return 1;
++    }
++
++    // Waits for the picture and copies the visible part to `out`.
++    bool copyPicture(AVFrame *out) {
++        const uint32_t left = uint32_t(format_.display_area.left) & ~1u, top = uint32_t(format_.display_area.top) & ~1u;
++        const uint32_t width = uint32_t(format_.display_area.right) - left;
++        const uint32_t height = uint32_t(format_.display_area.bottom) - top;
++        const uint32_t bytes = format_.bit_depth_luma_minus8 ? 2 : 1;
++        av_frame_unref(out);
++        out->format = bytes == 2 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
++        out->width = int(width);
++        out->height = int(height);
++        out->color_range = format_.video_signal_description.video_full_range_flag ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++        if (av_frame_get_buffer(out, 0) < 0) return false;
++
++        CUVIDPROCPARAMS proc = {};
++        proc.progressive_frame = !picture_.field_pic_flag;
++        proc.top_field_first = 1;
++        CUdeviceptr surface = 0;
++        unsigned int pitch = 0;
++        if (driver().cuvid->cuvidMapVideoFrame(decoder_, picture_.CurrPicIdx, &surface, &pitch, &proc) != CUDA_SUCCESS)
++            return false;
++        auto copyPlane = [&](int plane, uint64_t firstRow, uint32_t rows) {
++            CUDA_MEMCPY2D copy = {};
++            copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++            copy.srcDevice = surface + firstRow * pitch;
++            copy.srcPitch = pitch;
++            copy.srcXInBytes = size_t(left) * bytes;
++            copy.dstMemoryType = CU_MEMORYTYPE_HOST;
++            copy.dstHost = out->data[plane];
++            copy.dstPitch = size_t(out->linesize[plane]);
++            copy.WidthInBytes = size_t(plane ? (width + 1) & ~1u : width) * bytes;
++            copy.Height = rows;
++            return driver().cuda->cuMemcpy2D(&copy) == CUDA_SUCCESS;
++        };
++        const uint64_t chroma = (uint64_t(format_.coded_height) + 1) & ~1ull; // rows of luma before the chroma plane
++        const bool ok = copyPlane(0, top, height) && copyPlane(1, chroma + top / 2, (height + 1) / 2);
++        driver().cuvid->cuvidUnmapVideoFrame(decoder_, surface);
++        return ok;
++    }
++};
++
++} // namespace
++
++std::unique_ptr<NvdecDecoder> createNvdecDecoder(AVBufferRef *cudaDevice, bool hevc, uint32_t bitDepth,
++                                                 const std::vector<uint8_t> &config) {
++    auto decoder = std::make_unique<Decoder>();
++    if (!decoder->init(cudaDevice, hevc, bitDepth, config)) return nullptr;
++    return decoder;
++}
++
++} // namespace xnuvideo
+diff --git a/tools/hosted/xnu-video/nvdec.h b/tools/hosted/xnu-video/nvdec.h
+new file mode 100644
+index 0000000..610e735
+--- /dev/null
++++ b/tools/hosted/xnu-video/nvdec.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// NVDEC decoder for H.264 and HEVC that returns each picture as soon as its sample is decoded.
++//
++// VideoToolbox hands pictures out in decode order, one per sample, and a synchronous client waits for each
++// one before it sends the next sample. FFmpeg's decoders reorder: they hold the first pictures of a stream
++// with B-frames until later samples arrive, which never do. So this drives NVIDIA's parser and decoder itself.
++#pragma once
++#include <stdint.h>
++#include <memory>
++#include <vector>
++
++struct AVBufferRef;
++struct AVFrame;
++
++namespace xnuvideo {
++
++class NvdecDecoder {
++public:
++    virtual ~NvdecDecoder() = default;
++    // Decodes one length-prefixed sample. Returns 1 with the picture in `out` (NV12 or P010, cropped),
++    // 0 if the sample has none (an HEVC picture that depends on frames before the first one), or -1.
++    virtual int decode(const uint8_t *sample, size_t len, AVFrame *out) = 0;
++};
++
++// `config` is the avcC or hvcC box. Returns null if the GPU cannot decode the stream.
++std::unique_ptr<NvdecDecoder> createNvdecDecoder(AVBufferRef *cudaDevice, bool hevc, uint32_t bitDepth,
++                                                 const std::vector<uint8_t> &config);
++
++} // namespace xnuvideo
+diff --git a/tools/hosted/xnu-video/test_xnu_video.cpp b/tools/hosted/xnu-video/test_xnu_video.cpp
+index 538dcd4..b12c5f3 100644
+--- a/tools/hosted/xnu-video/test_xnu_video.cpp
++++ b/tools/hosted/xnu-video/test_xnu_video.cpp
+@@ -159,10 +159,17 @@ static std::vector<uint8_t> buildSbuf(const uint8_t *sample, uint32_t len) {
+     return out;
+ }
+ 
++static void openClip(AVFormatContext **fmt, const char *path) {
++    AVDictionary *options = nullptr;
++    av_dict_set(&options, "ignore_editlist", "1", 0); // every packet counts, also those a player would skip
++    assert(avformat_open_input(fmt, path, nullptr, &options) == 0);
++    av_dict_free(&options);
++}
++
+ static void extractMp4(const char *path, uint32_t &w, uint32_t &h,
+                        std::vector<uint8_t> &extradata, std::vector<std::vector<uint8_t>> &packets) {
+     AVFormatContext *fmt = nullptr;
+-    assert(avformat_open_input(&fmt, path, nullptr, nullptr) == 0);
++    openClip(&fmt, path);
+     assert(avformat_find_stream_info(fmt, nullptr) >= 0);
+     int vidx = -1;
+     for (unsigned i = 0; i < fmt->nb_streams; ++i)
+@@ -183,9 +190,88 @@ static void extractMp4(const char *path, uint32_t &w, uint32_t &h,
+     avformat_close_input(&fmt);
+ }
+ 
++static uint64_t hashRows(uint64_t hash, const uint8_t *p, uint64_t stride, uint32_t rows, uint64_t rowBytes) {
++    for (uint32_t y = 0; y < rows; ++y)
++        for (uint64_t x = 0; x < rowBytes; ++x) hash = (hash ^ p[y * stride + x]) * 1099511628211ULL;
++    return hash;
++}
++
++// Hashes what a software decoder makes of each packet, as NV12 or P010, indexed by packet.
++static std::map<size_t, uint64_t> referenceHashes(const char *path, bool tenBit) {
++    std::map<size_t, uint64_t> hashes;
++    AVFormatContext *fmt = nullptr;
++    openClip(&fmt, path);
++    assert(avformat_find_stream_info(fmt, nullptr) >= 0);
++    const int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++    assert(vidx >= 0);
++    const AVCodecParameters *par = fmt->streams[vidx]->codecpar;
++    const AVCodec *codec = par->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d")
++                                                            : avcodec_find_decoder(par->codec_id);
++    assert(codec);
++    AVCodecContext *ctx = avcodec_alloc_context3(codec);
++    assert(avcodec_parameters_to_context(ctx, par) >= 0 && avcodec_open2(ctx, codec, nullptr) >= 0);
++    AVPacket *pkt = av_packet_alloc();
++    AVFrame *f = av_frame_alloc();
++    auto drain = [&] {
++        while (avcodec_receive_frame(ctx, f) >= 0) {
++            assert(f->format == (tenBit ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P));
++            const uint32_t w = uint32_t(f->width), h = uint32_t(f->height);
++            const size_t bpp = tenBit ? 2 : 1;
++            std::vector<uint8_t> row(w * bpp);
++            uint64_t hash = 14695981039346656037ULL;
++            auto sample = [&](int plane, uint32_t x, uint32_t y, uint8_t *out) {
++                const uint8_t *in = f->data[plane] + size_t(y) * f->linesize[plane] + x * bpp;
++                if (!tenBit) { *out = *in; return; }
++                const uint16_t v = uint16_t((in[0] | (in[1] << 8)) << 6);
++                out[0] = uint8_t(v); out[1] = uint8_t(v >> 8);
++            };
++            for (uint32_t y = 0; y < h; ++y) {
++                for (uint32_t x = 0; x < w; ++x) sample(0, x, y, &row[x * bpp]);
++                hash = hashRows(hash, row.data(), 0, 1, row.size());
++            }
++            for (uint32_t y = 0; y < h / 2; ++y) {
++                for (uint32_t x = 0; x < w / 2; ++x) {
++                    sample(1, x, y, &row[2 * x * bpp]);
++                    sample(2, x, y, &row[(2 * x + 1) * bpp]);
++                }
++                hash = hashRows(hash, row.data(), 0, 1, row.size());
++            }
++            hashes[size_t(f->pts)] = hash;
++            av_frame_unref(f);
++        }
++    };
++    size_t index = 0;
++    while (av_read_frame(fmt, pkt) >= 0) {
++        if (pkt->stream_index == vidx) {
++            pkt->pts = pkt->dts = int64_t(index++);
++            assert(avcodec_send_packet(ctx, pkt) >= 0);
++            drain();
++        }
++        av_packet_unref(pkt);
++    }
++    avcodec_send_packet(ctx, nullptr);
++    drain();
++    av_frame_free(&f);
++    av_packet_free(&pkt);
++    avcodec_free_context(&ctx);
++    avformat_close_input(&fmt);
++    return hashes;
++}
++
++// How a VideoToolbox client drives its session.
++enum class Drive {
++    Async,        // queue every frame, then wait once (browsers, AVFoundation)
++    Sync,         // each frame is out before the next one goes in
++    SyncAndWait,  // and VTDecompressionSessionWaitForAsynchronousFrames after each one (FFmpeg: mpv, IINA)
++};
++
+ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4Path,
+                             uint32_t codec, uint32_t cfgAtom, uint32_t expectPixFmt,
+-                            const std::vector<uint8_t> *overrideCfg = nullptr, bool testFrag = false) {
++                            const std::vector<uint8_t> *overrideCfg = nullptr, bool testFrag = false,
++                            Drive drive = Drive::Async) {
++    const bool tenBit = expectPixFmt == cc("x420") || expectPixFmt == cc("xf20");
++    const std::map<size_t, uint64_t> reference = referenceHashes(mp4Path, tenBit);
++    const uint32_t dfl = drive == Drive::Async ? 1u : 0u;
+     uint32_t w = 0, h = 0;
+     std::vector<uint8_t> extra;
+     std::vector<std::vector<uint8_t>> pkts;
+@@ -246,9 +332,9 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+         assert(param(rep.data(), uint32_t(rep.size()), cc(",val"), v) && pv.parse(v.value, v.size) && pv.asBool(pv.topObject, hw) && hw);
+     }
+ 
+-    // Submit all packets async
+     std::vector<std::unique_ptr<FakeSurface>> surfs;
+-    std::atomic<int> emitted{0};
++    size_t emitted = 0, completed = 0;
++    int64_t lastToken = 999;
+     auto handleHostReq = [&](const Header &oh, const std::vector<uint8_t> &om) {
+         if (oh.type == cc("Dbuf")) {
+             auto fs = std::make_unique<FakeSurface>();
+@@ -268,7 +354,24 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+             assert(paramS32(om.data(), uint32_t(om.size()), cc(",err"), err) && err == 0);
+             assert(paramS32(om.data(), uint32_t(om.size()), cc(",inf"), infs));
+             inf = uint32_t(infs);
+-            if (!(inf & 2)) ++emitted;
++            // Every sample completes once, in decode order.
++            int64_t token = 0;
++            assert(paramS64(om.data(), uint32_t(om.size()), cc(",frm"), token));
++            assert(token == lastToken + 1 && "frames must come out in decode order");
++            lastToken = token;
++            ++completed;
++            const auto want = reference.find(size_t(token - 1000));
++            assert((want != reference.end()) == !(inf & 2));
++            if (!(inf & 2)) {
++                ++emitted;
++                const FakeSurface &fs = *surfs.back();
++                const auto &pl = fs.rs.desc.plane;
++                const uint64_t rowBytes = w * (tenBit ? 2 : 1);
++                uint64_t hash = 14695981039346656037ULL;
++                hash = hashRows(hash, fs.backing.data(), pl[0].stride, h, rowBytes);
++                hash = hashRows(hash, fs.backing.data() + pl[1].offset, pl[1].stride, h / 2, rowBytes);
++                assert(hash == want->second && "decoded picture differs from the software decoder's");
++            }
+             uint8_t rb[128]; Writer rw(rb, sizeof rb);
+             rw.header(cc("Demt"), FlagGuestReply, uuid, oh.request);
+             rw.s32(cc(",err"), 0);
+@@ -276,6 +379,14 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+         }
+     };
+ 
++    auto finish = [&] {
++        uint8_t b[128]; Writer wr(b, sizeof b);
++        wr.header(cc("dfin"), FlagRequest, uuid, gh.reqSeq++);
++        assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), {}) == 0);
++        auto rep = gh.waitForType(cc("dfin"), handleHostReq);
++        int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
++    };
++
+     for (size_t i = 0; i < pkts.size(); ++i) {
+         auto sbuf = buildSbuf(pkts[i].data(), uint32_t(pkts[i].size()));
+         if (testFrag && i == 0 && sbuf.size() > 64) {
+@@ -285,7 +396,7 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+             Writer w1(c1.data(), uint32_t(c1.size()));
+             w1.header(cc("dfrm"), FlagFragment, uuid, 0);
+             w1.s64(cc(",frm"), int64_t(1000 + i));
+-            w1.u32(cc(",dfl"), 1);
++            w1.u32(cc(",dfl"), dfl);
+             w1.raw(cc(",sbf"), cc("=sbf"), sbuf.data(), half);
+             assert(gh.engine->onGuestMessage(gh.clientId, c1.data(), w1.size(), {}) == 0);
+ 
+@@ -298,24 +409,20 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+             Writer wr(b.data(), uint32_t(b.size()));
+             wr.header(cc("dfrm"), FlagRequest, uuid, gh.reqSeq++);
+             wr.s64(cc(",frm"), int64_t(1000 + i));
+-            wr.u32(cc(",dfl"), 1);
++            wr.u32(cc(",dfl"), dfl);
+             wr.raw(cc(",sbf"), cc("=sbf"), sbuf.data(), uint32_t(sbuf.size()));
+             assert(gh.engine->onGuestMessage(gh.clientId, b.data(), wr.size(), {}) == 0);
+         }
+         auto rep = gh.waitForType(cc("dfrm"), handleHostReq);
+         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
++        if (drive != Drive::Async) assert(completed == i + 1);
++        if (drive == Drive::SyncAndWait) finish();
+     }
+ 
+-    // dfin
+-    {
+-        uint8_t b[128]; Writer wr(b, sizeof b);
+-        wr.header(cc("dfin"), FlagRequest, uuid, gh.reqSeq++);
+-        assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), {}) == 0);
+-        auto rep = gh.waitForType(cc("dfin"), handleHostReq);
+-        int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
+-    }
++    finish();
+ 
+-    assert(emitted == int(pkts.size()));
++    assert(completed == pkts.size());
++    assert(emitted == reference.size());
+     assert(!surfs.empty());
+     // Verify real non-constant decoded pixels were written and every surface handle was released!
+     bool pixelChanged = false;
+@@ -337,7 +444,8 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
+         wr2.header(cc("-dec"), 0, uuid, 0);
+         assert(gh.engine->onGuestMessage(gh.clientId, b, wr2.size(), {}) == 0);
+     }
+-    printf("  [PASS] %-18s %ux%u frames=%d/%zu\n", label, w, h, emitted.load(), pkts.size());
++    static const char *const drives[] = {"async", "sync", "sync+wait"};
++    printf("  [PASS] %-20s %-9s %ux%u frames=%zu/%zu\n", label, drives[int(drive)], w, h, emitted, pkts.size());
+ }
+ 
+ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
+@@ -454,7 +562,11 @@ int main() {
+ 
+     // Generate synthetic test clips with real hardware/software encoders
+     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v h264_nvenc -bf 2 -pix_fmt yuv420p /tmp/xvt_h264.mp4") == 0);
+-    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v hevc_nvenc -tag:v hvc1 -pix_fmt p010le /tmp/xvt_hevc10.mp4") == 0);
++    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v libx265 -x265-params log-level=error:bframes=3:b-pyramid=1 -tag:v hvc1 -pix_fmt yuv420p /tmp/xvt_hevc.mp4") == 0);
++    // Starts at a CRA whose leading pictures refer to a GOP that is not there: they complete without an image.
++    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 1 -c:v libx265 -x265-params log-level=error:bframes=3:open-gop=1:keyint=10:min-keyint=10:scenecut=0 -pix_fmt yuv420p -f hevc - | "
++                  "ffmpeg -hide_banner -loglevel error -y -r 30 -f hevc -i - -c copy -bsf:v \"noise=drop='lt(n\\,9)'\" -tag:v hvc1 /tmp/xvt_cra.mp4") == 0);
++    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v hevc_nvenc -bf 2 -tag:v hvc1 -pix_fmt p010le /tmp/xvt_hevc10.mp4") == 0);
+     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v libvpx-vp9 -pix_fmt yuv420p /tmp/xvt_vp9.mp4") == 0);
+     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v av1_nvenc -pix_fmt p010le /tmp/xvt_av1_10.mp4") == 0);
+ 
+@@ -475,17 +587,23 @@ int main() {
+         printf("  [PASS] inventory decs+encs\n");
+     }
+ 
+-    testDecodeCodec(gh, "H.264 B-frames+frag", "/tmp/xvt_h264.mp4", cc("avc1"), cc("avcC"), cc("420v"), nullptr, true);
+-    testDecodeCodec(gh, "HEVC 10-bit P010",    "/tmp/xvt_hevc10.mp4", cc("hvc1"), cc("hvcC"), cc("x420"));
+     // Synthesize standard ISO BMFF vpcC v1 box (12 bytes: v1, profile 0, level 31, 8-bit 4:2:0 limited)
+     std::vector<uint8_t> vpcc = {1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0};
+-    testDecodeCodec(gh, "VP9 8-bit",           "/tmp/xvt_vp9.mp4", cc("vp09"), cc("vpcC"), cc("420v"), &vpcc);
+-    testDecodeCodec(gh, "AV1 10-bit P010",     "/tmp/xvt_av1_10.mp4", cc("av01"), cc("av1C"), cc("x420"));
++    for (Drive drive : {Drive::Async, Drive::Sync, Drive::SyncAndWait}) {
++        testDecodeCodec(gh, "H.264 B-frames+frag", "/tmp/xvt_h264.mp4", cc("avc1"), cc("avcC"), cc("420v"), nullptr, true, drive);
++        testDecodeCodec(gh, "HEVC 8-bit B-pyramid", "/tmp/xvt_hevc.mp4", cc("hvc1"), cc("hvcC"), cc("420v"), nullptr, false, drive);
++        testDecodeCodec(gh, "HEVC from a CRA",     "/tmp/xvt_cra.mp4", cc("hvc1"), cc("hvcC"), cc("420v"), nullptr, false, drive);
++        testDecodeCodec(gh, "HEVC 10-bit P010",    "/tmp/xvt_hevc10.mp4", cc("hvc1"), cc("hvcC"), cc("x420"), nullptr, false, drive);
++        testDecodeCodec(gh, "VP9 8-bit",           "/tmp/xvt_vp9.mp4", cc("vp09"), cc("vpcC"), cc("420v"), &vpcc, false, drive);
++        testDecodeCodec(gh, "AV1 10-bit P010",     "/tmp/xvt_av1_10.mp4", cc("av01"), cc("av1C"), cc("x420"), nullptr, false, drive);
++    }
+ 
+     testEncodeCodec(gh, "NVENC H.264", false);
+     testEncodeCodec(gh, "NVENC HEVC",  true);
+ 
+     remove("/tmp/xvt_h264.mp4");
++    remove("/tmp/xvt_hevc.mp4");
++    remove("/tmp/xvt_cra.mp4");
+     remove("/tmp/xvt_hevc10.mp4");
+     remove("/tmp/xvt_vp9.mp4");
+     remove("/tmp/xvt_av1_10.mp4");

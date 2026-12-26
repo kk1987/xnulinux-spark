@@ -21,7 +21,7 @@ The patched tree is also in [my fork](https://github.com/kk1987/xnulinux), under
 
 ## What each patch does
 
-One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos. The patch files' names are cut short; the messages inside say more than this table.
+One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos, 0066 apps that survive a deep suspend, 0067 `fki.ko` reloads with the viewer open, 0068 shared folders that no longer hang, 0069 video in IINA. The patch files' names are cut short; the messages inside say more than this table.
 
 | Patches | Area |
 |---|---|
@@ -90,6 +90,10 @@ One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kern
 | 0063 | The touchpad has its true size in macOS. Distances between fingers looked 1.36 times as large, which made wide pinches fail more easily. The pointer and scrolling are about a quarter slower for it; the tracking speed in System Settings makes up for that. And of two fingers one above the other, the lower one is now the thumb: macOS dropped such a pinch when the lower finger moved less. |
 | 0064 | Palm rejection in the viewer lets wide pinches through, also those that start at the touchpad's edges. Two fingers landing within 100 ms and far apart are a pinch, no palm. |
 | 0065 | HDR photos show in Photos. The still of a live photo was all white: its shader uses two functions of the same name, Core Image has Metal rename the second, and the Metal driver passed it on under the old name, so the shader didn't compile. |
+| 0066 | Apps survive a deep suspend. Linux takes all CPUs but the first down for it, and on their way back up it turned off user programs' access to the system counter (`CNTPCT_EL0`), which XNU had allowed at its start. WeChat, whose OpenSSL reads that counter, crashed with SIGILL after the laptop woke. `fki.ko` now restores the setting on each CPU. |
+| 0067 | On a laptop with a touchscreen, too, the viewer lets go of all its devices when `fki.ko` is reloaded. Its touchscreen thread kept `/dev/xnu-input` open, so the module could not be unloaded and xnulinux did not start. |
+| 0068 | The shared folders no longer hang. Apple's NFS client could deadlock when one program closed a file while another opened it, mostly right after the connection's state was recovered. From then on, every program that opened a shared file hung, Finder included. The client is built from Apple's source, and the build now applies the patches in `kexts/free/nfs/` to it. Found and fixed from the stacks of a hang; I couldn't bring it about on purpose. |
+| 0069 | IINA plays video. It waits for each picture before it sends the next frame, and `xnu-videod` returned H.264 and HEVC pictures in display order, so with either codec any video hung it. They now come one per frame, in decode order, from NVDEC directly; VP9 and AV1 still go through FFmpeg. Decoding 4K as fast as it goes is slower than before: about 200 frames a second instead of 290 for H.264, and 145 instead of 187 for HEVC. Building `xnu-videod` now needs the ffnvcodec headers (`ffnvcodec-headers` on Arch). |
 
 ### The viewer (0052)
 
