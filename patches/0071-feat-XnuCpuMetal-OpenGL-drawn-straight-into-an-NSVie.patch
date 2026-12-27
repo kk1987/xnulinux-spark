@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Sun, 27 Dec 2026 09:52:25 -0800
+Subject: [PATCH 71/71] feat(XnuCpuMetal): OpenGL drawn straight into an NSView
+
+Apple's OpenGL renderer asks the device for a GL drawable when a context
+is attached to a view, and SkyLight asks the accelerator for a kernel
+object that holds the view's surface. The plug-in answered the first
+with nil and the kext refuses the second, so such a view stayed empty
+and GL reported 0x506. Qt 5's QQuickWidget draws this way, and with it
+Parallels Desktop's sign-in dialog, which showed only its native text
+field.
+
+The plug-in now has the drawable, and keeps the surface in the process:
+nothing outside uses it, as AppKit presents a copy. The first drawable
+points SkyLight's four imports of IOKit's surface client at the plug-in,
+in that process only. They are found by scanning SkyLight's code. Where
+they are not found, the system log says so and the view stays empty.
+
+test_gl_view.mm fails before and passes now, for arm64 and arm64e, on
+macOS 27.3.1. Full-screen OpenGL is untested.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7WZ3aRjWRz36u7Jvq4
+---
+ gpu/xnu-cpu-metal/README.md                   |   5 +
+ .../XnuCpuMetalGLDrawable.h                   | 252 ++++++++++++++++++
+ .../xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm |   2 +
+ gpu/xnu-cpu-metal/test/test_gl_view.mm        | 131 +++++++++
+ 4 files changed, 390 insertions(+)
+ create mode 100644 gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalGLDrawable.h
+ create mode 100644 gpu/xnu-cpu-metal/test/test_gl_view.mm
+
+diff --git a/gpu/xnu-cpu-metal/README.md b/gpu/xnu-cpu-metal/README.md
+index 1d7b3c2..910d974 100644
+--- a/gpu/xnu-cpu-metal/README.md
++++ b/gpu/xnu-cpu-metal/README.md
+@@ -81,6 +81,11 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
+   accelerator service's property `IOGLBundleName`, without which OpenGL is Apple's software renderer. Its shaders arrive as GL IR;
+   `XnuCpuMetalGL.h` has Apple's `libGLDPlugin32023.dylib` turn them into AIR. Not there: the provoking vertex of flat
+   shading, line width, point size, primitive restart switched off, tessellation.
++- OpenGL drawn straight into an `NSView` (`NSOpenGLContext.view`, Qt 5's `QQuickWidget`) needs `newGLDrawable` and a kernel
++  client for the view's surface, which our accelerator does not have. `XnuCpuMetalGLDrawable.h` keeps the surface in the
++  process and points four of SkyLight's imports of IOKit at itself. It finds them by scanning SkyLight's code and relies
++  on private interfaces: run `test/test_gl_view.mm` after each macOS update. Where they are not found, the system log
++  says so and the view stays empty.
+ - `presentDrawable:` must give the drawable a handler with `addPresentScheduledHandler:`, as Metal's own command buffer
+   does: Parallels' `AsyncDrawable` calls it without a check.
+ - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalGLDrawable.h b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalGLDrawable.h
+new file mode 100644
+index 0000000..88375e6
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalGLDrawable.h
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// OpenGL into an NSView (NSOpenGLContext.view, CGLSetSurface): the two buffers of a window-server surface.
++//
++// Apple's renderer asks the device for a GL drawable, has SkyLight bind the surface to the accelerator, and takes the
++// surface's buffers from the drawable. SkyLight binds with IOAccelCreateSurface, IOKit's client of a kernel object that
++// holds the surface's size and buffers. Our accelerator has no such object. Nothing outside the process uses it (AppKit
++// or SkyLight copies the finished buffer and presents the copy), so it lives here: the first -newGLDrawable points
++// SkyLight's four imports of that client at the functions below.
++#pragma once
++#import <Foundation/Foundation.h>
++#import <IOSurface/IOSurfaceRef.h>
++#import <IOKit/IOKitLib.h>
++#include <dlfcn.h>
++#include <mach-o/getsect.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <os/log.h>
++#include <ptrauth.h>
++#include <iterator>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++
++// A CGSRegion: rectangles follow; the bounds are in pixels
++struct XcmRegion {
++    uint32_t count;
++    struct { int16_t x, y, width, height; } bounds;
++};
++
++struct XcmGLSurface {
++    uint32_t windowServerID;
++    int width = 0, height = 0;
++    IOSurfaceRef buffers[2] = {};
++
++    explicit XcmGLSurface(uint32_t surface) : windowServerID(surface) {}
++    XcmGLSurface(const XcmGLSurface &) = delete;
++    ~XcmGLSurface() { dropBuffers(); }
++    void dropBuffers() {
++        for (IOSurfaceRef &buffer : buffers) {
++            if (buffer) CFRelease(buffer);
++            buffer = nullptr;
++        }
++    }
++    void resize(int w, int h) {
++        if (w == width && h == height) return;
++        dropBuffers();
++        width = w;
++        height = h;
++    }
++    IOSurfaceRef buffer(uint64_t index) {
++        if (index >= std::size(buffers) || width <= 0 || height <= 0) return nullptr;
++        if (!buffers[index])
++            buffers[index] = IOSurfaceCreate((__bridge CFDictionaryRef)@{
++                (id)kIOSurfaceWidth : @(width),
++                (id)kIOSurfaceHeight : @(height),
++                (id)kIOSurfaceBytesPerElement : @4,
++                (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
++            });
++        return buffers[index];
++    }
++};
++
++static std::mutex gGLSurfaceLock;
++static std::unordered_map<void *, std::unique_ptr<XcmGLSurface>> gGLSurfaces;   // by connection, the surface's address
++
++static XcmGLSurface *xcmGLSurfaceWithID(uint32_t surface) {
++    for (auto &[connection, entry] : gGLSurfaces)
++        if (entry->windowServerID == surface) return entry.get();
++    return nullptr;
++}
++
++// IOKit's own, for a connection that is not of ours
++static kern_return_t (*gIOAccelDestroySurface)(void *);
++static kern_return_t (*gIOAccelSetShape)(void *, const XcmRegion *, uint32_t, uint32_t);
++static kern_return_t (*gIOAccelSurfaceControl)(void *, uint32_t, uint32_t, uint32_t *);
++
++static kern_return_t xcmIOAccelCreateSurface(io_service_t, uint32_t surface, uint32_t, void **connection) {
++    std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++    auto entry = std::make_unique<XcmGLSurface>(surface);
++    *connection = entry.get();
++    gGLSurfaces[*connection] = std::move(entry);
++    return KERN_SUCCESS;
++}
++
++static kern_return_t xcmIOAccelDestroySurface(void *connection) {
++    {
++        std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++        if (gGLSurfaces.erase(connection)) return KERN_SUCCESS;
++    }
++    return gIOAccelDestroySurface(connection);
++}
++
++static kern_return_t xcmIOAccelSetShape(void *connection, const XcmRegion *shape, uint32_t options, uint32_t size) {
++    {
++        std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++        if (auto it = gGLSurfaces.find(connection); it != gGLSurfaces.end()) {
++            it->second->resize(shape->bounds.width, shape->bounds.height);
++            return KERN_SUCCESS;
++        }
++    }
++    return gIOAccelSetShape(connection, shape, options, size);
++}
++
++static kern_return_t xcmIOAccelSurfaceControl(void *connection, uint32_t control, uint32_t argument, uint32_t *result) {
++    constexpr uint32_t kBufferPort = 0x14;   // the argument is the buffer's index
++    {
++        std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++        if (auto it = gGLSurfaces.find(connection); it != gGLSurfaces.end()) {
++            IOSurfaceRef buffer = control == kBufferPort ? it->second->buffer(argument) : nullptr;
++            if (!buffer) return kIOReturnUnsupported;
++            *result = IOSurfaceCreateMachPort(buffer);
++            return KERN_SUCCESS;
++        }
++    }
++    return gIOAccelSurfaceControl(connection, control, argument, result);
++}
++
++template <typename T> static bool xcmPeek(uint64_t address, T *value) {
++    mach_vm_size_t got = 0;
++    return mach_vm_read_overwrite(mach_task_self(), address, sizeof(T), (mach_vm_address_t)value, &got) == KERN_SUCCESS;
++}
++
++// The pointer that the stub at `stub` jumps through (adrp x17; add x17), 0 where the code is no such stub
++static uint64_t xcmStubSlot(uint64_t stub) {
++    uint32_t code[2];
++    if (!xcmPeek(stub, &code) || (code[0] & 0x9f000000) != 0x90000000 || (code[1] & 0xffc00000) != 0x91000000) return 0;
++    int64_t pages = (int64_t)((uint64_t)((code[0] >> 5 & 0x7ffff) << 2 | (code[0] >> 29 & 3)) << 43) >> 43;
++    return (stub & ~0xfffull) + pages * 0x1000 + (code[1] >> 10 & 0xfff);
++}
++
++// Point SkyLight's imports at the functions above, in this process. The shared cache gives all its libraries one slot per
++// function, so OpenGL's and CoreDisplay's calls go the same way. False, and nothing changed that matters, where they
++// are not found: the renderer then gets no drawable and the view stays empty.
++static bool xcmRedirectSurfaceClient() {
++    struct Import {
++        const char *name;
++        void *replacement;
++        void *original = nullptr;
++        uint64_t slot = 0;
++    };
++    // The one that makes our connections comes last: until it is in place the others only pass calls on.
++    Import imports[] = {
++        {"IOAccelDestroySurface", (void *)xcmIOAccelDestroySurface},
++        {"IOAccelSetSurfaceFramebufferShape", (void *)xcmIOAccelSetShape},
++        {"IOAccelSurfaceControl", (void *)xcmIOAccelSurfaceControl},
++        {"IOAccelCreateSurface", (void *)xcmIOAccelCreateSurface},
++    };
++    for (Import &import : imports)
++        if (!(import.original = dlsym(RTLD_DEFAULT, import.name))) return false;
++    gIOAccelDestroySurface = (decltype(gIOAccelDestroySurface))imports[0].original;
++    gIOAccelSetShape = (decltype(gIOAccelSetShape))imports[1].original;
++    gIOAccelSurfaceControl = (decltype(gIOAccelSurfaceControl))imports[2].original;
++
++    // What the slot holds: signed with its address on arm64e, plain on arm64
++    auto signedFor = [](void *function, uint64_t slot) {
++        return ptrauth_sign_unauthenticated(ptrauth_strip(function, ptrauth_key_asia), ptrauth_key_asia, (void *)slot);
++    };
++    void *bind = dlsym(RTLD_DEFAULT, "SLSBindSurface");
++    Dl_info skylight;
++    if (!bind || !dladdr(bind, &skylight)) return false;
++    unsigned long size = 0;
++    auto text = (const uint32_t *)getsectiondata((const mach_header_64 *)skylight.dli_fbase, "__TEXT", "__text", &size);
++    const uint32_t *end = text + size / sizeof(*text);
++    size_t missing = std::size(imports);
++    std::unordered_set<uint64_t> seen;
++    for (const uint32_t *code = text; code < end && missing; code++) {
++        if (*code >> 26 != 0x25) continue;   // bl
++        uint64_t target = (uint64_t)code + ((int64_t)((uint64_t)*code << 38) >> 36);
++        if ((target >= (uint64_t)text && target < (uint64_t)end) || !seen.insert(target).second) continue;
++        uint64_t slot = xcmStubSlot(target);
++        void *held;
++        if (!slot || !xcmPeek(slot, &held)) continue;
++        for (Import &import : imports)
++            if (!import.slot && held == signedFor(import.original, slot)) {
++                import.slot = slot;
++                missing--;
++            }
++    }
++    if (missing) return false;
++    for (const Import &import : imports) {
++        // A private copy of the shared cache's page
++        if (mach_vm_protect(mach_task_self(), import.slot, sizeof(void *), false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY))
++            return false;
++        *(void **)import.slot = signedFor(import.replacement, import.slot);
++        mach_vm_protect(mach_task_self(), import.slot, sizeof(void *), false, VM_PROT_READ);
++    }
++    return true;
++}
++
++// The surface of one view, as the renderer sees it. It draws into the buffers in turn and has CGL present; no word of that
++// comes here.
++@interface XcmGLDrawable : NSObject
++@end
++@implementation XcmGLDrawable {
++    uint32_t _surface, _colorDepthMode;
++    uint64_t _mode;
++    int _width, _height;
++}
++- (int)setDrawableSurface:(uint32_t)surface
++                     mode:(uint64_t)mode
++           colorDepthMode:(uint32_t)colorDepthMode
++                     face:(uint32_t)face
++                    level:(uint32_t)level
++                 volatile:(uint32_t)isVolatile
++              fixedSource:(uint32_t)fixedSource
++             scaleOptions:(uint32_t)scaleOptions
++              scaledWidth:(uint32_t)scaledWidth
++             scaledHeight:(uint32_t)scaledHeight {
++    std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++    XcmGLSurface *entry = xcmGLSurfaceWithID(surface);
++    if (!entry) return kIOReturnBadArgument;
++    _surface = surface;
++    _mode = mode;
++    _colorDepthMode = colorDepthMode;
++    _width = fixedSource ? (int)scaledWidth : entry->width;   // kCGLCPSurfaceBackingSize
++    _height = fixedSource ? (int)scaledHeight : entry->height;
++    return KERN_SUCCESS;
++}
++- (void)clearDrawable {
++    _surface = 0;
++    _width = _height = 0;
++}
++- (int)width { return _width; }
++- (int)height { return _height; }
++- (int)surfaceWidth { return _width; }
++- (int)surfaceHeight { return _height; }
++- (uint64_t)windowMode { return _mode; }
++// The renderer releases it. With nil it draws into a texture of its own, which AppKit's views show as well; so for the
++// formats other than 8 bits per component, and for a size that is not the surface's.
++- (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
++    constexpr uint32_t kDepthFormat = 0xf, kDepth8888 = 4;
++    std::lock_guard<std::mutex> lk(gGLSurfaceLock);
++    XcmGLSurface *entry = xcmGLSurfaceWithID(_surface);
++    if (!entry || entry->width != _width || entry->height != _height || (_colorDepthMode & kDepthFormat) != kDepth8888) return nullptr;
++    IOSurfaceRef buffer = entry->buffer(index);
++    return buffer ? (IOSurfaceRef)CFRetain(buffer) : nullptr;
++}
++// Whoever presents the copy paces it
++- (int)setSwapInterval:(uint32_t)interval limit:(uint32_t)limit { return KERN_SUCCESS; }
++- (int)setSwapRectX:(int)x y:(int)y w:(int)width h:(int)height { return KERN_SUCCESS; }
++@end
++
++static id xcmDev_newGLDrawable(id self, SEL) NS_RETURNS_RETAINED;
++static id xcmDev_newGLDrawable(id self, SEL) {
++    static bool ready;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        ready = xcmRedirectSurfaceClient();
++        if (!ready) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: SkyLight's surface client was not found; OpenGL views stay empty");
++    });
++    return ready ? [XcmGLDrawable new] : nil;
++}
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index ba70070..94abc47 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -5633,6 +5633,7 @@ static void xcmDev_newLibraryWithStitchedAsync(id self, SEL, MTLStitchedLibraryD
+     if (handler) handler(lib, err);
+ }
+ #include "XnuCpuMetalGL.h"
++#include "XnuCpuMetalGLDrawable.h"
+ static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction> fn, NSError **error) {
+     fn = xcmDeviceFunction(self, fn);
+     if (!gXm2vDevice || ![fn isKindOfClass:[XcmFunction class]] || !((XcmFunction *)fn)->_handle) {
+@@ -6472,6 +6473,7 @@ static Class createBackendDeviceClass(void) {
+             {"newSharedEventWithOptions:", (IMP)xcmDev_newSharedEventOpts, "@24@0:8Q16"},
+             {"newSharedEventWithHandle:", (IMP)xcmDev_newSharedEventWithHandle, "@24@0:8@16"},
+             {"newFence", (IMP)xcmDev_newFence, "@16@0:8"},
++            {"newGLDrawable", (IMP)xcmDev_newGLDrawable, "@16@0:8"},
+             {"newHeapWithDescriptor:", (IMP)xcmDev_newHeap, "@24@0:8@16"},
+             {"newResidencySetWithDescriptor:error:", (IMP)xcmDev_newResidencySet, "@32@0:8@16^@24"},
+             {"heapTextureSizeAndAlignWithDescriptor:", (IMP)xcmDev_heapTexSizeAndAlign, "{?=QQ}24@0:8@16"},
+diff --git a/gpu/xnu-cpu-metal/test/test_gl_view.mm b/gpu/xnu-cpu-metal/test/test_gl_view.mm
+new file mode 100644
+index 0000000..c353963
+--- /dev/null
++++ b/gpu/xnu-cpu-metal/test/test_gl_view.mm
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// OpenGL drawn straight into an NSView: each flushed frame is compared with the buffer that AppKit takes for the
++// screen. Run it as the logged-in user, and after each macOS update: XnuCpuMetalGLDrawable.h uses private interfaces.
++//   clang++ -std=c++20 -fobjc-arc -Wno-deprecated-declarations -framework Cocoa -framework OpenGL \
++//     -framework IOSurface test_gl_view.mm -o t && ./t
++#define GL_SILENCE_DEPRECATION
++#import <Cocoa/Cocoa.h>
++#import <IOSurface/IOSurface.h>
++#import <OpenGL/gl.h>
++#import <objc/runtime.h>
++#include <cstdio>
++#include <cstdlib>
++
++static int gFailed;
++static void check(bool ok, const char *what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); if (!ok) gFailed++; }
++
++static IOSurfaceRef gTaken;   // the buffer of the last flush
++
++// Have AppKit's surface object leave its front buffer in gTaken
++static bool watchFrontBuffer() {
++    SEL front = NSSelectorFromString(@"frontBuffer");
++    Method method = class_getInstanceMethod(NSClassFromString(@"NSIOAccelSurface"), front);
++    if (!method) return false;
++    auto original = (IOSurfaceRef(*)(id, SEL))method_getImplementation(method);
++    method_setImplementation(method, imp_implementationWithBlock(^IOSurfaceRef(id surface) {
++        IOSurfaceRef buffer = original(surface, front);
++        if (buffer) CFRetain(buffer);
++        if (gTaken) CFRelease(gTaken);
++        return gTaken = buffer;
++    }));
++    return true;
++}
++
++static NSOpenGLContext *makeContext(NSView *view, NSOpenGLContext *share) {
++    NSOpenGLPixelFormatAttribute attributes[] = {NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer,
++                                                 NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
++                                                 NSOpenGLPFADepthSize, 24, 0};
++    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
++    NSOpenGLContext *context = [[NSOpenGLContext alloc] initWithFormat:format shareContext:share];
++    context.view = view;
++    return context;
++}
++
++static void fill(int x, int y, int width, int height, uint32_t rgb) {
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(x, y, width, height);
++    glClearColor((rgb >> 16 & 255) / 255.f, (rgb >> 8 & 255) / 255.f, (rgb & 255) / 255.f, 1);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glDisable(GL_SCISSOR_TEST);
++}
++
++static bool pixelIs(int x, int y, uint32_t rgb) {
++    auto row = (const uint8_t *)IOSurfaceGetBaseAddress(gTaken) + IOSurfaceGetBytesPerRow(gTaken) * y;
++    uint32_t got = ((const uint32_t *)row)[x];
++    for (int shift = 0; shift < 24; shift += 8)
++        if (abs((int)(got >> shift & 255) - (int)(rgb >> shift & 255)) > 2) return false;
++    return true;
++}
++
++// Frame n: a colour of its own, with a red corner at the lower left. True where AppKit took just that.
++static bool frameArrives(NSOpenGLContext *context, int n) {
++    [context makeCurrentContext];
++    NSSize size = [context.view convertRectToBacking:context.view.bounds].size;
++    int width = size.width, height = size.height;
++    uint32_t colour = 0x40 | (n % 8 * 32) << 8 | (n / 8 % 8 * 32) << 16;
++    glViewport(0, 0, width, height);
++    fill(0, 0, width, height, colour);
++    fill(0, 0, width / 4, height / 4, 0xff0000);
++    if (gTaken) CFRelease(gTaken);
++    gTaken = nullptr;
++    [context flushBuffer];
++    if (glGetError() || !gTaken) return false;
++    if ((int)IOSurfaceGetWidth(gTaken) != width || (int)IOSurfaceGetHeight(gTaken) != height) return false;
++    if (IOSurfaceLock(gTaken, kIOSurfaceLockReadOnly, nullptr)) return false;
++    bool right = pixelIs(1, height - 2, 0xff0000) && pixelIs(1, 1, colour) && pixelIs(width - 2, 1, colour) &&
++                 pixelIs(width - 2, height - 2, colour) && pixelIs(width / 2, height / 2, colour);
++    IOSurfaceUnlock(gTaken, kIOSurfaceLockReadOnly, nullptr);
++    return right;
++}
++
++static NSView *addView(NSWindow *window, NSRect frame) {
++    NSView *view = [[NSView alloc] initWithFrame:frame];
++    view.wantsBestResolutionOpenGLSurface = YES;
++    [window.contentView addSubview:view];
++    return view;
++}
++
++int main() {
++    @autoreleasepool {
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++        [NSApp finishLaunching];
++        if (!watchFrontBuffer()) { fprintf(stderr, "AppKit has no -[NSIOAccelSurface frontBuffer]\n"); return 1; }
++        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 120, 640, 320)
++                                                       styleMask:NSWindowStyleMaskTitled
++                                                         backing:NSBackingStoreBuffered
++                                                           defer:NO];
++        window.releasedWhenClosed = NO;
++        window.title = @"test_gl_view";
++        [window orderFrontRegardless];
++
++        NSView *view = addView(window, NSMakeRect(10, 10, 300, 300));
++        NSOpenGLContext *context = makeContext(view, nil);
++        [context makeCurrentContext];
++        printf("%s\n", glGetString(GL_RENDERER));
++        int wrong = 0;
++        for (int n = 0; n < 100; n++) wrong += !frameArrives(context, n);
++        check(!wrong, "100 frames in a view");
++
++        wrong = 0;
++        for (int n = 0; n < 40; n++) {
++            [view setFrame:NSMakeRect(10, 10, 60 + n * 37 % 240, 60 + n * 53 % 240)];
++            [context update];
++            wrong += !frameArrives(context, n);
++        }
++        check(!wrong, "40 sizes of the view");
++
++        NSOpenGLContext *second = makeContext(addView(window, NSMakeRect(330, 10, 300, 300)), context);
++        wrong = 0;
++        for (int n = 0; n < 40; n++) wrong += !frameArrives(context, n) + !frameArrives(second, n + 9);
++        check(!wrong, "two views, contexts shared");
++
++        [context clearDrawable];
++        check(frameArrives(second, 5), "the second view after the first is detached");
++        context.view = view;
++        check(frameArrives(context, 6), "the first view attached again");
++        [NSOpenGLContext clearCurrentContext];
++    }
++    printf(gFailed ? "%d failed\n" : "all passed\n", gFailed);
++    return gFailed != 0;
++}
