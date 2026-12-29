@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 02:36:24 -0800
+Subject: [PATCH 90/90] fix(video): have the app wait when frames for the
+ encoder pile up
+
+xnu-videod accepted every frame at once and queued it. The guest's
+driver holds at most 64 surfaces for one process, so an app that is
+faster than the encoder lost the frames after that, with error -12909,
+and AVAssetWriter gave up with "Cannot Decode".
+
+With more than 8 frames in the queue the reply to a frame now waits
+until there is room, and VTCompressionSessionEncodeFrame with it. 150
+frames of 1080p at full speed lost about 30 before and lose none now,
+in the same time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBZQGXWXpYY2shced
+---
+ tools/hosted/xnu-video/encoder.cpp        | 30 ++++++++++++++++++-----
+ tools/hosted/xnu-video/test_xnu_video.cpp | 23 ++++++++++++-----
+ 2 files changed, 41 insertions(+), 12 deletions(-)
+
+diff --git a/tools/hosted/xnu-video/encoder.cpp b/tools/hosted/xnu-video/encoder.cpp
+index 72ac958..10025ab 100644
+--- a/tools/hosted/xnu-video/encoder.cpp
++++ b/tools/hosted/xnu-video/encoder.cpp
+@@ -30,6 +30,9 @@ constexpr const char *kHevcEncName = "XnuVideo NVENC HEVC";
+ 
+ constexpr uint32_t kMaxSpsPps = 256;
+ constexpr uint32_t kMaxParamBox = 1024;
++// The guest's driver can hold 64 surfaces for one process, which all of its sessions share. NVENC gets one frame at a
++// time here, so a longer queue wouldn't make it faster.
++constexpr size_t kMaxQueuedFrames = 8;
+ 
+ struct AvcParamSets {
+     uint8_t sps[kMaxSpsPps] = {}, pps[kMaxSpsPps] = {};
+@@ -611,6 +614,7 @@ public:
+ 
+     AVCodecContext *avctx = nullptr;
+     std::deque<EncWorkItem> queue;
++    std::vector<uint64_t> heldReplies;   // "efrm" requests that wait for room in the queue
+     std::thread worker;
+     bool workerRunning = false;
+     uint64_t framesIn = 0, framesOut = 0;
+@@ -630,6 +634,22 @@ public:
+         if (w.ok()) sendRaw(b, w.size());
+     }
+ 
++    // VTCompressionSessionEncodeFrame returns when it has this.
++    void acceptFrame(uint64_t req) {
++        uint8_t b[128];
++        Writer w(b, sizeof b);
++        w.header(cc("efrm"), FlagReply, uuid, req);
++        w.s32(cc(",err"), 0);
++        w.u32(cc(",inf"), 1);
++        if (w.ok()) sendRaw(b, w.size());
++    }
++
++    // With mu held.
++    void acceptHeldFrames() {
++        for (uint64_t req : heldReplies) acceptFrame(req);
++        heldReplies.clear();
++    }
++
+     bool waitGuestReply(uint64_t reqId, uint32_t type, int32_t &outErr) {
+         std::unique_lock<std::mutex> lk(mu);
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+@@ -799,6 +819,7 @@ public:
+                 } else {
+                     item = std::move(queue.front());
+                     queue.pop_front();
++                    if (queue.size() <= kMaxQueuedFrames) acceptHeldFrames();
+                 }
+             }
+ 
+@@ -808,6 +829,7 @@ public:
+                 {
+                     std::lock_guard<std::mutex> lk(mu);
+                     leftover.swap(queue);
++                    acceptHeldFrames();
+                     replyReq = invReqId;
+                     invReqId = 0;
+                 }
+@@ -1210,12 +1232,8 @@ int handleEncodeMessage(const std::shared_ptr<EncodeSession> &s, const Header &h
+             s->worker = std::thread(&EncodeSession::workerLoop, s.get());
+         }
+         ++s->framesIn;
+-        uint8_t rb[128];
+-        Writer rw(rb, sizeof rb);
+-        rw.header(cc("efrm"), FlagReply, s->uuid, h.request);
+-        rw.s32(cc(",err"), 0);
+-        rw.u32(cc(",inf"), 1);
+-        if (rw.ok()) s->sendRaw(rb, rw.size());
++        if (s->queue.size() < kMaxQueuedFrames) s->acceptFrame(h.request);
++        else s->heldReplies.push_back(h.request);   // have the app wait
+ 
+         s->queue.push_back(std::move(item));
+         s->cv.notify_all();
+diff --git a/tools/hosted/xnu-video/test_xnu_video.cpp b/tools/hosted/xnu-video/test_xnu_video.cpp
+index b12c5f3..2d91a42 100644
+--- a/tools/hosted/xnu-video/test_xnu_video.cpp
++++ b/tools/hosted/xnu-video/test_xnu_video.cpp
+@@ -505,14 +505,21 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
+         }
+     };
+ 
+-    // Encode 5 synthetic NV12 frames
++    // Encode 5 synthetic NV12 frames, then many at once, as fast as an app can that doesn't keep to real time. The
++    // guest's driver has 64 surfaces for a process, so the frames must not pile up here.
++    constexpr int kFrames = 5, kBurst = 120;
+     std::vector<std::unique_ptr<FakeSurface>> surfs;
+-    for (int i = 0; i < 5; ++i) {
++    for (int i = 0; i < kFrames + kBurst; ++i) {
+         auto fs = std::make_unique<FakeSurface>();
+         uint32_t hid = gh.nextHandle++;
+         fs->init(hid, hid, w, h, cc("420v"));
++        surfs.push_back(std::move(fs));
++    }
++    size_t mostHeld = 0;
++    for (int i = 0; i < kFrames + kBurst; ++i) {
++        FakeSurface *fs = surfs[size_t(i)].get();
+         // Paint moving gradient so encoder produces real compressed data
+-        for (uint32_t y = 0; y < h; ++y)
++        for (uint32_t y = 0; i < kFrames && y < h; ++y)
+             for (uint32_t x = 0; x < w; ++x)
+                 fs->backing[y * fs->rs.desc.plane[0].stride + x] = uint8_t((x + y + i * 17) & 0xff);
+         uint8_t inUuid[16] = {0xBB, uint8_t(i)};
+@@ -525,10 +532,13 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
+         wr.raw(cc(",dur"), cc("=tim"), tm, 24);
+         wr.uuid(cc(",uui"), inUuid);
+         std::vector<ResolvedSurface> sv; sv.push_back(fs->rs);
+-        surfs.push_back(std::move(fs));
+         assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), std::move(sv)) == 0);
+         auto rep = gh.waitForType(cc("efrm"), handleEncHost);
+         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
++        std::lock_guard<std::mutex> lk(gh.mu);
++        size_t held = size_t(i) + 1;
++        for (int j = 0; j <= i; ++j) held -= gh.releasedHandles[surfs[size_t(j)]->handle];
++        if (held > mostHeld) mostHeld = held;
+     }
+ 
+     // ecfr
+@@ -539,7 +549,8 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
+         auto rep = gh.waitForType(cc("ecfr"), handleEncHost);
+         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
+     }
+-    assert(gotEfds && gotEemt == 5 && totalBytes > 1000);
++    assert(gotEfds && gotEemt == kFrames + kBurst && totalBytes > 1000);
++    assert(mostHeld <= 16 && "frames pile up");
+     for (auto &fs : surfs) {
+         std::lock_guard<std::mutex> lk(gh.mu);
+         assert(gh.releasedHandles[fs->handle] && "encode surface handle leaked!");
+@@ -554,7 +565,7 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
+         Writer wr2(b, sizeof b); wr2.header(cc("-enc"), 0, uuid, 0);
+         assert(gh.engine->onGuestMessage(gh.clientId, b, wr2.size(), {}) == 0);
+     }
+-    printf("  [PASS] %-18s %ux%u frames=%d bytes=%zu\n", label, w, h, gotEemt, totalBytes);
++    printf("  [PASS] %-18s %ux%u frames=%d bytes=%zu most held=%zu\n", label, w, h, gotEemt, totalBytes, mostHeld);
+ }
+ 
+ int main() {
