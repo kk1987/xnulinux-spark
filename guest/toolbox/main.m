@@ -9,17 +9,27 @@
  * port, 192.168.77.1:3241: one command per line, one JSON status line back (see sing-usbip
  * cmd/sing-usbip/control_linux.go). The menu is rebuilt from a fresh "list" every time it opens.
  *
- *   - each device on the host's external ports, checked while it is passed through; its submenu passes it
- *     through or takes it back by hand (until it is unplugged) and sets its rule: always, never, or the default
- *   - Newly Plugged-In USB Devices (the default): on, off, or auto (pass a device through if the viewer has the focus, fullscreen or not, when it is plugged in)
- *   - Devices on internal (fixed) ports, the camera and Bluetooth, are not listed: they stay with the host
+ * The menu has two groups. Devices are things that are either the Mac's or Linux's: each row has the owner at its right
+ * end and a submenu that changes it. Options are switches, on with a checkmark. A new item goes into one of the two.
+ * AppKit lines the owners up right of the widest title in the menu, so titles are short and tooltips explain them.
+ *
+ * Devices:
+ *   - each USB device on the host's external ports: whose it is now (by hand, until it is unplugged), and its rule for
+ *     every time it is plugged in: the Mac's, Linux's, or the default. Devices on internal (fixed) ports, the camera and
+ *     Bluetooth's, are not listed: they stay with the host
+ *   - New USB Devices (the default): the Mac, Linux, or auto (the Mac if the viewer has the focus, fullscreen or not,
+ *     when the device is plugged in, except keyboards and mice, whose input the viewer hands on anyway)
  *   - Bluetooth: whether the host's Bluetooth controller is the Mac's or Linux's. That is xnulinux's xnu-bt-usbip
  *     (tools/hosted/xnu-bt), asked on its own control port, 192.168.77.1:3243, with the same kind of commands
  *     ("status", "owner mac|linux")
- *   - Command-Delete Moves Shared Files to Linux's Trash (off until it is checked): Finder's Cmd-Delete on files in the
+ * Options:
+ *   - Keep Running in Background: the host pauses this Mac 30 s after its viewer closes; checked, it does not,
+ *     until Linux's session ends. That is mac-pause ("keep", "auto"), 192.168.77.1:3247.
+ *   - Command-Delete Uses Linux's Trash (off until it is checked): Finder's Cmd-Delete on files in the
  *     host's shared folders goes to the host's xnu-trashd, 192.168.77.1:3244. See trash.m.
- *   - Metal HUD: Apple's performance overlay in every Metal app opened from then on. The switch is the global default
+ *   - Metal HUD: Apple's overlay in every Metal app opened from then on. The switch is the global default
  *     MetalForceHudEnabled, which Metal reads when an app starts; it lasts over a restart.
+ * At the end: xnulinux's version, as the host recorded it when it started this Mac (git describe); from 3247 too.
  *
  * Which switches ask first is configurable, each "none", "storage" (USB mass storage devices only) or "all":
  *   ConfirmPassThrough   passing a device through to the Mac     default storage
@@ -49,6 +59,7 @@ static NSString *const kHost = @"192.168.77.1";
 static const int kPort = 3241;   /* sing-usbip's passthrough control */
 static const int kBTPort = 3243; /* xnu-bt-usbip's owner control */
 static const int kTrashPort = 3244; /* xnu-trashd */
+static const int kPausePort = 3247; /* mac-pause serve */
 
 /* UI language: Chinese when the first preferred language is Chinese, English otherwise. Read again every time the
  * menu opens: a running process sees a change of System Settings > Language & Region at once (NSLocale
@@ -65,7 +76,8 @@ static NSString *L(NSString *en, NSString *zh)
 }
 
 /* Send one command to a control port, return the parsed reply (nil and *err on failure). Blocks for at most ~2 s,
- * or ~10 s for a Bluetooth owner change, which waits for the controller, and for the Trash. */
+ * ~10 s for a Bluetooth owner change, which waits for the controller, or ~60 s for the Trash, which waits for the guest to
+ * give back what it caches of each file. */
 static NSDictionary *host_command(int port, NSString *command, NSString **err)
 {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -73,7 +85,7 @@ static NSDictionary *host_command(int port, NSString *command, NSString **err)
 		*err = @"socket failed";
 		return nil;
 	}
-	struct timeval tv = { .tv_sec = port == kPort ? 2 : 10 };
+	struct timeval tv = { .tv_sec = port == kPort || port == kPausePort ? 2 : port == kTrashPort ? 60 : 10 };
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
@@ -216,12 +228,40 @@ static BOOL set_metal_hud(BOOL on)
 /* The switch for trash.m; a line below it says when macOS's permissions are missing. */
 - (void)addTrashItemsTo:(NSMenu *)menu
 {
-	NSMenuItem *it = item_with(L(@"⌘⌫ Moves Shared Files to Linux’s Trash", @"⌘⌫ 把共享文件移到 Linux 回收站"), @selector(toggleTrash:), self, nil);
-	it.toolTip = L(@"In the Finder, for files in the folders Linux shares with the Mac", @"在访达里对 Linux 共享过来的文件夹中的文件生效");
+	NSMenuItem *it = item_with(L(@"⌘⌫ Uses Linux’s Trash", @"⌘⌫ 用 Linux 回收站"), @selector(toggleTrash:), self, nil);
+	it.toolTip = L(@"In the Finder, Command-Delete moves files in the folders Linux shares with the Mac to Linux’s Trash", @"在访达里按 ⌘⌫，把 Linux 共享过来的文件夹中的文件移到 Linux 回收站");
 	it.state = self.trash.enabled ? NSControlStateValueOn : NSControlStateValueOff;
 	[menu addItem:it];
-	if (self.trash.enabled && !self.trash.running)
-		[menu addItem:item_with(L(@"Allow in System & App Protection Override…", @"到“系统与App保护覆盖”里允许…"), @selector(askTrash:), self, nil)];
+	if (self.trash.enabled && !self.trash.running) {
+		NSMenuItem *allow = item_with(L(@"Allow in System & App Protection Override…", @"到“系统与App保护覆盖”里允许…"), @selector(askTrash:), self, nil);
+		allow.indentationLevel = 1;
+		[menu addItem:allow];
+	}
+}
+
+/* Whether the host pauses this Mac while its viewer is closed. */
+- (NSMenuItem *)keepRunningItem:(NSDictionary *)pause error:(NSString *)err
+{
+	BOOL keep = [pause[@"keep"] boolValue];
+	NSMenuItem *it = item_with(L(@"Keep Running in Background", @"在后台继续运行"), @selector(toggleKeepRunning:), self, keep ? @"auto" : @"keep");
+	it.toolTip = pause ? L(@"Off: Linux pauses the Mac about 30 seconds after its window closes. Stays on until you log out of Linux. Sleep pauses the Mac either way.",
+			       @"关掉时，窗口关闭约 30 秒后 Linux 会暂停 Mac。打开后保持到注销 Linux 为止。选“睡眠”总会暂停。")
+			   : err;
+	it.state = keep ? NSControlStateValueOn : NSControlStateValueOff;
+	it.enabled = pause != nil;
+	return it;
+}
+
+- (void)toggleKeepRunning:(NSMenuItem *)sender
+{
+	NSString *err = nil;
+	if (!host_command(kPausePort, sender.representedObject, &err)) {
+		NSAlert *alert = [[NSAlert alloc] init];
+		alert.messageText = L(@"Could not change whether the Mac keeps running", @"没能修改“在后台继续运行”");
+		alert.informativeText = err;
+		[NSApp activateIgnoringOtherApps:YES];
+		[alert runModal];
+	}
 }
 
 - (void)toggleTrash:(id)sender
@@ -252,23 +292,48 @@ static NSMenuItem *note_item(NSString *title)
 	return it;
 }
 
+/* A row of the Devices group: its owner (or setting) as a badge at the right end, before the submenu's arrow. */
+static NSMenuItem *device_row(NSString *title, NSString *badge, NSMenu *submenu)
+{
+	NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""];
+	it.badge = [[NSMenuItemBadge alloc] initWithString:badge];
+	submenu.autoenablesItems = NO;
+	it.submenu = submenu;
+	return it;
+}
+
+/* One of several choices. The chosen one has no command: choosing it again does nothing. */
+static NSMenuItem *choice_item(NSString *title, id target, NSString *command, BOOL chosen)
+{
+	NSMenuItem *it = item_with(title, @selector(run:), target, chosen ? nil : command);
+	it.state = chosen ? NSControlStateValueOn : NSControlStateValueOff;
+	return it;
+}
+
+/* In small type: git describe's string is long, and the menu is as wide as its widest title. */
+static NSMenuItem *version_item(NSString *version)
+{
+	NSMenuItem *it = note_item([@"xnulinux " stringByAppendingString:version]);
+	it.attributedTitle = [[NSAttributedString alloc] initWithString:it.title attributes:@{ NSFontAttributeName : [NSFont menuFontOfSize:NSFont.smallSystemFontSize] }];
+	return it;
+}
+
 static NSString *default_label(NSString *def)
 {
 	if ([def isEqualToString:@"on"])
-		return L(@"Pass Through", @"直通");
+		return @"Mac";
 	if ([def isEqualToString:@"off"])
-		return L(@"Keep on Linux", @"留在 Linux");
+		return @"Linux";
 	return L(@"Auto", @"自动");
 }
 
-static NSString *state_label(NSDictionary *d)
+static NSString *owner_label(NSDictionary *d)
 {
-	NSString *state = d[@"state"];
-	if ([state isEqualToString:@"attached"])
-		return L(@"On the Mac", @"在 Mac 上");
-	if ([state isEqualToString:@"exported"])
-		return L(@"Released, waiting for the Mac", @"已让出，等 Mac 接入");
-	return L(@"On Linux", @"在 Linux 上");
+	if ([d[@"state"] isEqualToString:@"attached"])
+		return @"Mac";
+	if ([d[@"state"] isEqualToString:@"exported"])
+		return L(@"Connecting", @"接入中");
+	return @"Linux";
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu
@@ -276,60 +341,54 @@ static NSString *state_label(NSDictionary *d)
 	refresh_language();
 	self.item.button.toolTip = L(@"xnulinux Toolbox", @"xnulinux 工具箱");
 	[menu removeAllItems];
+	[menu addItem:[NSMenuItem sectionHeaderWithTitle:L(@"Devices", @"设备")]];
+	[self addUSBItemsTo:menu];
+	[menu addItem:[self bluetoothItem]];
+
+	NSString *err = nil;
+	NSDictionary *pause = host_command(kPausePort, @"status", &err);
+	[menu addItem:[NSMenuItem separatorItem]];
+	[menu addItem:[NSMenuItem sectionHeaderWithTitle:L(@"Options", @"选项")]];
+	[menu addItem:[self keepRunningItem:pause error:err]];
+	[self addTrashItemsTo:menu];
+	[menu addItem:[self metalHUDItem]];
+
+	[menu addItem:[NSMenuItem separatorItem]];
+	if ([pause[@"version"] length])
+		[menu addItem:version_item(pause[@"version"])];
+	[menu addItem:item_with(L(@"Quit xnulinux Toolbox", @"退出 xnulinux 工具箱"), @selector(quit:), self, nil)];
+}
+
+/* The USB devices, then what happens to the next one. */
+- (void)addUSBItemsTo:(NSMenu *)menu
+{
 	NSString *err = nil;
 	NSDictionary *status = usb_command(@"list", &err);
 	if (!status) {
-		[menu addItem:note_item(err)];
-		[menu addItem:[NSMenuItem separatorItem]];
-		[self addCommonItemsTo:menu];
+		[menu addItem:note_item([NSString stringWithFormat:L(@"USB: %@", @"USB：%@"), err])];
 		return;
 	}
 	NSString *def = status[@"default"];
-	NSArray *devices = status[@"devices"];
-	[menu addItem:[NSMenuItem sectionHeaderWithTitle:L(@"USB Devices", @"USB 设备")]];
-	int shown = 0;
-	for (NSDictionary *d in devices) {
-		if (![d[@"eligible"] boolValue])
-			continue;
-		[menu addItem:[self deviceItem:d defaultMode:def]];
-		shown++;
-	}
-	if (shown == 0)
-		[menu addItem:note_item(L(@"No USB devices on the external ports", @"外接口上没有 USB 设备"))];
-	[menu addItem:[NSMenuItem separatorItem]];
+	for (NSDictionary *d in status[@"devices"])
+		if ([d[@"eligible"] boolValue])
+			[menu addItem:[self deviceItem:d defaultMode:def]];
 
 	/* The default: what a device with no rule of its own does when it is plugged in. */
-	NSMenuItem *defItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:L(@"Newly Plugged-In USB Devices: %@", @"新插入的 USB 设备：%@"), default_label(def)]
-							 action:NULL keyEquivalent:@""];
-	defItem.toolTip = L(@"For devices with no rule of their own", @"对没有单独设置规则的设备生效");
-	NSMenu *defMenu = [[NSMenu alloc] init];
-	defMenu.autoenablesItems = NO;
-	NSArray *modes = @[ @[ @"auto", L(@"Auto: to the Mac when its window has the focus", @"自动：Mac 窗口在前台时直通") ],
-			    @[ @"on", L(@"Always Pass Through to the Mac", @"总是直通给 Mac") ], @[ @"off", L(@"Keep on Linux", @"留在 Linux") ] ];
-	for (NSArray *m in modes) {
-		NSMenuItem *it = item_with(m[1], @selector(run:), self, [@"default " stringByAppendingString:m[0]]);
-		it.state = [def isEqualToString:m[0]] ? NSControlStateValueOn : NSControlStateValueOff;
-		[defMenu addItem:it];
-	}
-	defItem.submenu = defMenu;
-	[menu addItem:defItem];
-
-	[menu addItem:[NSMenuItem separatorItem]];
-	[self addCommonItemsTo:menu];
+	NSMenu *sub = [[NSMenu alloc] init];
+	[sub addItem:[NSMenuItem sectionHeaderWithTitle:L(@"Devices Without a Rule of Their Own", @"没有单独设置规则的设备")]];
+	NSArray *modes = @[ @[ @"auto", L(@"Auto: the Mac if Its Window Is in Front, Except Keyboards and Mice", @"自动：Mac 窗口在前台时给 Mac，键盘鼠标除外") ],
+			    @[ @"on", L(@"Always Use on the Mac", @"总是给 Mac 用") ], @[ @"off", L(@"Always Use on Linux", @"总是给 Linux 用") ] ];
+	for (NSArray *m in modes)
+		[sub addItem:choice_item(m[1], self, [@"default " stringByAppendingString:m[0]], [def isEqualToString:m[0]])];
+	[menu addItem:device_row(L(@"New USB Devices", @"新插入的 USB 设备"), default_label(def), sub)];
 }
 
-/* The end of the menu, there with or without the host's USB service. */
-- (void)addCommonItemsTo:(NSMenu *)menu
+- (NSMenuItem *)metalHUDItem
 {
-	[menu addItem:[self bluetoothItem]];
-	[self addTrashItemsTo:menu];
-	[menu addItem:[NSMenuItem separatorItem]];
-	NSMenuItem *hud = item_with(L(@"Metal HUD", @"Metal HUD"), @selector(toggleMetalHUD:), self, nil);
-	hud.toolTip = L(@"Performance overlay in Metal apps; quit and reopen an app for a change to apply", @"在 Metal 应用里显示性能信息；应用要退出重开才生效");
-	hud.state = metal_hud_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
-	[menu addItem:hud];
-	[menu addItem:[NSMenuItem separatorItem]];
-	[menu addItem:item_with(L(@"Quit xnulinux Toolbox", @"退出 xnulinux 工具箱"), @selector(quit:), self, nil)];
+	NSMenuItem *it = item_with(L(@"Metal HUD", @"Metal HUD"), @selector(toggleMetalHUD:), self, nil);
+	it.toolTip = L(@"Performance overlay in Metal apps; quit and reopen an app for a change to apply", @"在 Metal 应用里显示性能信息；应用要退出重开才生效");
+	it.state = metal_hud_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+	return it;
 }
 
 - (void)toggleMetalHUD:(id)sender
@@ -343,29 +402,20 @@ static NSString *state_label(NSDictionary *d)
 	}
 }
 
-/* "Bluetooth: On the Mac", with a submenu that gives the controller to the Mac or to Linux. */
 - (NSMenuItem *)bluetoothItem
 {
 	NSString *err = nil;
 	NSDictionary *bt = host_command(kBTPort, @"status", &err);
-	NSString *owner = bt[@"owner"];
-	NSString *where = !bt ? L(@"Unknown", @"未知") : [owner isEqualToString:@"linux"] ? L(@"On Linux", @"在 Linux 上") : L(@"On the Mac", @"在 Mac 上");
-	NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:L(@"Bluetooth: %@", @"蓝牙：%@"), where] action:NULL keyEquivalent:@""];
 	NSMenu *sub = [[NSMenu alloc] init];
-	sub.autoenablesItems = NO;
+	NSString *name = L(@"Bluetooth", @"蓝牙");
 	if (!bt) {
 		[sub addItem:note_item(err)];
-		top.submenu = sub;
-		return top;
+		return device_row(name, L(@"Unknown", @"未知"), sub);
 	}
-	NSArray *choices = @[ @[ @"mac", L(@"Use on the Mac", @"给 Mac 用") ], @[ @"linux", L(@"Use on Linux", @"给 Linux 用") ] ];
-	for (NSArray *c in choices) {
-		NSMenuItem *it = item_with(c[1], @selector(run:), self, [@"bt owner " stringByAppendingString:c[0]]);
-		it.state = [owner isEqualToString:c[0]] ? NSControlStateValueOn : NSControlStateValueOff;
-		[sub addItem:it];
-	}
-	top.submenu = sub;
-	return top;
+	BOOL linuxHas = [bt[@"owner"] isEqualToString:@"linux"];
+	[sub addItem:choice_item(L(@"Use on the Mac", @"给 Mac 用"), self, @"bt owner mac", !linuxHas)];
+	[sub addItem:choice_item(L(@"Use on Linux", @"给 Linux 用"), self, @"bt owner linux", linuxHas)];
+	return device_row(name, linuxHas ? @"Linux" : @"Mac", sub);
 }
 
 - (NSMenuItem *)deviceItem:(NSDictionary *)d defaultMode:(NSString *)def
@@ -373,38 +423,33 @@ static NSString *state_label(NSDictionary *d)
 	BOOL pass = [d[@"pass"] boolValue];
 	NSString *busid = d[@"busid"];
 	NSString *rule = d[@"rule"];
-	NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:d[@"name"] action:NULL keyEquivalent:@""];
-	top.state = pass ? NSControlStateValueOn : NSControlStateValueOff;
 	NSMenu *sub = [[NSMenu alloc] init];
-	sub.autoenablesItems = NO;
 
-	NSMenuItem *toggle = item_with(pass ? L(@"Give Back to Linux", @"收回到 Linux") : L(@"Pass Through to the Mac", @"直通到 Mac"), @selector(run:), self,
-				       [NSString stringWithFormat:@"%@ %@", pass ? @"detach" : @"attach", busid]);
-	[sub addItem:toggle];
+	[sub addItem:choice_item(L(@"Use on the Mac", @"给 Mac 用"), self, [@"attach " stringByAppendingString:busid], pass)];
+	[sub addItem:choice_item(L(@"Use on Linux", @"给 Linux 用"), self, [@"detach " stringByAppendingString:busid], !pass)];
 	if ([d[@"override"] boolValue])
-		[sub addItem:note_item(L(@"(set by hand until it is unplugged)", @"（这次插入手动设的，拔掉就失效）"))];
-	[sub addItem:[NSMenuItem separatorItem]];
+		[sub addItem:note_item(L(@"Set by hand, until it is unplugged", @"手动设的，拔掉就失效"))];
 
-	NSString *followTitle = [NSString stringWithFormat:L(@"Follow the Default (%@)", @"跟随默认（%@）"), default_label(def)];
-	NSArray *rules = @[ @[ @"always", L(@"Always Pass Through", @"总是直通") ], @[ @"never", L(@"Never Pass Through", @"从不直通") ], @[ @"none", followTitle ] ];
-	for (NSArray *r in rules) {
-		NSMenuItem *it = item_with(r[1], @selector(run:), self, [NSString stringWithFormat:@"rule %@ %@", busid, r[0]]);
-		BOOL on = [r[0] isEqualToString:@"none"] ? rule.length == 0 : [rule isEqualToString:r[0]];
-		it.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-		[sub addItem:it];
-	}
 	[sub addItem:[NSMenuItem separatorItem]];
-	[sub addItem:note_item([NSString stringWithFormat:L(@"%@ · port %@ · %@", @"%@ · 端口 %@ · %@"), d[@"key"], busid, state_label(d)])];
+	[sub addItem:[NSMenuItem sectionHeaderWithTitle:L(@"Whenever It Is Plugged In", @"每次插入时")]];
+	NSString *followTitle = [NSString stringWithFormat:L(@"Follow the Default (%@)", @"跟随默认（%@）"), default_label(def)];
+	NSArray *rules = @[ @[ @"none", followTitle ], @[ @"always", L(@"Always Use on the Mac", @"总是给 Mac 用") ], @[ @"never", L(@"Always Use on Linux", @"总是给 Linux 用") ] ];
+	for (NSArray *r in rules) {
+		BOOL on = [r[0] isEqualToString:@"none"] ? rule.length == 0 : [rule isEqualToString:r[0]];
+		[sub addItem:choice_item(r[1], self, [NSString stringWithFormat:@"rule %@ %@", busid, r[0]], on)];
+	}
+
+	[sub addItem:[NSMenuItem separatorItem]];
+	[sub addItem:note_item([NSString stringWithFormat:L(@"%@ · port %@", @"%@ · 端口 %@"), d[@"key"], busid])];
 	if ([d[@"rule_key"] length] && ![d[@"rule_key"] isEqualToString:d[@"key"]])
 		[sub addItem:note_item([NSString stringWithFormat:L(@"Rule set for the model %@", @"规则按型号 %@"), d[@"rule_key"]])];
-	top.submenu = sub;
-	return top;
+	return device_row(d[@"name"], owner_label(d), sub);
 }
 
 - (void)run:(NSMenuItem *)sender
 {
 	NSString *command = sender.representedObject;
-	if (![self confirm:command])
+	if (!command || ![self confirm:command])
 		return;
 	NSString *err = nil;
 	if (!run_command(command, &err)) {

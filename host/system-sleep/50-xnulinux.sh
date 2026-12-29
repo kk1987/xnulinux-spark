@@ -19,7 +19,9 @@ case "$1" in
         if ! systemctl is-active -q xnulinux.service; then
             exit 0
         fi
-        if [ "$2" = "suspend" ]; then
+        if [ "$2" = "suspend" ] && [ "$(cat /sys/module/fki/parameters/pause 2>/dev/null)" = Y ]; then
+            exit 0	# paused (mac-pause): parked already, the idle states on, and it stays so after the resume
+        elif [ "$2" = "suspend" ]; then
             touch "$IDLE_FLAG"
             for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
                 [ -e "$f" ] && echo 0 > "$f" 2>/dev/null || true
@@ -61,6 +63,7 @@ case "$1" in
                     c=$((c + 1))
                 done
             fi
+            [ -x /usr/local/sbin/xnulinux-cpuidle ] && /usr/local/sbin/xnulinux-cpuidle	# LPI-1 back on battery
             logger -t xnulinux-sleep "resumed xnulinux after s2idle (cpuidle re-disabled on XNU CPUs)"
         fi
         if [ -e "$FLAG" ]; then

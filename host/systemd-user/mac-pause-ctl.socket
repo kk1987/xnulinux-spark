@@ -1,0 +1,11 @@
+[Unit]
+Description=xnulinux: mac-pause's switch in the xnulinux Toolbox
+
+[Socket]
+ListenStream=192.168.77.1:3247
+# xnu0 is only there while macOS runs
+FreeBind=yes
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

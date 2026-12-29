@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 11:14:36 -0800
+Subject: [PATCH 93/93] feat(xnu-patches,fki-ko): Sleep in the hosted system
+ goes to the host
+
+IOPMSleepSystem without options, which the Apple menu's Sleep and pmset
+sleepnow call, was refused. It now tells the host (LINUX64_CALL_SLEEP)
+and succeeds, and fki.ko sends its processes a uevent, FKI_EVENT=sleep.
+A process that listens can answer with xnulinux-boot.sh pause; without
+one nothing happens. XNU's own sleeps (idle, low battery) and requests
+with options stay refused by sleep-disabled.
+
+An older kernel or module on either side keeps the refusal, so the ABI
+version stays.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
+---
+ fki-ko/fki.h                                  |  5 ++
+ fki-ko/fki_common.c                           | 18 ++++++
+ xnu-ko/test/test.c                            | 19 +++++++
+ xnu-ko/xnu_main.c                             | 10 +++-
+ ...2-linux64-sleep-requests-to-the-host.patch | 56 +++++++++++++++++++
+ xnu-patches/include/linux64_abi.h             |  1 +
+ 6 files changed, 107 insertions(+), 2 deletions(-)
+ create mode 100644 xnu-patches/0052-linux64-sleep-requests-to-the-host.patch
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index 32e13f3..e76b82c 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -443,6 +443,11 @@ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
+ void fki_pm_unregister(void);
+ void fki_pm_park_cpu(void);
+ int fki_pm_parked_count(void);
++/*
++ * The foreign system's user asked it to sleep. Told to the host's processes as a "change" uevent of this module with
++ * FKI_EVENT=sleep; one of them may answer with a pause. Safe from atomic foreign context.
++ */
++void fki_sleep_request(void);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index b8fb9dd..44bbefc 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -18,6 +18,7 @@
+ #include <linux/fs.h>
+ #include <linux/hrtimer.h>
+ #include <linux/irqflags.h>
++#include <linux/kobject.h>
+ #include <linux/kthread.h>
+ #include <linux/math64.h>
+ #include <linux/miscdevice.h>
+@@ -1250,6 +1251,22 @@ static int fki_pause_set(const char *val, const struct kernel_param *kp)
+ static const struct kernel_param_ops fki_pause_ops = { .set = fki_pause_set, .get = param_get_bool };
+ module_param_cb(pause, &fki_pause_ops, &fki_pm_paused, 0644);
+ 
++static void fki_sleep_work_fn(struct work_struct *work)
++{
++	char *env[] = { "FKI_EVENT=sleep", NULL };
++	int err = kobject_uevent_env(&THIS_MODULE->mkobj.kobj, KOBJ_CHANGE, env);
++
++	if (err)
++		pr_err("fki: the sleep request reached nobody: %d\n", err);
++}
++static DECLARE_WORK(fki_sleep_work, fki_sleep_work_fn);
++
++void fki_sleep_request(void)
++{
++	fki_queue_work(NULL, &fki_sleep_work);
++}
++EXPORT_SYMBOL(fki_sleep_request);
++
+ static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+ {
+ 	int err = 0;
+@@ -1362,6 +1379,7 @@ static int __init fki_init(void)
+ static void __exit fki_exit(void)
+ {
+ 	unregister_pm_notifier(&fki_pm_nb);
++	cancel_work_sync(&fki_sleep_work);
+ 	if (fki_input_dev.this_device) {
+ 		misc_deregister(&fki_input_dev);
+ 		fki_input_dev.this_device = NULL;
+diff --git a/xnu-ko/test/test.c b/xnu-ko/test/test.c
+index 221ffdd..5d6e791 100644
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -312,6 +312,8 @@ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)o
+ void fki_pm_unregister(void) {}
+ void fki_pm_park_cpu(void) {}
+ int fki_pm_parked_count(void) { return 0; }
++static int host_sleep_requests;
++void fki_sleep_request(void) { host_sleep_requests++; }
+ long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+ { (void)file; (void)buf; (void)len; (void)off; return -95; }
+ int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
+@@ -1497,6 +1499,22 @@ static int c_power_events(void)
+ 	in_run = power_events_in_run;
+ 	return insmod(0, 0) || run_bad;
+ }
++static void sleep_in_run(void)
++{
++	long long r = -19;
++	int bad = 0;
++
++	CK(xnu_hook(LINUX64_CALL_SLEEP, (unsigned long)&r, 0) == 0, "a sleep request ended the run");
++	CK(r == 0 && host_sleep_requests == 1, "sleep: result %lld, the host heard %d", r, host_sleep_requests);
++	run_bad = bad;
++}
++static int c_sleep(void)
++{
++	small();
++	host_sleep_requests = 0;
++	in_run = sleep_in_run;
++	return insmod(0, 0) || run_bad;
++}
+ static void sensors_in_run(void)
+ {
+ 	struct linux64_sensors_info q;
+@@ -2069,6 +2087,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
+ 	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
+ 	{ "device events stay unarmed until their driver calls in; LINUX64_CALL_POWER_READ copies telemetry and arms FKI_EVENT_POWER", c_power_events },
+ 	{ "LINUX64_CALL_SENSORS_READ copies the host's sensors in order, at most LINUX64_SENSORS_MAX, none on a host without", c_sensors },
++	{ "LINUX64_CALL_SLEEP tells the host, and the run goes on", c_sleep },
+ 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
+ 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
+ 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index d5dd32f..8bd62b4 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -1424,6 +1424,12 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
+ 		}
+ 		return 0;
+ 	}
++	if (call == LINUX64_CALL_SLEEP) {		/* the Apple menu's Sleep, pmset sleepnow: the host may pause the run */
++		logs("xnu: the hosted system asks for sleep");
++		fki_sleep_request();
++		if (a1) *(long long *)a1 = 0;
++		return 0;
++	}
+ 	if (call == LINUX64_CALL_SENSORS_READ) {	/* host hwmon sensors: q->count of them, q->result 0 or -errno */
+ 		struct linux64_sensors_info *q = (struct linux64_sensors_info *)a1;
+ 		if (q) {
+@@ -1946,8 +1952,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 	adt_node(&a, 2, 0);				/* /defaults: XNU looks these up without checking */
+ 	adt_prop_str(&a, "name", "defaults");
+ 	/*
+-	 * No system sleep: the root domain refuses every request for one (the Apple menu's, pmset sleepnow, an idle or low
+-	 * battery sleep) with kIOReturnNotPermitted. Its CPUs cannot be taken down here: cpu_sleep() must not return, and
++	 * No system sleep: the root domain refuses it (idle, low battery) with kIOReturnNotPermitted; what a process asks
++	 * for (the Apple menu, pmset sleepnow) goes to the host instead (LINUX64_CALL_SLEEP). The CPUs cannot be taken down here: cpu_sleep() must not return, and
+ 	 * XnuCPU has nothing to stop a CPU with, so a sleep that went ahead would end in panic("zombie processor").
+ 	 */
+ 	adt_prop_u32(&a, "sleep-disabled", 1);
+diff --git a/xnu-patches/0052-linux64-sleep-requests-to-the-host.patch b/xnu-patches/0052-linux64-sleep-requests-to-the-host.patch
+new file mode 100644
+index 0000000..ec48300
+--- /dev/null
++++ b/xnu-patches/0052-linux64-sleep-requests-to-the-host.patch
+@@ -0,0 +1,56 @@
++From: xnulinux
++Subject: [PATCH] linux64: a user's sleep request goes to the host
++
++XNU cannot sleep by itself here: nothing takes its CPUs down (xnu.ko sets sleep-disabled for that). The host can pause
++it. IOPMSleepSystem without options, which the Apple menu's Sleep and pmset sleepnow call, tells the host and succeeds.
++Requests with options (powerd's own) and the kernel's (idle, low battery, the lid) are refused as before.
++---
++diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
++--- a/bsd/kern/linux64_host.c
+++++ b/bsd/kern/linux64_host.c
++@@ -173,6 +173,19 @@
++ 	return (long)result;
++ }
++ 
+++/* A process asked for system sleep: 0 when the host was told, or a negative errno. The host may pause XNU. */
+++long linux64_sleep_request(void);
+++long
+++linux64_sleep_request(void)
+++{
+++	int64_t result = -L64_ENODEV;
+++
+++	if (linux64_hook != 0) {
+++		linux64_call(LINUX64_CALL_SLEEP, &result);
+++	}
+++	return (long)result;
+++}
+++
++ /* Discard [offset, offset + length) on a disk unit (host punch-hole): 0, or a negative errno. */
++ long linux64_disk_discard(unsigned int unit, unsigned long offset, unsigned long length);
++ long
++diff --git a/iokit/Kernel/RootDomainUserClient.cpp b/iokit/Kernel/RootDomainUserClient.cpp
++--- a/iokit/Kernel/RootDomainUserClient.cpp
+++++ b/iokit/Kernel/RootDomainUserClient.cpp
++@@ -41,6 +41,8 @@
++ #include <IOKit/pwr_mgt/IOPMPrivate.h>
++ #include <sys/proc.h>
++ 
+++extern "C" long linux64_sleep_request(void);
+++
++ #define super IOUserClient2022
++ 
++ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++@@ -136,7 +138,12 @@
++ 			fOwner->removeProperty( kRootDomainSleepOptionsKey );
++ 		}
++ 
++-		*returnCode = fOwner->sleepSystemOptions( sleepOptionsDict );
+++		if (sleepOptionsDict) {
+++			*returnCode = fOwner->sleepSystemOptions( sleepOptionsDict );
+++		} else {
+++			/* linux64: a user's sleep (the Apple menu, pmset sleepnow) is the host's to do: it pauses XNU */
+++			*returnCode = linux64_sleep_request() == 0 ? kIOReturnSuccess : kIOReturnNotPermitted;
+++		}
++ 		OSSafeReleaseNULL(unserializedObject);
++ 		OSSafeReleaseNULL(unserializeErrorString);
++ 	} else {
+diff --git a/xnu-patches/include/linux64_abi.h b/xnu-patches/include/linux64_abi.h
+index 39fc51f..c9e66b0 100644
+--- a/xnu-patches/include/linux64_abi.h
++++ b/xnu-patches/include/linux64_abi.h
+@@ -69,6 +69,7 @@ enum linux64_call {
+ 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
+ 	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
+ 	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents, fans, SoC power */
++	LINUX64_CALL_SLEEP          = 837,	/* a1 = i64 *: a process asked for system sleep (the Apple menu); 0: the host was told */
+ 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
+ 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
+ 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */

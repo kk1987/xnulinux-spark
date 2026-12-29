@@ -1,0 +1,10 @@
+[Unit]
+Description=xnulinux: pause the hosted macOS while its viewer is closed (mac-pause)
+
+[Service]
+ExecStart=%h/.local/bin/mac-pause daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

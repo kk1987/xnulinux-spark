@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 10:48:11 -0800
+Subject: [PATCH 92/93] feat(fki-ko): pause the hosted system while Linux runs
+ on
+
+An idle hosted system costs an N1X laptop about 5 W. The parking that a
+host suspend uses now also answers to fki.ko's parameter "pause", and
+xnulinux-boot.sh has pause and resume: a pause parks XNU's CPUs, freezes
+the GPU bridge, whose render servers poll every 10 ms, and gives the
+CPUs their idle states back. It takes 0.06 s, a resume 0.14 s. A host
+suspend during a pause leaves it parked; a stop resumes it first.
+
+System sleep inside the hosted system is refused now, by the device
+tree's /defaults sleep-disabled. XnuCPU cannot take a CPU down, so a
+sleep from the Apple menu would have gone on to panic("zombie
+processor"). pmset sleepnow gets kIOReturnNotPermitted instead.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
+---
+ fki-ko/fki.h                        |  2 +
+ fki-ko/fki_common.c                 | 72 +++++++++++++++++++++++------
+ scripts/xnulinux-boot.sh            | 56 ++++++++++++++++------
+ tests/scripts/xnulinux-boot.test.sh | 33 ++++++++++++-
+ xnu-ko/xnu_main.c                   | 19 +++++---
+ 5 files changed, 146 insertions(+), 36 deletions(-)
+
+diff --git a/fki-ko/fki.h b/fki-ko/fki.h
+index 98999e6..32e13f3 100644
+--- a/fki-ko/fki.h
++++ b/fki-ko/fki.h
+@@ -436,6 +436,8 @@ long fki_sensor_read(unsigned int index, struct fki_sensor *out);
+  * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
+  * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)
+  * before freeze_processes() freezes the loading task and resume seamlessly after thaw.
++ * The same two calls pause the foreign kernel while Linux runs on: 1 in fki.ko's parameter "pause" parks it, 0 lets it
++ * go on (scripts/xnulinux-boot.sh pause, resume). A host suspend during a pause leaves it parked.
+  */
+ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
+ void fki_pm_unregister(void);
+diff --git a/fki-ko/fki_common.c b/fki-ko/fki_common.c
+index 782e9c5..b8fb9dd 100644
+--- a/fki-ko/fki_common.c
++++ b/fki-ko/fki_common.c
+@@ -1124,6 +1124,7 @@ EXPORT_SYMBOL(fki_input_read);
+ static DEFINE_MUTEX(fki_pm_lock);
+ static int (*fki_pm_on_suspend)(void);
+ static void (*fki_pm_on_resume)(void);
++static bool fki_pm_paused;	/* parked by the parameter "pause", not for a host suspend */
+ static atomic_t fki_pm_quiesce;
+ static atomic_t fki_pm_parked;
+ static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
+@@ -1191,12 +1192,64 @@ void fki_pm_unregister(void)
+ 	mutex_lock(&fki_pm_lock);
+ 	fki_pm_on_suspend = NULL;
+ 	fki_pm_on_resume = NULL;
++	fki_pm_paused = false;
+ 	atomic_set(&fki_pm_quiesce, 0);
+ 	wake_up_all(&fki_pm_resume_wq);
+ 	mutex_unlock(&fki_pm_lock);
+ }
+ EXPORT_SYMBOL(fki_pm_unregister);
+ 
++/* Both under fki_pm_lock */
++static int fki_pm_park_all(void)
++{
++	int err;
++
++	if (!fki_pm_on_suspend)
++		return 0;
++	/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
++	for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
++		msleep(5);
++	atomic_set(&fki_pm_quiesce, 1);
++	err = fki_pm_on_suspend();
++	if (err) {
++		atomic_set(&fki_pm_quiesce, 0);
++		wake_up_all(&fki_pm_resume_wq);
++	}
++	return err;
++}
++
++static void fki_pm_unpark_all(void)
++{
++	if (fki_pm_on_resume)
++		fki_pm_on_resume();
++	atomic_set(&fki_pm_quiesce, 0);
++	wake_up_all(&fki_pm_resume_wq);
++}
++
++/* The parameter "pause": 1 parks the foreign kernel's CPUs and leaves Linux running, 0 lets them go on */
++static int fki_pause_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int err = kstrtobool(val, &on);
++
++	if (err)
++		return err;
++	mutex_lock(&fki_pm_lock);
++	if (on && !fki_pm_on_suspend) {
++		err = -ENODEV;	/* no foreign kernel runs */
++	} else if (on && !fki_pm_paused) {
++		err = fki_pm_park_all();
++		fki_pm_paused = !err;
++	} else if (!on && fki_pm_paused) {
++		fki_pm_paused = false;
++		fki_pm_unpark_all();
++	}
++	mutex_unlock(&fki_pm_lock);
++	return err;
++}
++static const struct kernel_param_ops fki_pause_ops = { .set = fki_pause_set, .get = param_get_bool };
++module_param_cb(pause, &fki_pause_ops, &fki_pm_paused, 0644);
++
+ static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+ {
+ 	int err = 0;
+@@ -1206,25 +1259,14 @@ static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *
+ 	switch (action) {
+ 	case PM_SUSPEND_PREPARE:
+ 		mutex_lock(&fki_pm_lock);
+-		if (fki_pm_on_suspend) {
+-			/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
+-			for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
+-				msleep(5);
+-			atomic_set(&fki_pm_quiesce, 1);
+-			err = fki_pm_on_suspend();
+-			if (err) {
+-				atomic_set(&fki_pm_quiesce, 0);
+-				wake_up_all(&fki_pm_resume_wq);
+-			}
+-		}
++		if (!fki_pm_paused)	/* paused: its CPUs are parked already, and stay so after the resume */
++			err = fki_pm_park_all();
+ 		mutex_unlock(&fki_pm_lock);
+ 		return err ? notifier_from_errno(err) : NOTIFY_DONE;
+ 	case PM_POST_SUSPEND:
+ 		mutex_lock(&fki_pm_lock);
+-		if (fki_pm_on_resume)
+-			fki_pm_on_resume();
+-		atomic_set(&fki_pm_quiesce, 0);
+-		wake_up_all(&fki_pm_resume_wq);
++		if (!fki_pm_paused)
++			fki_pm_unpark_all();
+ 		mutex_unlock(&fki_pm_lock);
+ 		return NOTIFY_DONE;
+ 	case PM_HIBERNATION_PREPARE:
+diff --git a/scripts/xnulinux-boot.sh b/scripts/xnulinux-boot.sh
+index 21cc520..fd658f0 100755
+--- a/scripts/xnulinux-boot.sh
++++ b/scripts/xnulinux-boot.sh
+@@ -10,8 +10,10 @@
+ #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
+ #        xnulinux-boot.sh stop       end it: a shutdown from inside, forced (shutdown -h) after STOP_WAIT s, cut after
+ #                                    STOP_FORCE_WAIT s more
++#        xnulinux-boot.sh pause      park its CPUs until resume (or stop): it keeps its memory, uses no CPU, answers nothing
++#        xnulinux-boot.sh resume     let it go on where it was
+ #   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
+-#   is an error, and so is one beside stop
++#   is an error, and so is one beside stop, pause or resume
+ #
+ # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
+ # environment:
+@@ -28,7 +30,7 @@
+ #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
+ #   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
+ set -euo pipefail
+-WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
++WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop", "pause" and "resume" are said alone)
+ ARGS=("$@")
+ for ((i = 0; i < ${#ARGS[@]}; i++)); do
+   case ${ARGS[i]} in
+@@ -39,7 +41,7 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
+     --disk2)
+       [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: --disk2 needs a path" >&2; exit 2; }
+       DISK2_ARG=${ARGS[i + 1]}; i=$((i + 1));;
+-    stop) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: stop is said alone" >&2; exit 2; };;
++    stop|pause|resume) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: ${ARGS[i]} is said alone" >&2; exit 2; };;
+     *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
+   esac
+ done
+@@ -62,12 +64,47 @@ irqs_back() {	# Linux's device interrupts back on the CPUs they had before the s
+ }
+ # The GPU bridge stopped, without waiting: its unit is ordered to stop after xnulinux.service, whose own stop this may be
+ drm_stop() { sudo systemctl stop --no-block xnudrmd 2>/dev/null || true; }
++# XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
++# one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
++idle_states_off() {
++  XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:${CPUS:-1}] or list(range(${CPUS:-1})))))")
++  XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
++  write_each 1 "${XIDLE[@]}"
++  # IDLE_CMD (/etc/xnulinux.conf): a command run as root after that, which may let them back into some (the shallowest one
++  # while a laptop is on battery, say). Whatever calls it later, at a power source change, is the host's to set up.
++  if [ -n "${IDLE_CMD:-}" ]; then sudo $IDLE_CMD || echo "IDLE_CMD ($IDLE_CMD) failed: XNU's CPUs stay out of the deep idle states" >&2; fi
++}
++idle_states_on() { write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'; }	# XNU's CPUs are Linux's again
++# A pause (fki.ko's parameter): XNU's CPUs parked where they are, its memory kept, Linux running on. The GPU bridge is
++# frozen meanwhile (its render servers' threads poll every 10 ms each, whether anything draws or not) and the CPUs may
++# use every idle state. A resume takes the three back in the opposite order: XNU never runs without its GPU bridge.
++PAUSE=/sys/module/fki/parameters/pause
++paused() { [ "$(cat $PAUSE 2>/dev/null)" = Y ]; }
++resume() {
++  idle_states_off
++  if [ "$(systemctl show -P FreezerState xnudrmd 2>/dev/null)" = frozen ]; then sudo systemctl thaw xnudrmd; fi
++  echo 0 | sudo tee $PAUSE >/dev/null
++}
++case ${1:-} in
++pause)
++  [ -d /sys/module/xnu ] || { echo "no hosted system is running" >&2; exit 1; }
++  if paused; then echo "hosted system paused already"; exit 0; fi
++  echo 1 | sudo tee $PAUSE >/dev/null || { echo "the hosted system did not pause (journalctl -k)" >&2; exit 1; }
++  if systemctl is-active -q xnudrmd; then sudo systemctl freeze xnudrmd || echo "xnudrmd did not freeze: its render servers go on polling" >&2; fi
++  idle_states_on
++  echo "hosted system paused"; exit;;
++resume)
++  [ -d /sys/module/xnu ] || { echo "no hosted system is running" >&2; exit 1; }
++  if ! paused; then echo "hosted system not paused"; exit 0; fi
++  resume; echo "hosted system resumed"; exit;;
++esac
+ if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from inside, else its disk synced and stopped) and remove xnu.ko
+   if [ ! -d /sys/module/xnu ]; then
+     drm_stop
+     irqs_back
+     echo "no hosted system is running"; exit 0
+   fi
++  if paused; then resume; fi	# it takes the shutdown itself
+   # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
+   # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 2 s, then the
+   # console counts as gone and nothing more is typed (a ring with room takes a line at once)
+@@ -115,7 +152,7 @@ EOF
+   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
+   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
+   drm_stop
+-  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'	# XNU's CPUs are Linux's again
++  idle_states_on
+   irqs_back
+   echo "hosted system stopped"
+   exit
+@@ -277,14 +314,7 @@ sys.exit(not ok)
+ PY
+ fi
+ GPU_CPUS=${GPU_CPUS:-$HOSTCPUS}
+-# XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
+-# one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
+-XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
+-XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
+-write_each 1 "${XIDLE[@]}"
+-# IDLE_CMD (/etc/xnulinux.conf): a command run as root after that, which may let them back into some (the shallowest one
+-# while a laptop is on battery, say). Whatever calls it later, at a power source change, is the host's to set up.
+-if [ -n "${IDLE_CMD:-}" ]; then sudo $IDLE_CMD || echo "IDLE_CMD ($IDLE_CMD) failed: XNU's CPUs stay out of the deep idle states" >&2; fi
++idle_states_off
+ # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
+ # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
+ # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
+@@ -434,7 +464,7 @@ collect() {	# the run's kernel log, kept; the status says how it ended
+   if [ -d /sys/module/xnu ]; then sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2; fi
+   drm_stop
+   # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
+-  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'
++  idle_states_on
+   irqs_back
+   sudo mkdir -p "$LOGDIR"
+   LOG=$LOGDIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
+diff --git a/tests/scripts/xnulinux-boot.test.sh b/tests/scripts/xnulinux-boot.test.sh
+index 70d14b3..6c55aa3 100755
+--- a/tests/scripts/xnulinux-boot.test.sh
++++ b/tests/scripts/xnulinux-boot.test.sh
+@@ -51,7 +51,20 @@ stub lsblk <<'EOF'
+ [ -e "$T/rotates" ] && echo 1 || echo 0
+ EOF
+ stub sync < /dev/null
+-stub systemctl < /dev/null
++stub systemctl <<'EOF'	# xnudrmd's freezer, with what XNU's pause was at each change
++Z=$R/sys/module/fki/parameters/pause
++case "$*" in
++"freeze xnudrmd") echo "freeze pause=$(cat "$Z")" >> "$T/freezer"; : > "$T/frozen";;
++"thaw xnudrmd") echo "thaw pause=$(cat "$Z")" >> "$T/freezer"; rm -f "$T/frozen";;
++"show -P FreezerState xnudrmd") [ -e "$T/frozen" ] && echo frozen || echo running;;
++esac
++EOF
++stub tee <<'EOF'	# the kernel shows a bool parameter as Y or N
++case ${*: -1} in
++*/fki/parameters/pause) read -r v; [ "$v" = 1 ] && echo Y > "${*: -1}" || echo N > "${*: -1}";;
++*) PATH=${PATH#*:} exec tee "$@";;
++esac
++EOF
+ stub systemd-run < /dev/null
+ stub sleep <<'EOF'
+ case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the script's waits, shortened
+@@ -92,7 +105,7 @@ EOF
+ stub insmod <<'EOF'
+ case $1 in
+ *fki.ko)
+-  mkdir -p "$R/sys/module/fki/parameters"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
++  mkdir -p "$R/sys/module/fki/parameters"; echo N > "$R/sys/module/fki/parameters/pause"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
+   for a in "$@"; do case $a in carve_base=*|carve_mb=*) echo "${a#*=}" > "$R/sys/module/fki/parameters/${a%%=*}";; esac; done
+   exit 0;;
+ esac
+@@ -177,6 +190,22 @@ host; echo 'IDLE_CMD=false' > "$R/etc/xnulinux.conf"; boot; s=$?
+ check '... one that fails is reported and does not stop the start' eval '[ $s = 0 ] && is "$I" 1 && grep -q "^IDLE_CMD (false) failed" "$T/out"'
+ boot stop
+ 
++# ---- pause and resume
++host; boot; I="$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable"; Z="$R/sys/module/fki/parameters/pause"
++rm -f "$T/freezer" "$T/frozen"; boot pause; s=$?
++check 'pause parks XNU, then freezes the GPU bridge, and gives the CPU its idle states back' \
++  eval '[ $s = 0 ] && is "$Z" Y && is "$T/freezer" "freeze pause=Y" && is "$I" 0'
++boot resume; s=$?
++check 'resume thaws the GPU bridge before XNU runs again, and takes the idle states back' \
++  eval '[ $s = 0 ] && is "$Z" N && [ "$(tail -1 "$T/freezer")" = "thaw pause=Y" ] && is "$I" 1'
++boot pause; boot stop; s=$?
++check 'a stop during a pause resumes first, then shuts down from inside' \
++  eval '[ $s = 0 ] && [ ! -e "$T/frozen" ] && [ ! -d "$R/sys/module/xnu" ] && ! grep -q "run stopped by the host" "$T/klog"'
++boot pause; s=$?
++check 'pause with no hosted system running: refused' [ $s = 1 ]
++boot pause now; s=$?
++check 'pause is said alone: status 2' [ $s = 2 ]
++
+ # ---- a stop whose loginwindow shutdown an app holds up (STOP_WAIT s): shutdown -h
+ host blocked; boot
+ STOP_WAIT=1 boot stop; s=$?
+diff --git a/xnu-ko/xnu_main.c b/xnu-ko/xnu_main.c
+index 6a89222..d5dd32f 100644
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -706,8 +706,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
+ }
+ 
+ /*
+- * Pausing the run for host s2idle: mirrors stop_park() so all active XNU CPUs leave XNU together
+- * (preventing a CPU parked inside a spinlock from deadlocking another CPU spinning in XNU).
++ * Pausing the run for a host suspend, or for as long as the host asks (fki's pause parameter): mirrors stop_park() so
++ * all active XNU CPUs leave XNU together (preventing a CPU parked inside a spinlock from deadlocking another CPU
++ * spinning in XNU).
+  * Once parked >= active, SUSPEND_COMMIT is set and every CPU enters fki_pm_park_cpu() (freezable sleep).
+  */
+ static inline int suspend_cas(unsigned old, unsigned new)
+@@ -766,7 +767,7 @@ static int xnu_pm_suspend(void)
+ 		unsigned active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
+ 		if ((READ_ONCE(suspend_state) & SUSPEND_COMMIT) && fki_pm_parked_count() >= (int)active) {
+ 			fki_disk_drain();
+-			logs("xnu: suspended for host s2idle (all CPUs parked)");
++			logs("xnu: suspended for the host (all CPUs parked)");
+ 			return 0;
+ 		}
+ 		kick_other_cpus(-1);
+@@ -774,7 +775,7 @@ static int xnu_pm_suspend(void)
+ 	}
+ 	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
+-	logs_alert("xnu: s2idle park timed out; aborting host suspend");
++	logs_alert("xnu: not all CPUs parked within 5 s: not suspended");
+ 	return -16;	/* -EBUSY */
+ }
+ 
+@@ -783,7 +784,7 @@ static void xnu_pm_resume(void)
+ 	__atomic_add_fetch(&suspend_gen, 1, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
+-	logs("xnu: resuming after host s2idle");
++	logs("xnu: resuming");
+ }
+ 
+ /*
+@@ -1942,8 +1943,14 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
+ 		adt_prop_u64(&a, "timebase-frequency", fki_counter_frequency());
+ 		adt_prop_u32(&a, "cluster-type", (ecpus >> c) & 1 ? 'E' : 'P');	/* the AMP scheduler wants E/M/P, not SMP */
+ 	}
+-	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
++	adt_node(&a, 2, 0);				/* /defaults: XNU looks these up without checking */
+ 	adt_prop_str(&a, "name", "defaults");
++	/*
++	 * No system sleep: the root domain refuses every request for one (the Apple menu's, pmset sleepnow, an idle or low
++	 * battery sleep) with kIOReturnNotPermitted. Its CPUs cannot be taken down here: cpu_sleep() must not return, and
++	 * XnuCPU has nothing to stop a CPU with, so a sleep that went ahead would end in panic("zombie processor").
++	 */
++	adt_prop_u32(&a, "sleep-disabled", 1);
+ 	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+ 	adt_prop_str(&a, "name", "product");
+ 	/*

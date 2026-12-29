@@ -11,6 +11,7 @@
 # window forward (a KWin script) and exits.
 # Settings: ~/.config/xnulinux/mac-gui.env (template: mac-gui.env next to this script), shell assignments exported to
 # the viewer, e.g. XNU_TOUCHPAD_PASSTHROUGH=1 for the raw Magic Trackpad 2 passthrough. Read when the viewer starts.
+# macOS is paused while the viewer is closed (mac-pause, next to this script), and resumed here.
 # Docs: docs/setup.md
 set -euo pipefail
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/xnulinux/mac-gui.env
@@ -88,6 +89,12 @@ if [ -z "${MAC_GUI_VNC:-}" ] && [ -z "${MAC_GUI_HOST:-}" ]; then
   prev=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop 2>/dev/null || true)
   if [ -n "$prev" ] && [ "$prev" != "2" ]; then
     printf '%s\n' "$prev" > "${XDG_RUNTIME_DIR:-/tmp}/mac-gui.prev-desktop"
+  fi
+  # mac-pause pauses macOS while no viewer is open. Held through the viewer's life, like fd 9; a pause under way ends first.
+  exec 8> "${XDG_RUNTIME_DIR:-/tmp}/mac-pause.lock"
+  flock -s 8
+  if [ "$(cat /sys/module/fki/parameters/pause 2>/dev/null)" = Y ]; then
+    "${XNULINUX_BOOT:-/opt/xnulinux/scripts/xnulinux-boot.sh}" resume 8>&- 9>&- || { note "macOS did not resume"; exit 1; }
   fi
   exec "${XNU_SDL_VIEWER:-$HOME/.local/bin/xnu-sdl-viewer}" --swap-alt-cmd --fullscreen "$@"
 fi

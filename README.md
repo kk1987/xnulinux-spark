@@ -47,8 +47,9 @@ It has two parts: my patches to xnulinux, and the Linux and macOS setup around t
 - **Brightness.** macOS's brightness sliders (Control Center, System Settings) and KDE's move the laptop's backlight and follow each other.
 - **Battery and sensors.** The laptop's battery and charger show up in macOS's menu bar, Control Center, System Settings > Battery and `pmset`: percentage, charging, time left and USB-C PD watts. The host's temperatures and power show up too, for Stats and iStat Menus, and for apps that won't start without them (3DMark's launcher).
 - **Bluetooth.** The laptop's Bluetooth controller is macOS's own, driven by macOS's Bluetooth stack: pairing, AirPods (they connect when worn) and other audio, keyboards and mice, Continuity's LE advertising. Calls work, with the headset's microphone and earpiece. xnulinux Toolbox switches Bluetooth between macOS and Linux on demand too.
-- **USB passthrough.** USB devices plugged into the laptop are passed through over USB/IP to a user-mode USB host controller in macOS: iPhones and iPads for Xcode, USB disks and card readers, cameras, audio. A menu bar app in macOS, xnulinux Toolbox, sets, per device, always, never or the default, and the default can be to pass a device through when macOS has the focus as it's plugged in.
-- **xnulinux Toolbox.** A menu bar app for the switches above: USB devices, who has Bluetooth, ⌘⌫ to the Linux Trash. It also turns on Metal's performance HUD for the apps you open from then on.
+- **Pausing.** Close the macOS window and macOS pauses half a minute later; open it and macOS goes on where it was, in a fraction of a second. Sleep in the Apple menu pauses it at once. While paused it uses no CPU.
+- **USB passthrough.** USB devices plugged into the laptop are passed through over USB/IP to a user-mode USB host controller in macOS: iPhones and iPads for Xcode, USB disks and card readers, cameras, audio. A menu bar app in macOS, xnulinux Toolbox, sets, per device, always, never or the default, and the default can be to pass a device through when macOS has the focus as it's plugged in. Keyboards and mice stay with Linux then, and work in both.
+- **xnulinux Toolbox.** A menu bar app for the switches above: USB devices, who has Bluetooth, ⌘⌫ to the Linux Trash, running on in the background. It also turns on Metal's performance HUD for the apps you open from then on.
 
 ### Containers and virtual machines
 
@@ -84,10 +85,10 @@ It has two parts: my patches to xnulinux, and the Linux and macOS setup around t
 | Path | What |
 |---|---|
 | [`docs/setup.md`](docs/setup.md) | Start here: how the pieces fit together, the kernel command line, what to install where, known issues. |
-| [`patches/`](patches/README.md) | 90 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
-| [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, clipboard and brightness sync, the file-sharing configuration, the Trash, Docker and virtual machine services, KDE gestures, a driver for the HP function keys. |
+| [`patches/`](patches/README.md) | 93 patches against upstream xnulinux, applied with `git am`. Most of the work is here. |
+| [`host/`](host/) | The Linux side: systemd units, my `/etc/xnulinux.conf`, udev rules, the `mac-gui` launcher, pausing, clipboard and brightness sync, the file-sharing configuration, the Trash, Docker and virtual machine services, KDE gestures, a driver for the HP function keys. |
 | [`guest/`](guest/) | The macOS side: launch daemons and agents, the clipboard and brightness agents, the USB/IP helper, the xnulinux Toolbox menu bar app, the shared-folder mounts. |
-| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 10 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
+| [`third-party/sing-usbip/`](third-party/sing-usbip/) | 11 patches to [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) for the USB passthrough. |
 
 There are no Apple binaries here. You need your own macOS IPSW, kernel collection and system disk, built with upstream's scripts.
 

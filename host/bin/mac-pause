@@ -1,0 +1,106 @@
+#!/bin/bash
+# Pause the hosted macOS while nobody looks at it. A paused macOS keeps its memory and stops where it is: no CPU time, no
+# network (downloads, builds, WeChat, ssh into it all stand still); it goes on at once when mac-gui opens the viewer.
+#   mac-pause            what it is doing now, the mode (auto or keep), and in auto what it waits for or how long it takes
+#   mac-pause now        pause it (not while the viewer is open)
+#   mac-pause resume     let it go on without a viewer, for as long as an ssh session into it is open, or "keep"
+#   mac-pause keep       do not pause it when the viewer closes, until "auto" or the next login (a build, a download)
+#   mac-pause auto       pause it again when the viewer has been closed for MAC_PAUSE_DELAY s (30)
+#   mac-pause sleep      what Sleep in the Apple menu does: close the viewer and pause it at once, "keep" or not
+#   mac-pause daemon     does "auto" and hears Sleep: mac-pause.service (user unit)
+#   mac-pause serve      one request of the xnulinux Toolbox (macOS's menu bar), on stdin: mac-pause-ctl.socket, 3247
+# The pause itself: xnulinux-boot.sh pause / resume. Notes: docs/setup.md, section 5.
+set -uo pipefail
+RUN=${XDG_RUNTIME_DIR:-/tmp}
+LOCK=$RUN/mac-pause.lock	# held shared by the viewer (mac-gui) for as long as it runs, exclusively during a pause
+KEEP=$RUN/mac-pause.keep
+DUE=$RUN/mac-pause.due	# while the daemon counts down to a pause: when it is due, in seconds of uptime
+BOOT=${XNULINUX_BOOT:-/opt/xnulinux/scripts/xnulinux-boot.sh}
+NFS=$(dirname "$(readlink -f "$0")")/mac-pause-nfs.py
+VERSION=/run/xnulinux/version	# xnulinux.service.d/version.conf: what the running macOS was started from
+PAUSE=/sys/module/fki/parameters/pause
+GUEST=192.168.77.77
+DELAY=${MAC_PAUSE_DELAY:-30}
+SETTLE=${MAC_PAUSE_SETTLE:-180}	# a macOS started less than this many seconds ago is left to finish booting
+
+running() { [ -d /sys/module/xnu ]; }
+paused() { [ "$(cat $PAUSE 2>/dev/null)" = Y ]; }
+viewer() {	# one that mac-gui started holds the lock
+  ! pgrep -x xnu-sdl-viewer >/dev/null || return 0
+  exec 8> "$LOCK"; if flock -n 8; then exec 8>&-; return 1; fi; exec 8>&-
+}
+ssh_open() { [ -n "$(ss -Htn state established "( dst $GUEST and dport = :22 )")" ]; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+settling() {	# how many more seconds it is left to boot
+  local t; t=$(systemctl show -P ActiveEnterTimestampMonotonic xnulinux)
+  t=$((SETTLE - $(uptime_s) + ${t:-0} / 1000000)); echo $((t > 0 ? t : 0))
+}
+pause() {	# under the lock: a viewer that opens now waits for it, then resumes
+  if viewer; then echo "mac-pause: the viewer is open" >&2; return 1; fi
+  ( flock -n 8 || exit 1	# one opened just now
+    paused || sudo python3 -I "$NFS" 8>&- || exit 1	# files on the shares: macOS lets go of them first
+    "$BOOT" pause 8>&- ) 8> "$LOCK"
+}
+sleep_now() {
+  local i
+  pkill -u "$UID" -x xnu-sdl-viewer	# SIGTERM: it lifts the keys that are down and quits
+  for ((i = 0; i < 50; i++)); do viewer || break; sleep 0.1; done
+  for ((i = 0; i < 3; i++)); do if pause; then return 0; fi; sleep 1; done
+  echo "mac-pause: Sleep: macOS is not paused" >&2; return 1
+}
+
+case ${1:-status} in
+status)
+  if ! running; then echo "macOS is not running"
+  elif paused; then echo "paused"
+  elif viewer; then echo "running, the viewer is open"
+  else echo "running, no viewer"; fi
+  if [ -e "$KEEP" ]; then echo "mode: keep (it is not paused when the viewer closes; mac-pause auto ends that)"; exit; fi
+  echo "mode: auto"
+  running && ! paused || exit 0
+  if ! systemctl --user is-active -q mac-pause.service; then echo "mac-pause.service is not running: it is not paused by itself"
+  elif viewer; then echo "pauses about $DELAY s after the viewer closes"
+  elif ssh_open; then echo "pauses about $DELAY s after the last ssh session from here closes"
+  elif s=$(settling); [ "$s" -gt 0 ]; then echo "pauses in about $((s + DELAY)) s (it has just started)"
+  elif due=$(cat "$DUE" 2>/dev/null); then s=$((due - $(uptime_s))); echo "pauses in about $((s > 0 ? s : 0)) s"
+  else echo "pauses in about $DELAY s"; fi ;;
+now) pause ;;
+sleep) sleep_now ;;
+resume) "$BOOT" resume ;;
+keep) : > "$KEEP"; if paused; then "$BOOT" resume; fi ;;
+auto) rm -f "$KEEP" ;;
+daemon)
+  # Sleep arrives as a uevent of fki.ko (FKI_EVENT=sleep, fki_sleep_request())
+  exec {events}< <(exec udevadm monitor --kernel --property --subsystem-match=module)
+  since=$SECONDS; next=$((SECONDS + 10)); rm -f "$DUE"
+  while :; do
+    wait=$((next - SECONDS))
+    if [ "$wait" -gt 0 ]; then
+      if IFS= read -r -t "$wait" -u "$events" line; then
+        if [ "$line" = FKI_EVENT=sleep ]; then echo "Sleep in macOS"; sleep_now || true; since=$SECONDS; fi
+      elif [ $? -le 128 ]; then	# not the timeout
+        echo "mac-pause: udevadm monitor ended" >&2; exit 1
+      fi
+      continue
+    fi
+    next=$((SECONDS + 10))
+    if ! running || paused || [ -e "$KEEP" ] || viewer || ssh_open || [ "$(settling)" -gt 0 ]; then
+      since=$SECONDS; rm -f "$DUE"; continue
+    fi
+    if [ $((SECONDS - since)) -ge "$DELAY" ]; then pause || true; since=$SECONDS; rm -f "$DUE"
+    elif [ ! -e "$DUE" ]; then echo $(($(uptime_s) + DELAY + since - SECONDS)) > "$DUE"; fi
+  done ;;
+serve)	# "status", "keep" or "auto" in, {"ok": true, "keep": true, "version": "..."} out, like the Toolbox's other ports
+  [ "${REMOTE_ADDR:-}" = "$GUEST" ] || exit 0
+  IFS= read -r -t 5 -n 64 request || exit 0
+  case ${request%$'\r'} in
+  status) ;;
+  keep) : > "$KEEP" ;;
+  auto) rm -f "$KEEP" ;;
+  *) echo '{"ok": false, "error": "unknown command"}'; exit 0 ;;
+  esac || { echo '{"ok": false, "error": "mac-pause: could not change it"}'; exit 0; }
+  if [ -e "$KEEP" ]; then keep=true; else keep=false; fi
+  version=$(tr -cd '0-9A-Za-z.+_-' < "$VERSION" 2>/dev/null)	# empty if this start did not record one
+  echo "{\"ok\": true, \"keep\": $keep, \"version\": \"$version\"}" ;;
+*) sed -n '2,/^set/{/^#/s/^# \?//p}' "$0"; exit 2 ;;
+esac

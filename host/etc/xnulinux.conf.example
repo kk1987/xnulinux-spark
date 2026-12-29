@@ -9,6 +9,7 @@ RAM_MB=24576
 CPUS=14
 GPU=auto
 GPU_CPUS=18,19	# xnudrmd and its render servers on the two X925 cores XNU leaves free (default: every CPU XNU leaves free)
+IDLE_CMD=/usr/local/sbin/xnulinux-cpuidle	# host/sbin/: on battery, XNU's CPUs may use the shallowest deep idle state (patch 0091)
 GPU_MODEL="NVIDIA RTX Spark N1X"	# System Information's GPU name (default: nvidia-smi's, "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)")
 SOC_NAME="NVIDIA RTX Spark N1X"	# System Information's chip name ("Chip:", and the GPU's "Chipset Model"; default: lscpu's model of XNU's first CPU, "Cortex-X925")
 BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=0 AppleUSBUserHCI-isoch=1"	# Bluetooth through xnu-bt (patch 0037)

@@ -1,0 +1,4 @@
+# XNU's CPUs may enter LPI-1 on battery only (/usr/local/sbin/xnulinux-cpuidle). Looked at again 6 s later:
+# the first look can come before a USB-C charger is online.
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", RUN+="/usr/local/sbin/xnulinux-cpuidle"
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --unit=xnulinux-cpuidle-recheck --on-active=6 --timer-property=AccuracySec=500ms /usr/local/sbin/xnulinux-cpuidle"

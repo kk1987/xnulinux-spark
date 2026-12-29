@@ -14,6 +14,7 @@ Against [SagerNet/sing-usbip](https://github.com/SagerNet/sing-usbip) `9b98aa2` 
 | 0008 | Devices on internal ports always stay with the host: the policy's `allow` is gone. It was for the built-in Bluetooth controller, which macOS now gets through `xnu-bt` (patch 0037) while Linux keeps the USB device. |
 | 0009 | Isochronous transfers that hold up (Bluetooth SCO voice through `xnu-bt`): endpoint commands and doorbells in one queue per endpoint, so a doorbell from before a pause, reset or teardown can't restart the endpoint; retired transfers completed without writing into their unmapped buffers; the controller's frame number pushed every second from `mach_absolute_time`, never twice in one frame, so AppleUSBUserHCI doesn't drop the controller. |
 | 0010 | The control's device list says which devices are mass storage (`storage`), so the xnulinux Toolbox menu asks before switching only those between Linux and macOS (configurable: the comment at the top of `guest/toolbox/main.m`). |
+| 0011 | The `auto` default keeps keyboards and mice with the host, where the viewer passes their input on to macOS. That means a device with only HID interfaces, one of them a boot keyboard or mouse; game controllers and security keys with a smart card interface don't count. |
 
 The fixes the old 0001 carried (waiting for the in-flight transfer on an endpoint command, the USB/IP `interval`) are in upstream `main` now.
 

@@ -1,0 +1,9 @@
+[Unit]
+Description=xnulinux: one request of the xnulinux Toolbox to mac-pause
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=%h/.local/bin/mac-pause serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
