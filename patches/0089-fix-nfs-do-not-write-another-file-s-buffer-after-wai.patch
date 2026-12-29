@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 01:37:05 -0800
+Subject: [PATCH 89/89] fix(nfs): do not write another file's buffer after
+ waiting for it
+
+A thread that cuts a file waits for the WRITE of the file's buffer. By
+the time it woke up, the buffer could belong to another file, and it
+wrote that file's data cut to the length of its own. Small files came
+out short beside other builds, and nobody got an error.
+
+Before, a script broke 3 of 10,000 files. Now it breaks none of 29,000,
+and 18 rounds of the builds that showed the problem are clean. The new
+case "reuse" does the same as the script.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBZQGXWXpYY2shced
+---
+ ...er-files-buffer-after-waiting-for-it.patch | 55 +++++++++++++++++++
+ tests/nfs/README.md                           |  1 +
+ tests/nfs/guest.c                             | 44 ++++++++++++++-
+ tests/nfs/nfs-regress.py                      | 10 +++-
+ 4 files changed, 107 insertions(+), 3 deletions(-)
+ create mode 100644 kexts/free/nfs/0014-do-not-write-another-files-buffer-after-waiting-for-it.patch
+
+diff --git a/kexts/free/nfs/0014-do-not-write-another-files-buffer-after-waiting-for-it.patch b/kexts/free/nfs/0014-do-not-write-another-files-buffer-after-waiting-for-it.patch
+new file mode 100644
+index 0000000..d2bd647
+--- /dev/null
++++ b/kexts/free/nfs/0014-do-not-write-another-files-buffer-after-waiting-for-it.patch
+@@ -0,0 +1,55 @@
++From: xnulinux
++Subject: [PATCH] nfs: do not write another file's buffer after waiting for it
++
++nfs_vinvalbuf_internal() and nfs_flush() take each buffer of a file and may sleep until it is no longer busy. The
++reference they hold keeps the memory, but not the buffer's identity: once its I/O is done, nfs_buf_get() can use it again
++for another file. nfs_flush() only checked that the buffer belonged to some file, and nfs_vinvalbuf_internal() didn't
++check at all.
++
++It then clipped the other file's dirty range to the size of its own file and wrote that. The rest of the data was lost
++and nobody got an error. Extracting archives beside other builds left a few small files cut short in every run or two; on
++the wire their WRITE had the length of a file that another process was calling ftruncate() on. Without V_SAVE the other
++file's data would have been thrown away as a whole.
++
++Check the owner after the wait, and take the buffer off its free list only then.
++---
++diff --git a/kext/nfs_bio.c b/kext/nfs_bio.c
++--- a/kext/nfs_bio.c
+++++ b/kext/nfs_bio.c
++@@ -3866,8 +3866,8 @@ again:
++ 			if (error == EBUSY) {
++ 				continue;
++ 			}
++-			if (!bp->nb_np) {
++-				/* buffer is no longer valid */
+++			if (bp->nb_np != np) {
+++				/* buffer is no longer valid, or another file's by now */
++ 				nfs_buf_drop(bp);
++ 				continue;
++ 			}
++@@ -4037,7 +4037,7 @@ nfs_vinvalbuf_internal(
++ 				LIST_INSERT_HEAD(&np->n_dirtyblkhd, bp, nb_vnbufs);
++ 			}
++ 			nfs_buf_refget(bp);
++-			while ((error = nfs_buf_acquire(bp, NBAC_REMOVE, slpflag, slptimeo))) {
+++			while ((error = nfs_buf_acquire(bp, 0, slpflag, slptimeo))) {
++ 				NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc001, bp, NBOFF(bp), bp->nb_flags);
++ 				if (error != EAGAIN) {
++ 					NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc002, np, bp, error);
++@@ -4051,6 +4051,16 @@ nfs_vinvalbuf_internal(
++ 				}
++ 			}
++ 			nfs_buf_refrele(bp);
+++			if (bp->nb_np != np) {
+++				/*
+++				 * While we slept the buffer was released and used
+++				 * again for another file.  Its data isn't ours to
+++				 * clip to our size, write or throw away.
+++				 */
+++				nfs_buf_drop(bp);
+++				continue;
+++			}
+++			nfs_buf_remfree(bp);
++ 			NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc003, bp, NBOFF(bp), bp->nb_flags);
++ 			lck_mtx_unlock(get_lck_mtx(NLM_BUF));
++ 			if ((flags & V_SAVE) && UBCINFOEXISTS(NFSTOV(np)) && bp->nb_np &&
+diff --git a/tests/nfs/README.md b/tests/nfs/README.md
+index 39b2a73..1cc204b 100644
+--- a/tests/nfs/README.md
++++ b/tests/nfs/README.md
+@@ -36,6 +36,7 @@ patch. For the others the case only puts load on the same code, and passing it d
+ | 0011 | a recalled delegation is returned five seconds late | `recall` | seen in use, not by this case |
+ | 0012 | the state ID of a file that was made again goes to the old one | `create` | yes |
+ | 0013 | nobody closes the open of a create whose open fails | `create` | yes, in some runs |
++| 0014 | a waiter writes the buffer of another file, cut to the size of its own | `reuse` | yes, by the script it was made from: 3 of 10,000 files |
+ 
+ A leaked open shows only when the guest reclaims the vnode, so the tool looks for those after the unmount and reports
+ them on a line of their own.
+diff --git a/tests/nfs/guest.c b/tests/nfs/guest.c
+index 3819b54..8d72553 100644
+--- a/tests/nfs/guest.c
++++ b/tests/nfs/guest.c
+@@ -177,6 +177,46 @@ static void work_truncate(void)
+ 	close(f);
+ }
+ 
++/* Half of the processes cut files to the size that they have, which waits for the WRITE of the file's buffer. The other
++ * half makes small files that take over such buffers, and none of those may come out short. */
++static void work_reuse(void)
++{
++	static char out[4096], in[4096];
++	int cut = id & 1;
++	size_t size = cut ? random() % 2000 + 1 : random() % 1900 + 2100;
++	memset(out, 'a' + random() % 26, sizeof(out));
++	int f = open(name(cut ? "cut" : "whole", id * 100 + random() % 64), O_RDWR | O_CREAT | O_EXCL, 0644);
++	if (f < 0) {
++		fail("create");
++		return;
++	}
++	if (pwrite(f, out, size, 0) != (ssize_t)size)
++		fail("write");
++	if (cut && ftruncate(f, size))
++		fail("ftruncate");
++	if (close(f))
++		fail("close");
++	struct stat st;
++	if (!cut) {
++		if (stat(path, &st)) {
++			fail("stat");
++		} else if (st.st_size != (off_t)size) {
++			errno = 0;
++			fail("WRONG SIZE");
++		} else if ((f = open(path, O_RDONLY)) < 0) {
++			fail("open again");
++		} else {
++			if (read(f, in, size) != (ssize_t)size || memcmp(in, out, size)) {
++				errno = 0;
++				fail("WRONG CONTENT");
++			}
++			close(f);
++		}
++	}
++	if (unlink(path))
++		fail("unlink");
++}
++
+ /* Delete open files, which NFS renames to .nfs.* until the last close, while others list the directory. */
+ static void work_silly(void)
+ {
+@@ -290,8 +330,8 @@ static const struct {
+ 	void (*fn)(void);
+ } works[] = {
+ 	{ "race", work_race }, { "create", work_create }, { "keep", work_keep }, { "readonly", work_readonly },
+-	{ "truncate", work_truncate }, { "silly", work_silly }, { "map", work_map }, { "churn", work_churn },
+-	{ "poke", work_poke }, { "watch", work_watch },
++	{ "truncate", work_truncate }, { "reuse", work_reuse }, { "silly", work_silly }, { "map", work_map },
++	{ "churn", work_churn }, { "poke", work_poke }, { "watch", work_watch },
+ };
+ 
+ int main(int argc, char **argv)
+diff --git a/tests/nfs/nfs-regress.py b/tests/nfs/nfs-regress.py
+index 5d54c32..feeedbd 100755
+--- a/tests/nfs/nfs-regress.py
++++ b/tests/nfs/nfs-regress.py
+@@ -428,6 +428,14 @@ def truncate(b):
+     return problems + log_problems(b.log(), recovery_ok=True)
+ 
+ 
++def reuse(b):
++    """a write buffer that goes to another file isn't cut to the size of the file that had it before"""
++    d = b.new("reuse")
++    b.files(d, "fill", 8, 1 << 22)  # the client takes buffers from other files only when it has more than 128
++    b.ssh(f"cat {MOUNTS['direct']}/reuse/fill* >/dev/null")
++    return b.start("reuse", d, 16)() + log_problems(b.log())
++
++
+ def recall(b):
+     """the host moves files that the guest has just read, without waiting for the guest's five second timer"""
+     d, to, n = b.new("recall"), b.new("recall-to"), 60
+@@ -488,7 +496,7 @@ def modules(b):
+ 
+ 
+ # in this order: the cases that can only hang a mount or the guest without a fix come last
+-CASES = [keep, lost, race, create, recall, modules, churn, truncate, storm, connect]
++CASES = [keep, lost, race, create, reuse, recall, modules, churn, truncate, storm, connect]
+ 
+ 
+ def main():

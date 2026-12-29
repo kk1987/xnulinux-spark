@@ -21,7 +21,7 @@ The patched tree is also in [my fork](https://github.com/kk1987/xnulinux), under
 
 ## What each patch does
 
-One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos, 0066 apps that survive a deep suspend, 0067 `fki.ko` reloads with the viewer open, 0068 shared folders that no longer hang, 0069 video in IINA, 0070 apps that notice a lost GPU device, 0071 OpenGL drawn straight into a view, 0072-0075 more fixes to the shared folders, 0076-0077 what a GPU fault hit, 0078-0081 Blender, 0082 quicker shader compiles, 0083-0085 shared folders under heavy builds, 0086-0088 files that several programs create and delete at once. The patch files' names are cut short; the messages inside say more than this table.
+One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos, 0066 apps that survive a deep suspend, 0067 `fki.ko` reloads with the viewer open, 0068 shared folders that no longer hang, 0069 video in IINA, 0070 apps that notice a lost GPU device, 0071 OpenGL drawn straight into a view, 0072-0075 more fixes to the shared folders, 0076-0077 what a GPU fault hit, 0078-0081 Blender, 0082 quicker shader compiles, 0083-0085 shared folders under heavy builds, 0086-0088 files that several programs create and delete at once, 0089 files that came out short. The patch files' names are cut short; the messages inside say more than this table.
 
 | Patches | Area |
 |---|---|
@@ -113,6 +113,7 @@ One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kern
 | 0086 | Four more bugs of Apple's NFS client. Programs that create and delete the same file at once no longer hang on its lock, and cutting a file while the mount recovers no longer deadlocks. Moving files to the Trash that Finder had just read no longer waits five seconds for every other file. |
 | 0087 | Tests for all of the NFS patches, run from the host: `tests/nfs/nfs-regress.py`. Its README says which patch each case covers and which were seen to fail without it. |
 | 0088 | A file that is deleted right after its creation is closed on the server at once. It could stay open there until macOS dropped it from its cache. |
+| 0089 | A small file could lose its end, without an error, when another program cut a file at the same moment. Parallel builds on a shared folder ran into it. Another bug of Apple's NFS client. |
 
 ### The viewer (0052)
 
