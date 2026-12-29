@@ -10,7 +10,7 @@ NSString *share_path(NSURL *item);
 @property(copy) void (^failed)(NSString *error);
 /* On or off, kept in the defaults (TrashSharedFiles). Turning it on asks for the permissions it lacks. */
 @property(nonatomic) BOOL enabled;
-/* On, permitted and watching the keyboard. */
+/* On, and permitted. */
 @property(readonly) BOOL running;
 - (void)start; /* at launch: watch if it is on, without asking for anything */
 @end

@@ -1,12 +1,14 @@
 /*
  * Cmd-Delete in the Finder on files in the host's shared folders.
  *
- * macOS has no Trash on a network volume: the Finder asks whether to delete the files at once. With this on, a
- * keyboard event tap takes Cmd-Delete while a Finder window has the focus and looks at the selection. If every selected
+ * macOS has no Trash on a network volume: the Finder asks whether to delete the files at once. With this on, Cmd-Delete
+ * is a hot key of this app while the Finder is in front, and it looks at the selection. If every selected
  * item is inside a share, the host's xnu-trashd moves them to Linux's Trash; otherwise, or when anything is unclear
  * (no permission, no answer from the Finder), the same key press goes on to the Finder, which does what it always did.
  *
- * Needs Accessibility (the tap, and what has the focus: Cmd-Delete in a text field edits text) and Automation of the
+ * Not a keyboard event tap: macOS 27 shows "accessing keyboard and mouse" in the menu bar for as long as one exists.
+ *
+ * Needs Accessibility (what has the focus: Cmd-Delete in a text field edits text; the key press handed on) and Automation of the
  * Finder (its selection), both in System Settings > Privacy & Security. Since macOS 27.3 the page for the first is
  * System & App Protection Override; the one called Accessibility lists only assistive apps such as screen readers.
  */
@@ -20,7 +22,6 @@
 static NSString *const kMount = @"/private/var/xnu-host-shares";
 static NSString *const kFinder = @"com.apple.finder";
 static NSString *const kEnabled = @"TrashSharedFiles";
-static const int64_t kOurs = 0x786e7574; /* marks the key press handed back to the Finder */
 
 NSString *share_path(NSURL *item)
 {
@@ -77,39 +78,63 @@ static OSStatus finder_permission(BOOL ask)
 }
 
 @implementation FinderTrash {
-	CFMachPortRef _tap;
-	CFRunLoopSourceRef _source;
+	EventHandlerRef _handler;
+	EventHotKeyRef _key;
 	NSTimer *_retry;
 	NSAppleScript *_selection;
 	BOOL _busy;
 }
 
-static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info)
+/* Cmd-Delete, given to the app it was meant for. Straight to its process: the hot key would take it again. */
+static void hand_on(pid_t pid)
 {
-	(void)proxy;
-	FinderTrash *me = (__bridge FinderTrash *)info;
-	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-		if (me->_tap)
-			CGEventTapEnable(me->_tap, true);
-		return event;
+	for (int down = 1; down >= 0; down--) {
+		CGEventRef e = CGEventCreateKeyboardEvent(NULL, kVK_Delete, down);
+		CGEventSetFlags(e, kCGEventFlagMaskCommand);
+		CGEventPostToPid(pid, e);
+		CFRelease(e);
 	}
-	const CGEventFlags mods = kCGEventFlagMaskCommand | kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
-	if (type != kCGEventKeyDown || CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != kVK_Delete ||
-	    (CGEventGetFlags(event) & mods) != kCGEventFlagMaskCommand || CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kOurs)
-		return event;
+}
+
+static OSStatus on_key(EventHandlerCallRef next, EventRef event, void *info)
+{
+	(void)next, (void)event;
+	[(__bridge FinderTrash *)info pressed];
+	return noErr;
+}
+
+- (void)pressed
+{
+	if (_busy)
+		return;
 	NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-	if (![front.bundleIdentifier isEqualToString:kFinder])
-		return event;
-	if (me->_busy)
-		return NULL; /* the key repeats */
-	if (!finder_has_file_focus(front.processIdentifier) || finder_permission(NO) != noErr)
-		return event;
-	me->_busy = YES;
-	/* Not in here: the Finder may take longer to answer than an event tap may. */
+	if (![front.bundleIdentifier isEqualToString:kFinder] || !finder_has_file_focus(front.processIdentifier) || finder_permission(NO) != noErr) {
+		hand_on(front.processIdentifier);
+		return;
+	}
+	_busy = YES;
 	dispatch_async(dispatch_get_main_queue(), ^{
-		[me trashSelection];
+		[self trashSelection];
 	});
-	return NULL;
+}
+
+/* The hot key is there while the Finder is in front, and other apps keep their Cmd-Delete. */
+- (void)follow:(NSRunningApplication *)front
+{
+	BOOL want = _handler && [front.bundleIdentifier isEqualToString:kFinder];
+	if (want && !_key) {
+		OSStatus err = RegisterEventHotKey(kVK_Delete, cmdKey, (EventHotKeyID){ 'xnut', 1 }, GetApplicationEventTarget(), 0, &_key);
+		if (err != noErr)
+			NSLog(@"Cmd-Delete as a hot key: %d", (int)err);
+	} else if (!want && _key) {
+		UnregisterEventHotKey(_key);
+		_key = NULL;
+	}
+}
+
+- (void)activated:(NSNotification *)note
+{
+	[self follow:note.userInfo[NSWorkspaceApplicationKey]];
 }
 
 /* The selected items' URLs, nil if the Finder doesn't say. One by one: "selection as alias list" is a single event, but
@@ -178,15 +203,9 @@ static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
 - (void)handBack
 {
 	_busy = NO;
-	if (![NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqualToString:kFinder])
-		return;
-	for (int down = 1; down >= 0; down--) {
-		CGEventRef e = CGEventCreateKeyboardEvent(NULL, kVK_Delete, down);
-		CGEventSetFlags(e, kCGEventFlagMaskCommand);
-		CGEventSetIntegerValueField(e, kCGEventSourceUserData, kOurs);
-		CGEventPost(kCGSessionEventTap, e);
-		CFRelease(e);
-	}
+	NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+	if ([front.bundleIdentifier isEqualToString:kFinder])
+		hand_on(front.processIdentifier);
 }
 
 - (BOOL)enabled
@@ -196,7 +215,7 @@ static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
 
 - (BOOL)running
 {
-	return _tap && CGEventTapIsEnabled(_tap) && finder_permission(NO) == noErr;
+	return _handler && AXIsProcessTrusted() && finder_permission(NO) == noErr;
 }
 
 - (void)setEnabled:(BOOL)on
@@ -218,12 +237,9 @@ static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
 
 - (void)start
 {
-	if (!self.enabled || _tap)
+	if (!self.enabled || _handler)
 		return;
-	if (AXIsProcessTrusted())
-		_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventKeyDown), on_key,
-					(__bridge void *)self);
-	if (!_tap) {
+	if (!AXIsProcessTrusted()) {
 		/* until Accessibility is granted */
 		if (!_retry)
 			_retry = [NSTimer scheduledTimerWithTimeInterval:3 target:self selector:@selector(start) userInfo:nil repeats:YES];
@@ -231,23 +247,24 @@ static CGEventRef on_key(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
 	}
 	[_retry invalidate];
 	_retry = nil;
-	_source = CFMachPortCreateRunLoopSource(NULL, _tap, 0);
-	CFRunLoopAddSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
+	const EventTypeSpec pressed = { kEventClassKeyboard, kEventHotKeyPressed };
+	if (InstallApplicationEventHandler(on_key, 1, &pressed, (__bridge void *)self, &_handler) != noErr)
+		return;
+	NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+	[workspace.notificationCenter addObserver:self selector:@selector(activated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+	[self follow:workspace.frontmostApplication];
 }
 
 - (void)stop
 {
 	[_retry invalidate];
 	_retry = nil;
-	if (!_tap)
+	if (!_handler)
 		return;
-	CGEventTapEnable(_tap, false);
-	CFRunLoopRemoveSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
-	CFRelease(_source);
-	CFMachPortInvalidate(_tap);
-	CFRelease(_tap);
-	_tap = NULL;
-	_source = NULL;
+	[NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+	RemoveEventHandler(_handler);
+	_handler = NULL;
+	[self follow:nil];
 }
 
 @end
