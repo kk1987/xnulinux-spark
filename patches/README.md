@@ -21,7 +21,7 @@ The patched tree is also in [my fork](https://github.com/kk1987/xnulinux), under
 
 ## What each patch does
 
-One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos, 0066 apps that survive a deep suspend, 0067 `fki.ko` reloads with the viewer open, 0068 shared folders that no longer hang, 0069 video in IINA, 0070 apps that notice a lost GPU device, 0071 OpenGL drawn straight into a view, 0072-0075 more fixes to the shared folders, 0076-0077 what a GPU fault hit, 0078-0081 Blender. The patch files' names are cut short; the messages inside say more than this table.
+One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kernel collection, `fki.ko`, `xnu.ko`, the kexts, the scripts and the host tools, 0045-0051 the Metal driver, 0052-0054 the viewer and other tools, 0055-0057 fixes on top, 0058 faster matrix products in Metal, 0059-0060 smoother windows and animations, 0061 working JVMs, 0062-0064 pinches that start wide, 0065 HDR photos, 0066 apps that survive a deep suspend, 0067 `fki.ko` reloads with the viewer open, 0068 shared folders that no longer hang, 0069 video in IINA, 0070 apps that notice a lost GPU device, 0071 OpenGL drawn straight into a view, 0072-0075 more fixes to the shared folders, 0076-0077 what a GPU fault hit, 0078-0081 Blender, 0082 quicker shader compiles, 0083-0085 shared folders under heavy builds. The patch files' names are cut short; the messages inside say more than this table.
 
 | Patches | Area |
 |---|---|
@@ -106,6 +106,10 @@ One patch per topic: 0001-0006 are changes to XNU itself, 0007-0044 are the kern
 | 0079 | Blender's text and viewport show up. It makes about 7,500 samplers, of which 194 are different, and ran out of the 3,999 there is room for. Equal ones are now shared. |
 | 0080 | A vertex layout that no attribute uses no longer makes the pipeline fail. Blender's lines are drawn with one. |
 | 0081 | EEVEE and the material preview in Blender are lit; everything in them was black. Their shaders sample ordinary textures through samplers in an argument buffer, which metal2vulkan refused. Written after the OnePlus Pad 2 Pro port's patch for the same thing. Cycles doesn't see the GPU and renders on the CPU. |
+| 0082 | Edge starts in about two seconds instead of about fifteen. Each shader compile took about 340 ms, because Metal's header modules were built anew every time, and Edge compiled 50 shaders one after another at each start. The modules are now kept: the first compile takes about 0.4 s and the rest a few milliseconds. Chromium's sandboxed GPU process gets a cache of finished shaders too, so from its second start Edge compiles nothing. |
+| 0083 | Builds on the shared folders no longer fail with "Input/output error". When the host's server took a read just after the same file's delegation was returned, it answered `BAD_STATEID`, and Apple's client recovered the whole mount for it, giving up every locked file. One build did that ten times in five minutes, and Gradle and dotnet failed. The client now just sends the read again. Tested by provoking the race. |
+| 0084 | When the mount does get recovered, files that the server still knows are kept. Locked files used to be lost, as were read-only files being written, such as the packs of a `git fetch`. Tested with a proxy that fakes the error. |
+| 0085 | A file whose state was really lost can be opened again once no program has it open. It returned "Input/output error" until macOS dropped it from its cache. |
 
 ### The viewer (0052)
 
