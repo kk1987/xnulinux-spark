@@ -9,7 +9,6 @@ import os
 import signal
 import socket
 import struct
-import sys
 import time
 from gi.repository import Gio, GLib
 try:
