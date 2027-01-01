@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Thu, 31 Dec 2026 13:50:53 -0800
+Subject: [PATCH 96/96] fix(xnu-cpu-metal): load a library from a URL without a
+ scheme
+
+Espresso passes the bare path of its default.metallib as an NSURL
+without a scheme. NSData hands such a URL to the URL loading system,
+which refuses it, so Espresso had none of its GPU functions and every
+Vision request on the GPU failed. Read url.path, as _MTLDevice does.
+
+test_bundle loads its library through such a URL too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7UjjxyAkwunHCYDwdj
+---
+ .../src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm         | 8 +++++++-
+ gpu/xnu-cpu-metal/test/test_bundle.mm                     | 6 ++++++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+index 3be87f9..25fd813 100644
+--- a/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
++++ b/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm
+@@ -5427,8 +5427,14 @@ static id xcmDev_newLibraryWithURL(id self, SEL, NSURL *url, NSError **error) {
+         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorFileNotFound, "Nil library URL");
+         return nil;
+     }
+-    NSData *nsdata = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
++    // The path, as _MTLDevice's own does: Espresso's URLs are bare paths without a scheme, which NSData hands to the
++    // URL loading system (NSURLErrorUnsupportedURL).
++    NSString *path = url.path;
++    NSError *readError = nil;
++    NSData *nsdata = path.length ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readError] : nil;
+     if (!nsdata) {
++        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFileNotFound
++                                            userInfo:@{NSLocalizedDescriptionKey: readError.localizedDescription ?: @"library not found"}];
+         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibraryWithURL read failed (url=%{public}s): %{public}s",
+                      url.path.UTF8String ?: "?", (error && *error) ? (*error).localizedDescription.UTF8String : "?");
+         return nil;
+diff --git a/gpu/xnu-cpu-metal/test/test_bundle.mm b/gpu/xnu-cpu-metal/test/test_bundle.mm
+index b3bf9ad..6381799 100644
+--- a/gpu/xnu-cpu-metal/test/test_bundle.mm
++++ b/gpu/xnu-cpu-metal/test/test_bundle.mm
+@@ -54,6 +54,12 @@ int main(int argc, const char **argv) {
+             return 1;
+         }
+         printf("Library functions: %s\n", [[lib.functionNames componentsJoinedByString:@", "] UTF8String]);
++        // Espresso's URLs are bare paths without a scheme, and _MTLDevice takes them
++        id<MTLLibrary> bare = [dev newLibraryWithURL:[NSURL URLWithString:metallibPath] error:&err];
++        if (![bare.functionNames isEqual:lib.functionNames]) {
++            fprintf(stderr, "newLibraryWithURL without a scheme failed: %s\n", err.localizedDescription.UTF8String);
++            return 1;
++        }
+ 
+         id<MTLFunction> fn = [lib newFunctionWithName:@"vecadd"];
+         if (!fn) {

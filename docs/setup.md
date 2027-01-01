@@ -75,7 +75,7 @@ The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the gues
 
 ## 5. The desktop
 
-- `host/bin/mac-gui`: starts the service if needed, waits for `/dev/xnu-fb`, then runs `xnu-sdl-viewer --swap-alt-cmd --fullscreen` (patch 0052). Ctrl+Alt+F leaves fullscreen and Ctrl+Alt+Q quits; the window's size is worked out from the screen's, and `--window-size WxH` sets another. `MAC_GUI_VNC=1` uses TigerVNC on `xnu-vnc` instead. Put it on your `PATH`, along with `host/applications/mac-gui.desktop`.
+- `host/bin/mac-gui`: starts the service if needed, waits for `/dev/xnu-fb`, then runs `xnu-sdl-viewer --swap-alt-cmd --fullscreen` (patch 0052). Ctrl+Alt+F leaves fullscreen, and Ctrl+Alt+Q quits and goes back to the Linux desktop used last (patch 0095); the window's size is worked out from the screen's, and `--window-size WxH` sets another. `MAC_GUI_VNC=1` uses TigerVNC on `xnu-vnc` instead. Put it on your `PATH`, along with `host/applications/mac-gui.desktop`.
 - Pausing (patches 0092 and 0093): `host/bin/mac-pause` pauses macOS about 30 seconds after the viewer closes, and `mac-gui` resumes it when it opens the viewer again. A pause takes 0.06 s and a resume 0.14 s. On battery that saves about 1.8 W with macOS idle, and the laptop then draws about as much as with xnulinux stopped (9.8 W against 9.3 to 9.6). A paused macOS keeps its memory and stops where it is: downloads, builds and ssh into it stand still.
   - Put `mac-pause` and `mac-pause-nfs.py` in `~/.local/bin`, `mac-pause.service`, `mac-pause-ctl.socket` and `mac-pause-ctl@.service` from `host/systemd-user/` in `~/.config/systemd/user`, then `systemctl --user enable --now mac-pause.service mac-pause-ctl.socket`. It needs `sudo` without a password, as `xnulinux-boot.sh` does.
   - Sleep in the Apple menu, and `pmset sleepnow`, close the viewer and pause macOS at once. There's no lock screen afterwards: macOS doesn't know it slept. Without the service, Sleep does nothing.
@@ -124,6 +124,11 @@ The guest's network is `xnu0` on the host: the host is 192.168.77.1 and the gues
 - **Apple Account**: patch 0022 sets this up when it makes the disk. On a disk made without it, install `guest/LaunchDaemons/local.xnulinux.bootout-mobileactivation.plist` and set `AKDisablePiggy`: `sudo defaults write /Library/Preferences/.GlobalPreferences AKDisablePiggy -bool true`.
 - **Password**: `passwd` and `dscl -passwd` fail, because the guest has no Secure Enclave. `host/bin/mac-passwd USER` writes the password hash over SSH instead, and updates `/etc/kcpassword` for auto-login.
 - **Scroll direction**: if the host already applies natural scrolling, `defaults write -g com.apple.swipescrolldirection -bool false` in the guest stops it being reversed twice. Patch 0052 deals with this in the viewer.
+- **Text in Photos (OCR)**: macOS reads the text in pictures on the Neural Engine alone, which isn't here, unless the process believes it is in a virtual machine; then it uses the CPU. `guest/src/hvvmm.c` tells just one process so.
+  - Build it in the guest as the comment at its top says, and install it: `sudo install -d /usr/local/lib && sudo install -m 755 hvvmm.dylib /usr/local/lib/`.
+  - Add `exec-env=mediaanalysisd:DYLD_INSERT_LIBRARIES=/usr/local/lib/hvvmm.dylib` to `BOOTARGS` in the host's `/etc/xnulinux.conf`, next to `amfi_get_out_of_my_way=1`, and restart macOS. If there is an `exec-env=` already (Parallels has one), append `;mediaanalysisd:DYLD_INSERT_LIBRARIES=...` to it instead.
+  - `mediaanalysisd` then does its other image analysis on the CPU too. Photos works through its library by itself while the Mac is idle and plugged in.
+  - To remove it, take it out of `BOOTARGS` and restart macOS before you delete the file. `mediaanalysisd` may not start without it.
 - **Locale**: the disk skips Setup Assistant and ends up with `en_001`. Fix it with `defaults write -g AppleLanguages -array en-US` and `defaults write -g AppleLocale -string en_US`.
 
 ## 7. USB passthrough

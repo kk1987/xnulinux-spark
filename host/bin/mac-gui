@@ -3,8 +3,9 @@
 #   mac-gui [xnu-sdl-viewer options...]
 # Starts xnulinux.service if it is not running (only from the "Arch Linux (xnulinux)" boot entry), waits for the
 # guest's framebuffer, then runs xnu-sdl-viewer fullscreen with Alt and Super swapped. It reads /dev/xnu-fb directly
-# (udev uaccess rule) and is smoother than VNC; Ctrl+Alt+F leaves fullscreen, Ctrl+Alt+Q quits. A KWin window rule
-# (kwinrulesrc next to this script) puts it on Desktop 2.
+# (udev uaccess rule) and is smoother than VNC; Ctrl+Alt+F leaves fullscreen, Ctrl+Alt+Q quits and
+# goes back to the Linux desktop used last (as F12 does). A KWin window rule (kwinrulesrc next to this script) puts it
+# on Desktop 2.
 # MAC_GUI_VNC=1 uses TigerVNC instead: xnu-vnc.service on 127.0.0.1:5900, or MAC_GUI_HOST=192.168.77.77 for the
 # guest's own Screen Sharing (Apple's DH auth does not work with TigerVNC); the arguments then go to vncviewer.
 # One viewer at a time: while one is open (or a mac-gui is still starting the guest), another mac-gui brings that
